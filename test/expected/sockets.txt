@@ -1,0 +1,10 @@
+tcp-echo:65536:true
+half-close:hello:world
+udp:ack:udp-ping-1,ack:udp-ping-2
+exact-read:ABCDEFGH
+sync:sync-ok
+lookup-numeric:127.0.0.1
+lookup-unknown:true
+connect-refused:true
+ipv6-parse:true:::ffff:127.0.0.1
+interfaces-loopback:true

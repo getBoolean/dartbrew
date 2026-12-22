@@ -19,7 +19,7 @@ BANNED_MNEMONICS = sdiv|udiv|movw|movt|dmb|dsb|isb
 # The ARM11 data memory barrier: mcr p15, 0, Rt, c7, c10, 5.
 CP15_DMB = mcr[[:space:]]+15,[[:space:]]*0,[[:space:]]*r[0-9]+,[[:space:]]*cr7,[[:space:]]*cr10,[[:space:]]*\{5\}
 
-.PHONY: host-test sdk-host-test barrier-check host-vm build-dir check-sdk
+.PHONY: host-test sdk-host-test barrier-check io-barrier-check host-vm build-dir check-sdk
 build-dir:
 	@mkdir -p "$(BUILD)"
 
@@ -60,20 +60,27 @@ sdk-host-test: check-sdk build-dir
 	  -o "$(BUILD)/sync_test"
 	$(TEST_TIMEOUT) "$(BUILD)/sync_test"
 	$(CXX) $(SDK_VM_FLAGS) -pthread -DDART_DISABLE_TIMELINE -ffunction-sections -fdata-sections \
-	  -I$(SDK_FIXTURES)/ctr_sync_host -I"$(SDK)/runtime" -I"$(SDK)" \
+	  -I$(SDK_FIXTURES)/ctr_sync_host -I"$(SDK)/runtime" -I"$(SDK)/runtime/include" -I"$(SDK)" \
 	  "$(SDK)/runtime/vm/os_ctr.cc" "$(SDK)/runtime/platform/synchronization_ctr.cc" \
 	  $(SDK_FIXTURES)/ctr_sync_host/os_test.cc -Wl,--gc-sections -Wl,--wrap=clock_gettime \
 	  -o "$(BUILD)/os_test"
 	$(TEST_TIMEOUT) "$(BUILD)/os_test"
+	# POSIX TLS key generation/ABA safety and getentropy bounds.
+	$(CXX) $(SDK_VM_FLAGS) -pthread -DDART_DISABLE_TIMELINE -ffunction-sections -fdata-sections \
+	  -I$(SDK_FIXTURES)/ctr_thread_host -I$(SDK_FIXTURES)/ctr_sync_host -I"$(SDK)/runtime" -I"$(SDK)/runtime/include" -I"$(SDK)" \
+	  "$(SDK)/runtime/vm/os_ctr.cc" "$(SDK)/runtime/vm/os_thread_ctr.cc" \
+	  "$(SDK)/runtime/platform/synchronization_ctr.cc" $(SDK_FIXTURES)/ctr_tls_host/test.cc \
+	  -Wl,--gc-sections -o "$(BUILD)/tls_test"
+	$(TEST_TIMEOUT) "$(BUILD)/tls_test"
 	# Thread ownership; an unsupported TLS alignment must abort at the TLS boundary.
 	$(CXX) $(SDK_VM_FLAGS) -pthread -DDART_DISABLE_TIMELINE -no-pie \
-	  -I$(SDK_FIXTURES)/ctr_thread_host -I$(SDK_FIXTURES)/ctr_sync_host -I"$(SDK)/runtime" \
+	  -I$(SDK_FIXTURES)/ctr_thread_host -I$(SDK_FIXTURES)/ctr_sync_host -I"$(SDK)/runtime" -I"$(SDK)/runtime/include" \
 	  "$(SDK)/runtime/vm/os_thread_ctr.cc" "$(SDK)/runtime/platform/synchronization_ctr.cc" \
 	  $(SDK_FIXTURES)/ctr_thread_host/test.cc -o "$(BUILD)/thread_test"
 	$(TEST_TIMEOUT) "$(BUILD)/thread_test"
 	$(TEST_TIMEOUT) "$(BUILD)/thread_test" creation-failure
 	$(CXX) $(SDK_VM_FLAGS) -pthread -DDART_DISABLE_TIMELINE -no-pie -DCTR_TEST_TLS_ALIGNMENT=16 \
-	  -I$(SDK_FIXTURES)/ctr_thread_host -I$(SDK_FIXTURES)/ctr_sync_host -I"$(SDK)/runtime" \
+	  -I$(SDK_FIXTURES)/ctr_thread_host -I$(SDK_FIXTURES)/ctr_sync_host -I"$(SDK)/runtime" -I"$(SDK)/runtime/include" \
 	  "$(SDK)/runtime/vm/os_thread_ctr.cc" "$(SDK)/runtime/platform/synchronization_ctr.cc" \
 	  $(SDK_FIXTURES)/ctr_thread_host/test.cc -o "$(BUILD)/thread_tls_alignment_test"
 	$(TEST_TIMEOUT) "$(BUILD)/thread_tls_alignment_test" 2> "$(BUILD)/thread_tls_alignment_test.stderr"; \
@@ -102,17 +109,27 @@ sdk-host-test: check-sdk build-dir
 	  -Wl,--gc-sections -o "$(BUILD)/basename_test"
 	$(TEST_TIMEOUT) "$(BUILD)/basename_test"
 
+define CHECK_BANNED_MNEMONICS
+	@disassembly=$$(mktemp) && trap 'rm -f "$$disassembly"' EXIT && \
+	  "$(OBJDUMP)" -d "$(1)" > "$$disassembly" && \
+	  awk -F '\t' '$$3 ~ /^($(BANNED_MNEMONICS))/ { print "banned instruction " $$3 ": " $$0; found = 1 } \
+	    END { exit found }' "$$disassembly" >&2 && \
+	  $(2)
+endef
+
 # Fails when RUNTIME, a CTR runtime archive, contains an instruction the ARM11
 # cannot execute or lacks the CP15 data memory barrier.
 barrier-check:
 	@test -f "$(RUNTIME)" || { echo "RUNTIME must name a runtime archive" >&2; exit 1; }
-	@disassembly=$$(mktemp) && trap 'rm -f "$$disassembly"' EXIT && \
-	  "$(OBJDUMP)" -d "$(RUNTIME)" > "$$disassembly" && \
-	  awk -F '\t' '$$3 ~ /^($(BANNED_MNEMONICS))/ { print "banned instruction " $$3 ": " $$0; found = 1 } \
-	    END { exit found }' "$$disassembly" >&2 && \
-	  { grep -Eq '$(CP15_DMB)' "$$disassembly" || \
-	    { echo "CP15 data memory barrier absent from $(RUNTIME)" >&2; exit 1; }; } && \
-	  echo "PASS barrier-check $(RUNTIME)"
+	$(call CHECK_BANNED_MNEMONICS,$(RUNTIME),{ grep -Eq '$(CP15_DMB)' "$$disassembly" || \
+	  { echo "CP15 data memory barrier absent from $(RUNTIME)" >&2; exit 1; }; } && \
+	  echo "PASS barrier-check $(RUNTIME)")
+
+# Fails when IO_ARCHIVE (libdart_io.a including BoringSSL) contains an
+# instruction the ARM11 cannot execute.
+io-barrier-check:
+	@test -f "$(IO_ARCHIVE)" || { echo "IO_ARCHIVE must name an I/O archive" >&2; exit 1; }
+	$(call CHECK_BANNED_MNEMONICS,$(IO_ARCHIVE),echo "PASS io-barrier-check $(IO_ARCHIVE)")
 
 # The host driver links the SDK embedder archive for the native dart:io backend.
 host-vm: check-sdk build-dir

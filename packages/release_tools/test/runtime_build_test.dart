@@ -77,6 +77,7 @@ void main() {
       for (final name in ['aot', 'jit']) {
         final result = proof[name]! as Map<String, Object?>;
         expect(result['barrier_check'], 'pass');
+        expect(result['io_barrier_check'], 'pass');
         for (final key in [
           'runtime_archive_sha256',
           'io_archive_sha256',

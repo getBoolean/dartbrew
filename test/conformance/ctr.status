@@ -22,10 +22,10 @@ lib/js/**: Skip # [unsupported-by-design] Browser-only dart:js suite.
 lib/js_interop_unsafe/**: Skip # [unsupported-by-design] Browser-only JS interop suite.
 lib/web/**: Skip # [unsupported-by-design] Browser-only dart:web suite.
 
-# ---- Deferred networking and FFI subsystems ----
-standalone/io/socket_*: Skip # [out-of-scope] Sockets and UDP over soc:U are not yet implemented.
-standalone/io/http_*: Skip # [out-of-scope] HTTP and WebSocket over soc:U/TLS are not yet implemented.
-standalone/io/secure_socket_*: Skip # [out-of-scope] BoringSSL TLS is not yet implemented.
+# ---- Networking (IPv4 TCP/UDP/DNS/HTTP/WS/TLS supported; IPv6/Unix/process excluded) ----
+standalone/io/*ipv6*: Skip # [unsupported-by-design] CTR soc:U is IPv4-only; IPv6 socket syscalls fail with EAFNOSUPPORT.
+standalone/io/*unix_socket*: Skip # [unsupported-by-design] CTR soc:U does not support AF_UNIX domain sockets.
+standalone/io/http_cross_process_test: Skip # [unsupported-by-design] Spawns a helper subprocess; CTR Horizon OS has no child processes.
 standalone/io/process_*: Skip # [unsupported-by-design] CTR Horizon OS has no child process spawning.
 ffi/**: Skip # [out-of-scope] Public static/dynamic FFI and callbacks are not yet implemented.
 

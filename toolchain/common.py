@@ -45,19 +45,28 @@ def patch_inputs(manifest_path, entries):
     return patches
 
 
+PATCHED_DEPENDENCIES = (
+    ('icu', Path('third_party') / 'icu'),
+    ('boringssl', Path('third_party') / 'boringssl' / 'src'),
+)
+
+
+def patched_dependencies(manifest):
+    deps = manifest.get('dependencies', {})
+    return [(name, rel, deps[name]) for name, rel in PATCHED_DEPENDENCIES if name in deps]
+
+
 def source_inputs(manifest_path):
     manifest = read_json(manifest_path)
     patches = patch_inputs(manifest_path, manifest['patches'])
-    if 'icu' in manifest.get('dependencies', {}):
-        patch_inputs(manifest_path, manifest['dependencies']['icu']['patches'])
+    for _, _, pin in patched_dependencies(manifest):
+        patch_inputs(manifest_path, pin['patches'])
     return manifest, patches
 
 
-def verify_icu(source, manifest):
-    pin = manifest.get('dependencies', {}).get('icu')
-    if pin:
-        return verify_source(Path(source) / 'third_party' / 'icu',
-                             {'dart': pin, 'patches': pin['patches']})
+def verify_dependencies(source, manifest):
+    for _, rel, pin in patched_dependencies(manifest):
+        verify_source(Path(source) / rel, {'dart': pin, 'patches': pin['patches']})
 
 
 def source_identity(manifest):

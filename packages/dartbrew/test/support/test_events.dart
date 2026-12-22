@@ -87,25 +87,25 @@ final class RecordedStream {
     return stream;
   }
 
-  /// AE3: one pure-logic test and one that connects a socket, which fails
-  /// with the CTR I/O layer's text for an area not ported yet.
-  static RecordedStream unsupportedSocket() {
+  /// One pure-logic test and one that spawns a subprocess, which fails with
+  /// the CTR I/O layer's text for an area unsupported by design.
+  static RecordedStream unsupportedProcess() {
     final stream = RecordedStream();
-    final suite = stream.suite('test/net_test.dart');
+    final suite = stream.suite('test/proc_test.dart');
     stream
-      ..plan(suite, ['adds', 'connects'])
+      ..plan(suite, ['adds', 'spawns'])
       ..pass(suite, 'adds');
-    final connects = stream.start(suite, 'connects');
+    final spawns = stream.start(suite, 'spawns');
     stream
       ..error(
-        connects,
-        "SocketException: Failed host lookup: 'example.com' (OS Error: "
-        'InternetAddress is not supported on CTR (dart:io), errno = 38)',
+        spawns,
+        'ProcessException: Process is not supported on CTR (dart:io)\n'
+        '  Command: echo',
         stackTrace:
-            'dart:io-patch/socket_patch.dart  _NativeSocket.lookup\n'
-            'test/net_test.dart 7:30  main.<fn>',
+            'dart:io-patch/process_patch.dart  _ProcessImpl._start\n'
+            'test/proc_test.dart 7:30  main.<fn>',
       )
-      ..testDone(connects, 'error')
+      ..testDone(spawns, 'error')
       ..done();
     return stream;
   }

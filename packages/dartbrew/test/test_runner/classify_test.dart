@@ -3,16 +3,6 @@ import 'package:test/test.dart';
 
 void main() {
   final cases = {
-    "Failed to resolve native function 'Socket_CreateConnect' in "
-            "'_NativeSocket.createConnect'":
-        'sockets',
-    "Failed to resolve native function 'InternetAddress_Parse' in "
-            "'_InternetAddress._parse'":
-        'sockets',
-    // The CTR I/O layer's text for an area not ported yet.
-    "SocketException: Failed host lookup: 'example.com' (OS Error: "
-            'InternetAddress is not supported on CTR (dart:io), errno = 38)':
-        'sockets',
     "Failed to resolve native function 'Process_Start' in "
             "'_ProcessImpl._startNative'":
         'processes',
@@ -41,12 +31,6 @@ void main() {
     'Unsupported operation: Platform_OperatingSystem is not supported on '
             'CTR (dart:io)\n#0      _ProcessImpl._start':
         'processes',
-    'Unsupported operation: Platform_GetVersion is not supported on CTR '
-            '(dart:io)\n#0      _HttpClient._openUrl':
-        'sockets',
-    'SocketException: Failed host lookup\n'
-            '#0      _NativeSynchronousSocket.lookup':
-        'sockets',
     'Unsupported operation: Foo_Bar is not supported on CTR (dart:io)':
         'dart:io',
   };
@@ -58,8 +42,8 @@ void main() {
 
   test('the message names the area and the target', () {
     expect(
-      classifyUnsupported("native function 'Socket_CreateConnect'")!.message,
-      'sockets is not supported on CTR',
+      classifyUnsupported("native function 'Process_Start'")!.message,
+      'processes is not supported on CTR',
     );
   });
 
@@ -70,7 +54,8 @@ void main() {
   });
 
   test('failures of the working dart:io areas are not attributed', () {
-    // Files, stdio, Platform and exit work on CTR; their errors are ordinary.
+    // Files, stdio, Platform, exit, sockets, DNS, HTTP and TLS work on CTR;
+    // their errors are ordinary test failures.
     expect(
       classifyUnsupported(
         "PathNotFoundException: Cannot open file, path = 'x' (OS Error: No "
@@ -92,6 +77,36 @@ void main() {
     expect(
       classifyUnsupported(
         'IsolateSpawnException: Unable to spawn isolate: Bad state: boom',
+      ),
+      isNull,
+    );
+    expect(
+      classifyUnsupported(
+        "SocketException: Connection refused (OS Error: Connection refused, "
+        'errno = 111), address = 127.0.0.1, port = 9\n'
+        '#0      _NativeSocket.startConnect',
+      ),
+      isNull,
+    );
+    expect(
+      classifyUnsupported(
+        'HandshakeException: Handshake error in client (OS Error:\n'
+        '\tCERTIFICATE_VERIFY_FAILED: self signed certificate)\n'
+        '#0      _SecureFilterImpl._handshake',
+      ),
+      isNull,
+    );
+    expect(
+      classifyUnsupported(
+        'HttpException: Connection closed before full header was received\n'
+        '#0      _HttpClient._openUrl',
+      ),
+      isNull,
+    );
+    expect(
+      classifyUnsupported(
+        'WebSocketException: Connection to http://127.0.0.1:8080/ws was not '
+        'upgraded to websocket',
       ),
       isNull,
     );

@@ -22,14 +22,6 @@ Future<void> _area(String name, FutureOr<void> Function() call) async {
 }
 
 Future<void> main(List<String> args) async {
-  await _area('socket', () async {
-    final socket = await Socket.connect(
-      '127.0.0.1',
-      9,
-      timeout: const Duration(seconds: 3),
-    );
-    socket.destroy();
-  });
   await _area('process', () => Process.run('echo', ['probe']));
   await _area('isolate_spawn_uri', () async {
     final isolate = await Isolate.spawnUri(

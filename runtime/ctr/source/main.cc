@@ -108,17 +108,19 @@ int main(int argc, char** argv) {
     if (config) fclose(config);
   }
   if (identified) run.args = identity.args;
-  // Connect before begin so every record reaches the host; a connect failure is
-  // reported as the first output record once begin has succeeded. Only the
-  // link uses soc:U today; dart:io's event handler makes no soc calls until
-  // sockets are registered with it.
+  // Start soc:U once per identified run before connecting the host link or
+  // bootstrapping dart:io so SocketService remains the single owner of socInit
+  // and its 0x1000-aligned buffer. Failure is non-fatal so non-network apps
+  // without a host link still run; link.Open still reports sockets.error().
   ctr::SocketService sockets;
   ctr::Link link;
   std::string link_error;
-  if (identified && identity.host) {
+  if (identified) {
     sockets.Start();
-    if (link.Open(sockets, identity.address, identity.port, &link_error))
+    if (identity.host &&
+        link.Open(sockets, identity.address, identity.port, &link_error)) {
       run.report.Attach(&link);
+    }
   }
   FILE* journal = fopen("sdmc:/ctr-runtime.log", "a");
   bool began = identified && run.report.Begin(identity, journal, ctr_program.build, link_error);

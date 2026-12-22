@@ -345,19 +345,21 @@ Future<Map<String, Object?>> buildPrecompiler(
   }
 
   final sourceState = await verifyCheckout('verify-checkout');
-  final icuState = dependencies.containsKey('icu')
-      ? jsonDecode(
-          File(
-            p.join(
-              source.path,
-              'third_party',
-              'icu',
-              '.git',
-              'ctr-source.json',
-            ),
-          ).readAsStringSync(),
-        )
-      : null;
+  Object? readDependencyState(String key, List<String> pathSegments) {
+    if (!dependencies.containsKey(key)) return null;
+    return jsonDecode(
+      File(
+        p.joinAll([source.path, ...pathSegments, '.git', 'ctr-source.json']),
+      ).readAsStringSync(),
+    );
+  }
+
+  final icuState = readDependencyState('icu', ['third_party', 'icu']);
+  final boringsslState = readDependencyState('boringssl', [
+    'third_party',
+    'boringssl',
+    'src',
+  ]);
 
   final gnPin = _gnPin(dependencies, host);
   final gn = p.join(source.path, 'buildtools', 'gn${host.executableSuffix}');
@@ -502,6 +504,7 @@ Future<Map<String, Object?>> buildPrecompiler(
     'target': 'ctr-armv6k',
     'source': sourceState,
     'icu': icuState,
+    'boringssl': boringsslState,
     'manifest': manifest,
     'producer_overlay': overlay,
     'gn_args': gnArguments,

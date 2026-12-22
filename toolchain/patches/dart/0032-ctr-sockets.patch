@@ -1,0 +1,1501 @@
+diff --git a/runtime/bin/eventhandler_ctr.cc b/runtime/bin/eventhandler_ctr.cc
+index 83f7b135..1eb99703 100644
+--- a/runtime/bin/eventhandler_ctr.cc
++++ b/runtime/bin/eventhandler_ctr.cc
+@@ -27,7 +27,7 @@ namespace bin {
+ intptr_t DescriptorInfo::GetPollEvents() {
+   // poll() reports POLLERR, POLLHUP and POLLNVAL without asking.
+   intptr_t events = 0;
+-  if ((Mask() & (1 << kInEvent)) != 0) {
++  if (!read_closed_ && (Mask() & (1 << kInEvent)) != 0) {
+     events |= POLLIN;
+   }
+   if ((Mask() & (1 << kOutEvent)) != 0) {
+@@ -36,6 +36,20 @@ intptr_t DescriptorInfo::GetPollEvents() {
+   return events;
+ }
+ 
++bool DescriptorInfo::IsStreamSocket() {
++  if (is_stream_ < 0) {
++    int type = 0;
++    socklen_t len = sizeof(type);
++    if (getsockopt(fd_, SOL_SOCKET, SO_TYPE, &type, &len) == 0 &&
++        type == SOCK_STREAM) {
++      is_stream_ = 1;
++    } else {
++      is_stream_ = 0;
++    }
++  }
++  return is_stream_ == 1;
++}
++
+ int64_t EventHandlerImplementation::Now() {
+   return TimerUtils::GetCurrentMonotonicMillis();
+ }
+@@ -55,10 +69,11 @@ EventHandlerImplementation::~EventHandlerImplementation() {
+   socket_map_.Clear(DeleteDescriptorInfo);
+ }
+ 
+-void EventHandlerImplementation::UpdatePollSet(intptr_t old_mask,
++void EventHandlerImplementation::UpdatePollSet(intptr_t old_poll_events,
+                                                DescriptorInfo* di) {
+-  if (di->Mask() != old_mask) {
+-    poll_set_.Update(di->fd(), di->GetPollEvents(), !di->IsListeningSocket());
++  const intptr_t new_poll_events = di->GetPollEvents();
++  if (new_poll_events != old_poll_events) {
++    poll_set_.Update(di->fd(), new_poll_events, !di->IsListeningSocket());
+   }
+ }
+ 
+@@ -113,6 +128,9 @@ void EventHandlerImplementation::HandleMessages() {
+           GetDescriptorInfo(socket->fd(), IS_LISTENING_SOCKET(msg.data));
+       if (IS_COMMAND(msg.data, kShutdownReadCommand)) {
+         ASSERT(!di->IsListeningSocket());
++        const intptr_t old_poll_events = di->GetPollEvents();
++        di->set_read_closed(true);
++        UpdatePollSet(old_poll_events, di);
+         // Close the socket for reading.
+         VOID_NO_RETRY_EXPECTED(shutdown(di->fd(), SHUT_RD));
+       } else if (IS_COMMAND(msg.data, kShutdownWriteCommand)) {
+@@ -125,13 +143,13 @@ void EventHandlerImplementation::HandleMessages() {
+         if (IS_SIGNAL_SOCKET(msg.data)) {
+           Process::ClearSignalHandlerByFd(di->fd(), socket->isolate_port());
+         }
+-        intptr_t old_mask = di->Mask();
++        const intptr_t old_poll_events = di->GetPollEvents();
+         Dart_Port port = msg.dart_port;
+         if (port != ILLEGAL_PORT) {
+           di->RemovePort(port);
+         }
+-        intptr_t new_mask = di->Mask();
+-        UpdatePollSet(old_mask, di);
++        const intptr_t new_mask = di->Mask();
++        UpdatePollSet(old_poll_events, di);
+ 
+         intptr_t fd = di->fd();
+         ASSERT(fd == socket->fd());
+@@ -162,17 +180,17 @@ void EventHandlerImplementation::HandleMessages() {
+         DartUtils::PostInt32(port, 1 << kDestroyedEvent);
+       } else if (IS_COMMAND(msg.data, kReturnTokenCommand)) {
+         int count = TOKEN_COUNT(msg.data);
+-        intptr_t old_mask = di->Mask();
++        const intptr_t old_poll_events = di->GetPollEvents();
+         di->ReturnTokens(msg.dart_port, count);
+-        UpdatePollSet(old_mask, di);
++        UpdatePollSet(old_poll_events, di);
+       } else if (IS_COMMAND(msg.data, kSetEventMaskCommand)) {
+         // `events` can only have kInEvent/kOutEvent flags set.
+         intptr_t events = msg.data & EVENT_MASK;
+         ASSERT(0 == (events & ~(1 << kInEvent | 1 << kOutEvent)));
+ 
+-        intptr_t old_mask = di->Mask();
++        const intptr_t old_poll_events = di->GetPollEvents();
+         di->SetPortAndMask(msg.dart_port, msg.data & EVENT_MASK);
+-        UpdatePollSet(old_mask, di);
++        UpdatePollSet(old_poll_events, di);
+       } else {
+         UNREACHABLE();
+       }
+@@ -187,17 +205,36 @@ intptr_t EventHandlerImplementation::GetPollEvents(intptr_t events,
+     return 1 << kCloseEvent;
+   }
+   if ((events & POLLERR) != 0) {
+-    // Return error only if POLLIN is present, as on Linux.
+-    return ((events & POLLIN) != 0) ? (1 << kErrorEvent) : 0;
++    // Always report POLLERR (including non-blocking connect refusals that
++    // arrive with POLLERR|POLLOUT and no POLLIN).
++    return 1 << kErrorEvent;
+   }
+   intptr_t event_mask = 0;
+-  if ((events & POLLIN) != 0) {
+-    event_mask |= (1 << kInEvent);
+-  }
+   if ((events & POLLOUT) != 0) {
+     event_mask |= (1 << kOutEvent);
+   }
++  if ((events & POLLIN) != 0) {
++    if (!di->IsListeningSocket() && di->IsStreamSocket() &&
++        (events & POLLHUP) == 0) {
++      // libctru poll() has no POLLRDHUP: distinguish peer TCP FIN (EOF) from
++      // readable data by peeking a single byte without blocking.
++      uint8_t probe = 0;
++      const ssize_t peeked =
++          TEMP_FAILURE_RETRY_NO_SIGNAL_BLOCKER(recv(di->fd(), &probe, 1, MSG_PEEK | MSG_DONTWAIT));
++      if (peeked == 0) {
++        di->set_read_closed(true);
++        event_mask |= (1 << kCloseEvent);
++      } else if (peeked > 0) {
++        event_mask |= (1 << kInEvent);
++      } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
++        return 1 << kErrorEvent;
++      }
++    } else {
++      event_mask |= (1 << kInEvent);
++    }
++  }
+   if ((events & POLLHUP) != 0) {
++    di->set_read_closed(true);
+     event_mask |= (1 << kCloseEvent);
+   }
+   return event_mask;
+@@ -211,25 +248,41 @@ void EventHandlerImplementation::HandleEvents() {
+                            GetHashmapHashFromFd(ready.fd), false);
+     if (entry == nullptr) continue;
+     DescriptorInfo* di = reinterpret_cast<DescriptorInfo*>(entry->value);
+-    const intptr_t old_mask = di->Mask();
++    const intptr_t old_poll_events = di->GetPollEvents();
+     const intptr_t event_mask = GetPollEvents(ready.revents, di);
++    const bool terminal_revents =
++        (ready.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0;
+     // Errors and invalid descriptors go to every listener, as on Linux.
+     if ((event_mask & (1 << kErrorEvent)) != 0 ||
+         (ready.revents & POLLNVAL) != 0) {
+       di->NotifyAllDartPorts(event_mask);
+-      UpdatePollSet(old_mask, di);
++      if (!terminal_revents || di->GetPollEvents() == 0) {
++        UpdatePollSet(old_poll_events, di);
++      }
+     } else if (event_mask != 0) {
+       Dart_Port port = di->NextNotifyDartPort(event_mask);
+       ASSERT(port != 0);
+-      UpdatePollSet(old_mask, di);
++      // Do not overwrite a terminal CtrPollSet entry (entry->closed) with a
++      // non-zero interest mask, which would re-arm POLLHUP and emit duplicates.
++      if (!terminal_revents || di->GetPollEvents() == 0) {
++        UpdatePollSet(old_poll_events, di);
++      }
+       DartUtils::PostInt32(port, event_mask);
+     }
++    if ((ready.revents & POLLIN) != 0 && !di->read_closed() &&
++        !terminal_revents &&
++        (event_mask &
++         ((1 << kInEvent) | (1 << kCloseEvent) | (1 << kErrorEvent))) == 0) {
++      // Spurious POLLIN (peek returned EAGAIN): rearm POLLIN independently of
++      // whether POLLOUT was also reported so POLLIN is never left suppressed.
++      poll_set_.Rearm(di->fd(), POLLIN);
++    }
+   }
+   for (intptr_t i = 0; i < poll_set_.timer_count(); i++) {
+     DartUtils::PostNull(poll_set_.timer(i));
+   }
+-  // Handle messages after socket events, so we avoid closing a socket before
+-  // we handle the current events.
++  // Handle messages after socket events so a close does not drop events
++  // already reported by poll(), as in eventhandler_linux.cc.
+   HandleMessages();
+ }
+ 
+@@ -239,8 +292,6 @@ void EventHandlerImplementation::Poll(uword args) {
+   ASSERT(handler_impl != nullptr);
+ 
+   while (!handler_impl->shutdown_) {
+-    // This thread runs above the Dart threads and the console does not
+-    // time-slice, so a failing poll() must not turn into a busy loop.
+     if (!handler_impl->poll_set_.Wait()) {
+       FATAL("dart:io event handler poll failed: %d (%s)", errno,
+             strerror(errno));
+@@ -267,12 +318,10 @@ void EventHandlerImplementation::SendData(intptr_t id,
+ }
+ 
+ void* EventHandlerImplementation::GetHashmapKeyFromFd(intptr_t fd) {
+-  // The hashmap does not support keys with value 0.
+   return reinterpret_cast<void*>(fd + 1);
+ }
+ 
+ uint32_t EventHandlerImplementation::GetHashmapHashFromFd(intptr_t fd) {
+-  // The hashmap does not support keys with value 0.
+   return dart::Utils::WordHash(fd + 1);
+ }
+ 
+diff --git a/runtime/bin/eventhandler_ctr.h b/runtime/bin/eventhandler_ctr.h
+index e16c48a3..e69fbf92 100644
+--- a/runtime/bin/eventhandler_ctr.h
++++ b/runtime/bin/eventhandler_ctr.h
+@@ -21,18 +21,27 @@ namespace bin {
+ 
+ class DescriptorInfo : public DescriptorInfoBase {
+  public:
+-  explicit DescriptorInfo(intptr_t fd) : DescriptorInfoBase(fd) {}
++  explicit DescriptorInfo(intptr_t fd)
++      : DescriptorInfoBase(fd), read_closed_(false), is_stream_(-1) {}
+ 
+   virtual ~DescriptorInfo() {}
+ 
+   intptr_t GetPollEvents();
+ 
++  bool read_closed() const { return read_closed_; }
++  void set_read_closed(bool closed) { read_closed_ = closed; }
++
++  bool IsStreamSocket();
++
+   virtual void Close() {
+     close(fd_);
+     fd_ = -1;
+   }
+ 
+  private:
++  bool read_closed_;
++  int8_t is_stream_;
++
+   DISALLOW_COPY_AND_ASSIGN(DescriptorInfo);
+ };
+ 
+@@ -64,7 +73,7 @@ class EventHandlerImplementation {
+   EventHandlerImplementation();
+   ~EventHandlerImplementation();
+ 
+-  void UpdatePollSet(intptr_t old_mask, DescriptorInfo* di);
++  void UpdatePollSet(intptr_t old_poll_events, DescriptorInfo* di);
+ 
+   // Gets the socket data structure for a given file
+   // descriptor. Creates a new one if one is not found.
+diff --git a/runtime/bin/socket_base_ctr.cc b/runtime/bin/socket_base_ctr.cc
+index 5832b606..9c04b3b4 100644
+--- a/runtime/bin/socket_base_ctr.cc
++++ b/runtime/bin/socket_base_ctr.cc
+@@ -7,17 +7,232 @@
+ 
+ #include "bin/socket_base.h"
+ 
+-#include "bin/unsupported_ctr.h"
+-
+-// Sockets, addresses and lookups are not yet ported to CTR. Operations with
+-// an error channel fail with errno naming their area; the rest return an
+-// empty or invalid result.
++#include <3ds/services/soc.h>  // NOLINT
++#include <arpa/inet.h>         // NOLINT
++#include <errno.h>             // NOLINT
++#include <netdb.h>             // NOLINT
++#include <netinet/in.h>        // NOLINT
++#include <netinet/tcp.h>       // NOLINT
++#include <stdio.h>             // NOLINT
++#include <stdlib.h>            // NOLINT
++#include <string.h>            // NOLINT
++#include <sys/stat.h>          // NOLINT
++#include <unistd.h>            // NOLINT
++
++#include "bin/eventhandler.h"
++#include "bin/fdutils.h"
++#include "bin/file.h"
++#include "platform/signal_blocker.h"
++#include "platform/utils.h"
+ 
+ namespace dart {
+ namespace bin {
+ 
++namespace {
++
++void RearmSocket(intptr_t fd, intptr_t events) {
++  const int saved_errno = errno;
++  if (EventHandlerImplementation* delegate = EventHandler::delegate()) {
++    delegate->Rearm(fd, events);
++  }
++  errno = saved_errno;
++}
++
++// Strict RFC dotted-quad IPv4 parser rejecting leading zeros (e.g. "0177.0.0.1")
++// and legacy inet_aton shorthands (e.g. "127.1").
++bool ParseStrictIPv4(const char* text, struct in_addr* out) {
++  if (text == nullptr || *text == '\0') return false;
++  uint8_t octets[4];
++  const char* p = text;
++  for (int part = 0; part < 4; part++) {
++    if (part > 0) {
++      if (*p != '.') return false;
++      p++;
++    }
++    if (*p < '0' || *p > '9') return false;
++    if (*p == '0' && p[1] >= '0' && p[1] <= '9') return false;
++    int value = 0;
++    int digits = 0;
++    while (*p >= '0' && *p <= '9') {
++      value = value * 10 + (*p - '0');
++      digits++;
++      if (digits > 3 || value > 255) return false;
++      p++;
++    }
++    octets[part] = static_cast<uint8_t>(value);
++  }
++  if (*p != '\0') return false;
++  memcpy(&out->s_addr, octets, 4);
++  return true;
++}
++
++// Pure RFC 4291 IPv6 literal parser so InternetAddress.anyIPv6,
++// InternetAddress.loopbackIPv6 and InternetAddress.tryParse work as value
++// objects on CTR even though soc:U rejects AF_INET6 sockets.
++bool ParseIPv6Literal(const char* text, struct in6_addr* out) {
++  if (text == nullptr || *text == '\0') return false;
++  uint16_t words[8] = {};
++  int head_count = 0;
++  int compress_index = -1;
++  const char* p = text;
++
++  if (p[0] == ':') {
++    if (p[1] != ':') return false;
++    compress_index = 0;
++    p += 2;
++    if (*p == '\0') {
++      memset(out->s6_addr, 0, sizeof(out->s6_addr));
++      return true;
++    }
++  }
++
++  while (*p != '\0') {
++    if (head_count >= 8) return false;
++
++    // Check for trailing embedded IPv4 address (e.g. ::ffff:127.0.0.1).
++    const char* group_start = p;
++    bool has_dot = false;
++    while (*p != '\0' && *p != ':') {
++      if (*p == '.') has_dot = true;
++      p++;
++    }
++    if (has_dot) {
++      if (*p != '\0') return false;
++      if (head_count > 6) return false;
++      struct in_addr v4;
++      if (!ParseStrictIPv4(group_start, &v4)) return false;
++      const uint8_t* b = reinterpret_cast<const uint8_t*>(&v4.s_addr);
++      words[head_count++] = static_cast<uint16_t>((b[0] << 8) | b[1]);
++      words[head_count++] = static_cast<uint16_t>((b[2] << 8) | b[3]);
++      break;
++    }
++
++    const ptrdiff_t len = p - group_start;
++    if (len < 1 || len > 4) return false;
++    uint16_t value = 0;
++    for (const char* c = group_start; c < p; c++) {
++      value <<= 4;
++      if (*c >= '0' && *c <= '9') {
++        value |= static_cast<uint16_t>(*c - '0');
++      } else if (*c >= 'a' && *c <= 'f') {
++        value |= static_cast<uint16_t>(*c - 'a' + 10);
++      } else if (*c >= 'A' && *c <= 'F') {
++        value |= static_cast<uint16_t>(*c - 'A' + 10);
++      } else {
++        return false;
++      }
++    }
++    words[head_count++] = value;
++
++    if (*p == '\0') break;
++    // *p == ':'
++    p++;
++    if (*p == ':') {
++      if (compress_index != -1) return false;
++      compress_index = head_count;
++      p++;
++      if (*p == '\0') break;
++    } else if (*p == '\0') {
++      return false;
++    }
++  }
++
++  uint16_t expanded[8] = {};
++  if (compress_index == -1) {
++    if (head_count != 8) return false;
++    memcpy(expanded, words, sizeof(expanded));
++  } else {
++    if (head_count >= 8) return false;
++    const int tail_count = head_count - compress_index;
++    const int zero_count = 8 - head_count;
++    for (int i = 0; i < compress_index; i++) {
++      expanded[i] = words[i];
++    }
++    for (int i = 0; i < tail_count; i++) {
++      expanded[compress_index + zero_count + i] = words[compress_index + i];
++    }
++  }
++
++  for (int i = 0; i < 8; i++) {
++    out->s6_addr[i * 2] = static_cast<uint8_t>(expanded[i] >> 8);
++    out->s6_addr[i * 2 + 1] = static_cast<uint8_t>(expanded[i] & 0xFF);
++  }
++  return true;
++}
++
++// RFC 5952 canonical IPv6 formatter.
++bool FormatIPv6Literal(const struct in6_addr& in6, char* out, int len) {
++  if (out == nullptr || len <= 0) return false;
++  uint16_t words[8];
++  for (int i = 0; i < 8; i++) {
++    words[i] = static_cast<uint16_t>((in6.s6_addr[i * 2] << 8) |
++                                     in6.s6_addr[i * 2 + 1]);
++  }
++  int best_start = -1;
++  int best_len = 0;
++  int cur_start = -1;
++  int cur_len = 0;
++  for (int i = 0; i < 8; i++) {
++    if (words[i] == 0) {
++      if (cur_start == -1) cur_start = i;
++      cur_len++;
++      if (cur_len > best_len) {
++        best_start = cur_start;
++        best_len = cur_len;
++      }
++    } else {
++      cur_start = -1;
++      cur_len = 0;
++    }
++  }
++  if (best_len < 2) {
++    best_start = -1;
++    best_len = 0;
++  }
++
++  char buf[INET6_ADDRSTRLEN];
++  int pos = 0;
++  if (words[0] == 0 && words[1] == 0 && words[2] == 0 && words[3] == 0 &&
++      words[4] == 0 && words[5] == 0xffff) {
++    pos = snprintf(buf, sizeof(buf), "::ffff:%u.%u.%u.%u",
++                   in6.s6_addr[12], in6.s6_addr[13], in6.s6_addr[14],
++                   in6.s6_addr[15]);
++  } else {
++    for (int i = 0; i < 8; i++) {
++      if (i == best_start) {
++        buf[pos++] = ':';
++        buf[pos++] = ':';
++        i += best_len - 1;
++        continue;
++      }
++      if (i > 0 && i != best_start + best_len) {
++        buf[pos++] = ':';
++      }
++      pos += snprintf(buf + pos, sizeof(buf) - pos, "%x", words[i]);
++    }
++    buf[pos] = '\0';
++  }
++  if (pos < 0 || pos >= len) {
++    errno = ENOSPC;
++    return false;
++  }
++  memcpy(out, buf, pos + 1);
++  return true;
++}
++
++}  // namespace
++
+ SocketAddress::SocketAddress(const RawAddr& addr) : addr_(addr) {
+-  as_string_[0] = 0;
++  if (addr.is_unnamed_unix_socket()) {
++    as_string_[0] = 0;
++  } else if (addr.ss.ss_family == AF_UNIX) {
++    memmove(as_string_, addr.un.sun_path, sizeof(addr.un.sun_path));
++  } else {
++    if (!SocketBase::FormatNumericAddress(addr, as_string_,
++                                          kMaxAddressStringLength)) {
++      as_string_[0] = 0;
++    }
++  }
+ }
+ 
+ bool SocketBase::Initialize() {
+@@ -27,16 +242,41 @@ bool SocketBase::Initialize() {
+ bool SocketBase::FormatNumericAddress(const RawAddr& addr,
+                                       char* address,
+                                       int len) {
+-  SetCtrUnsupported(CtrArea::kInternetAddress);
++  if (addr.ss.ss_family == AF_INET) {
++    return inet_ntop(AF_INET, &addr.in.sin_addr, address,
++                     static_cast<socklen_t>(len)) != nullptr;
++  }
++  if (addr.ss.ss_family == AF_INET6) {
++    return FormatIPv6Literal(addr.in6.sin6_addr, address, len);
++  }
++  errno = EAFNOSUPPORT;
+   return false;
+ }
+ 
+ bool SocketBase::IsBindError(intptr_t error_number) {
+-  return false;
++  return error_number == EADDRINUSE || error_number == EADDRNOTAVAIL ||
++         error_number == EINVAL;
+ }
+ 
+ intptr_t SocketBase::Available(intptr_t fd) {
+-  SetCtrUnsupported(CtrArea::kSocket);
++  ASSERT(fd >= 0);
++  // libctru has no FIONREAD ioctl; peek up to 1 KiB without blocking.
++  uint8_t peek[1024];
++  ssize_t available = TEMP_FAILURE_RETRY_NO_SIGNAL_BLOCKER(
++      recv(fd, peek, sizeof(peek), MSG_PEEK | MSG_DONTWAIT));
++  if (available > 0) {
++    return available;
++  }
++  if (available == 0) {
++    // Peer sent FIN (or socket is at EOF): rearm POLLIN so EventHandler
++    // observes EOF and emits kCloseEvent if it has not already closed read.
++    RearmSocket(fd, 1 << kInEvent);
++    return 0;
++  }
++  if (errno == EAGAIN || errno == EWOULDBLOCK) {
++    RearmSocket(fd, 1 << kInEvent);
++    return 0;
++  }
+   return -1;
+ }
+ 
+@@ -44,8 +284,20 @@ intptr_t SocketBase::Read(intptr_t fd,
+                           void* buffer,
+                           intptr_t num_bytes,
+                           SocketOpKind sync) {
+-  SetCtrUnsupported(CtrArea::kSocket);
+-  return -1;
++  ASSERT(fd >= 0);
++  ssize_t read_bytes =
++      TEMP_FAILURE_RETRY_NO_SIGNAL_BLOCKER(recv(fd, buffer, num_bytes, 0));
++  ASSERT(EAGAIN == EWOULDBLOCK);
++  if (sync == kAsync) {
++    if (read_bytes == -1 && errno == EWOULDBLOCK) {
++      RearmSocket(fd, 1 << kInEvent);
++      return 0;
++    }
++    if (read_bytes >= 0) {
++      RearmSocket(fd, 1 << kInEvent);
++    }
++  }
++  return read_bytes;
+ }
+ 
+ intptr_t SocketBase::RecvFrom(intptr_t fd,
+@@ -53,8 +305,22 @@ intptr_t SocketBase::RecvFrom(intptr_t fd,
+                               intptr_t num_bytes,
+                               RawAddr* addr,
+                               SocketOpKind sync) {
+-  SetCtrUnsupported(CtrArea::kSocket);
+-  return -1;
++  ASSERT(fd >= 0);
++  memset(reinterpret_cast<void*>(addr), 0, sizeof(RawAddr));
++  addr->size = sizeof(sockaddr_in);
++  ssize_t read_bytes = TEMP_FAILURE_RETRY_NO_SIGNAL_BLOCKER(
++      recvfrom(fd, buffer, num_bytes, 0,
++               reinterpret_cast<struct sockaddr*>(&addr->addr), &addr->size));
++  if (sync == kAsync) {
++    if (read_bytes == -1 && errno == EWOULDBLOCK) {
++      RearmSocket(fd, 1 << kInEvent);
++      return 0;
++    }
++    if (read_bytes >= 0) {
++      RearmSocket(fd, 1 << kInEvent);
++    }
++  }
++  return read_bytes;
+ }
+ 
+ bool SocketControlMessage::is_file_descriptors_control_message() {
+@@ -67,7 +333,12 @@ intptr_t SocketBase::ReceiveMessage(intptr_t fd,
+                                     SocketControlMessage** p_messages,
+                                     SocketOpKind sync,
+                                     OSError* p_oserror) {
+-  SetCtrUnsupported(CtrArea::kSocket);
++  USE(fd);
++  USE(buffer);
++  USE(p_buffer_num_bytes);
++  USE(p_messages);
++  USE(sync);
++  errno = EOPNOTSUPP;
+   p_oserror->Reload();
+   return -1;
+ }
+@@ -75,15 +346,36 @@ intptr_t SocketBase::ReceiveMessage(intptr_t fd,
+ bool SocketBase::AvailableDatagram(intptr_t fd,
+                                    void* buffer,
+                                    intptr_t num_bytes) {
+-  return false;
++  ASSERT(fd >= 0);
++  ssize_t read_bytes = TEMP_FAILURE_RETRY_NO_SIGNAL_BLOCKER(
++      recvfrom(fd, buffer, num_bytes, MSG_PEEK | MSG_DONTWAIT, nullptr,
++               nullptr));
++  if (read_bytes < 0) {
++    if (errno == EAGAIN || errno == EWOULDBLOCK) {
++      RearmSocket(fd, 1 << kInEvent);
++    }
++    return false;
++  }
++  return true;
+ }
+ 
+ intptr_t SocketBase::WriteImpl(intptr_t fd,
+                                const void* buffer,
+                                intptr_t num_bytes,
+                                SocketOpKind sync) {
+-  SetCtrUnsupported(CtrArea::kSocket);
+-  return -1;
++  ASSERT(fd >= 0);
++  // SocketBase::Write loops calling WriteImpl until num_bytes_left == 0 or
++  // WriteImpl returns -1 with EWOULDBLOCK, so preserve -1/EWOULDBLOCK here.
++  ssize_t written =
++      TEMP_FAILURE_RETRY_NO_SIGNAL_BLOCKER(send(fd, buffer, num_bytes, 0));
++  if (sync == kAsync) {
++    if (written == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
++      RearmSocket(fd, 1 << kOutEvent);
++    } else if (written >= 0 && written < num_bytes) {
++      RearmSocket(fd, 1 << kOutEvent);
++    }
++  }
++  return written;
+ }
+ 
+ intptr_t SocketBase::SendTo(intptr_t fd,
+@@ -91,8 +383,21 @@ intptr_t SocketBase::SendTo(intptr_t fd,
+                             intptr_t num_bytes,
+                             const RawAddr& addr,
+                             SocketOpKind sync) {
+-  SetCtrUnsupported(CtrArea::kSocket);
+-  return -1;
++  ASSERT(fd >= 0);
++  if (addr.ss.ss_family != AF_INET) {
++    errno = EAFNOSUPPORT;
++    return -1;
++  }
++  ssize_t written_bytes = TEMP_FAILURE_RETRY_NO_SIGNAL_BLOCKER(
++      sendto(fd, buffer, num_bytes, 0,
++             reinterpret_cast<const struct sockaddr*>(&addr.addr),
++             sizeof(sockaddr_in)));
++  ASSERT(EAGAIN == EWOULDBLOCK);
++  if ((sync == kAsync) && (written_bytes == -1) && (errno == EWOULDBLOCK)) {
++    RearmSocket(fd, 1 << kOutEvent);
++    written_bytes = 0;
++  }
++  return written_bytes;
+ }
+ 
+ intptr_t SocketBase::SendMessage(intptr_t fd,
+@@ -102,32 +407,74 @@ intptr_t SocketBase::SendMessage(intptr_t fd,
+                                  intptr_t num_messages,
+                                  SocketOpKind sync,
+                                  OSError* p_oserror) {
+-  SetCtrUnsupported(CtrArea::kSocket);
++  USE(fd);
++  USE(buffer);
++  USE(num_bytes);
++  USE(messages);
++  USE(num_messages);
++  USE(sync);
++  errno = EOPNOTSUPP;
+   p_oserror->Reload();
+   return -1;
+ }
+ 
+ bool SocketBase::GetSocketName(intptr_t fd, RawAddr* raw) {
+-  SetCtrUnsupported(CtrArea::kSocket);
+-  return false;
++  ASSERT(fd >= 0);
++  ASSERT(raw != nullptr);
++  memset(reinterpret_cast<void*>(raw), 0, sizeof(RawAddr));
++  raw->size = sizeof(sockaddr_in);
++  return NO_RETRY_EXPECTED(getsockname(
++             fd, reinterpret_cast<struct sockaddr*>(&raw->addr), &raw->size)) ==
++         0;
+ }
+ 
+ intptr_t SocketBase::GetPort(intptr_t fd) {
+-  SetCtrUnsupported(CtrArea::kSocket);
+-  return -1;
++  ASSERT(fd >= 0);
++  RawAddr raw;
++  if (!GetSocketName(fd, &raw)) {
++    return 0;
++  }
++  return SocketAddress::GetAddrPort(raw);
+ }
+ 
+ SocketAddress* SocketBase::GetRemotePeer(intptr_t fd, intptr_t* port) {
+-  SetCtrUnsupported(CtrArea::kSocket);
+-  return nullptr;
++  ASSERT(fd >= 0);
++  RawAddr raw;
++  memset(reinterpret_cast<void*>(&raw), 0, sizeof(raw));
++  raw.size = sizeof(sockaddr_in);
++  if (NO_RETRY_EXPECTED(getpeername(
++          fd, reinterpret_cast<struct sockaddr*>(&raw.addr), &raw.size)) != 0) {
++    return nullptr;
++  }
++  *port = SocketAddress::GetAddrPort(raw);
++  return new SocketAddress(raw);
+ }
+ 
+ void SocketBase::GetError(intptr_t fd, OSError* os_error) {
+-  SetCtrUnsupported(CtrArea::kSocket);
++  socklen_t len = sizeof(int);
++  int err = 0;
++  if (NO_RETRY_EXPECTED(getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len)) ==
++      0) {
++    errno = err;
++  }
+   os_error->Reload();
+ }
+ 
+ int SocketBase::GetType(intptr_t fd) {
++  struct stat buf;
++  int result = TEMP_FAILURE_RETRY_NO_SIGNAL_BLOCKER(fstat(fd, &buf));
++  if (result == -1) {
++    return -1;
++  }
++  if (S_ISCHR(buf.st_mode)) {
++    return File::kTerminal;
++  }
++  if (S_ISFIFO(buf.st_mode)) {
++    return File::kPipe;
++  }
++  if (S_ISREG(buf.st_mode)) {
++    return File::kFile;
++  }
+   return File::kOther;
+ }
+ 
+@@ -138,80 +485,271 @@ intptr_t SocketBase::GetStdioHandle(intptr_t num) {
+ AddressList<SocketAddress>* SocketBase::LookupAddress(const char* host,
+                                                       int type,
+                                                       OSError** os_error) {
+-  SetCtrUnsupported(CtrArea::kInternetAddress);
+-  *os_error = new OSError();
+-  return nullptr;
++  ASSERT(*os_error == nullptr);
++  if (type == SocketAddress::TYPE_IPV6) {
++    *os_error = new OSError(EAI_FAMILY, gai_strerror(EAI_FAMILY),
++                            OSError::kGetAddressInfo);
++    return nullptr;
++  }
++
++  struct in_addr ipv4_bin;
++  if (ParseStrictIPv4(host, &ipv4_bin)) {
++    RawAddr raw;
++    memset(reinterpret_cast<void*>(&raw), 0, sizeof(raw));
++    raw.in.sin_family = AF_INET;
++    raw.in.sin_addr = ipv4_bin;
++    raw.size = sizeof(sockaddr_in);
++    auto* addresses = new AddressList<SocketAddress>(1);
++    addresses->SetAt(0, new SocketAddress(raw));
++    return addresses;
++  }
++
++  struct in6_addr ipv6_bin;
++  if (ParseIPv6Literal(host, &ipv6_bin)) {
++    *os_error = new OSError(EAI_FAMILY, gai_strerror(EAI_FAMILY),
++                            OSError::kGetAddressInfo);
++    return nullptr;
++  }
++
++  // Reject legacy inet_aton forms like "127.1" or "0x7f.1", matching Linux.
++  if (inet_aton(host, &ipv4_bin) != 0) {
++    *os_error = new OSError(EAI_NONAME, gai_strerror(EAI_NONAME),
++                            OSError::kGetAddressInfo);
++    return nullptr;
++  }
++
++  struct addrinfo hints;
++  memset(&hints, 0, sizeof(hints));
++  hints.ai_family = AF_INET;
++  hints.ai_socktype = SOCK_STREAM;
++  hints.ai_protocol = IPPROTO_TCP;
++
++  struct addrinfo* info = nullptr;
++  int status = NO_RETRY_EXPECTED(getaddrinfo(host, nullptr, &hints, &info));
++  if (status != 0) {
++    *os_error =
++        new OSError(status, gai_strerror(status), OSError::kGetAddressInfo);
++    return nullptr;
++  }
++
++  intptr_t count = 0;
++  for (struct addrinfo* c = info; c != nullptr; c = c->ai_next) {
++    if (c->ai_addr != nullptr && c->ai_family == AF_INET) {
++      count++;
++    }
++  }
++  if (count == 0) {
++    freeaddrinfo(info);
++    *os_error = new OSError(EAI_NONAME, gai_strerror(EAI_NONAME),
++                            OSError::kGetAddressInfo);
++    return nullptr;
++  }
++
++  AddressList<SocketAddress>* addresses = new AddressList<SocketAddress>(count);
++  intptr_t i = 0;
++  for (struct addrinfo* c = info; c != nullptr; c = c->ai_next) {
++    if (c->ai_addr != nullptr && c->ai_family == AF_INET) {
++      addresses->SetAt(i, new SocketAddress(RawAddr::FromInet4or6(c->ai_addr)));
++      i++;
++    }
++  }
++  freeaddrinfo(info);
++  return addresses;
+ }
+ 
+ bool SocketBase::ReverseLookup(const RawAddr& addr,
+                                char* host,
+                                intptr_t host_len,
+                                OSError** os_error) {
+-  SetCtrUnsupported(CtrArea::kInternetAddress);
+-  *os_error = new OSError();
+-  return false;
++  ASSERT(host_len >= NI_MAXHOST);
++  ASSERT(*os_error == nullptr);
++  if (addr.ss.ss_family != AF_INET) {
++    *os_error = new OSError(EAI_FAMILY, gai_strerror(EAI_FAMILY),
++                            OSError::kGetAddressInfo);
++    return false;
++  }
++  int status = NO_RETRY_EXPECTED(getnameinfo(
++      reinterpret_cast<const struct sockaddr*>(&addr.addr), sizeof(sockaddr_in),
++      host, static_cast<socklen_t>(host_len), nullptr, 0, NI_NAMEREQD));
++  if (status != 0) {
++    *os_error =
++        new OSError(status, gai_strerror(status), OSError::kGetAddressInfo);
++    return false;
++  }
++  return true;
+ }
+ 
+ bool SocketBase::ParseAddress(int type, const char* address, RawAddr* addr) {
++  if (type == SocketAddress::TYPE_IPV4) {
++    return ParseStrictIPv4(address, &addr->in.sin_addr);
++  }
++  if (type == SocketAddress::TYPE_IPV6) {
++    return ParseIPv6Literal(address, &addr->in6.sin6_addr);
++  }
+   return false;
+ }
+ 
+ AddressList<InterfaceSocketAddress>* SocketBase::ListInterfaces(
+     int type,
+     OSError** os_error) {
+-  SetCtrUnsupported(CtrArea::kNetworkInterface);
+-  *os_error = new OSError();
+-  return nullptr;
++  USE(os_error);
++  if (type == SocketAddress::TYPE_IPV6) {
++    return new AddressList<InterfaceSocketAddress>(0);
++  }
++
++  struct in_addr ip = {};
++  struct in_addr netmask = {};
++  struct in_addr broadcast = {};
++  const bool has_wlan =
++      (SOCU_GetIPInfo(&ip, &netmask, &broadcast) == 0) && (ip.s_addr != 0);
++
++  const intptr_t count = 1 + (has_wlan ? 1 : 0);
++  auto* addresses = new AddressList<InterfaceSocketAddress>(count);
++
++  intptr_t index = 0;
++  // Loopback interface (Dart filters includeLoopback in socket_patch.dart).
++  {
++    RawAddr lo;
++    memset(reinterpret_cast<void*>(&lo), 0, sizeof(lo));
++    lo.in.sin_family = AF_INET;
++    lo.in.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++    lo.size = sizeof(sockaddr_in);
++    addresses->SetAt(
++        index++,
++        new InterfaceSocketAddress(lo, DartUtils::ScopedCopyCString("lo"), 1,
++                                   8));
++  }
++
++  if (has_wlan) {
++    RawAddr wlan;
++    memset(reinterpret_cast<void*>(&wlan), 0, sizeof(wlan));
++    wlan.in.sin_family = AF_INET;
++    wlan.in.sin_addr = ip;
++    wlan.size = sizeof(sockaddr_in);
++    const intptr_t prefix = Utils::CountOneBits32(ntohl(netmask.s_addr));
++    addresses->SetAt(
++        index++,
++        new InterfaceSocketAddress(wlan, DartUtils::ScopedCopyCString("wlan0"),
++                                   2, prefix));
++  }
++
++  return addresses;
++}
++
++void SocketBase::Close(intptr_t fd) {
++  ASSERT(fd >= 0);
++  close(fd);
+ }
+ 
+-void SocketBase::Close(intptr_t fd) {}
+-
+ bool SocketBase::RawAddrToString(RawAddr* addr, char* str) {
++  if (addr->addr.sa_family == AF_INET) {
++    return inet_ntop(AF_INET, &addr->in.sin_addr, str, INET_ADDRSTRLEN) !=
++           nullptr;
++  }
++  if (addr->addr.sa_family == AF_INET6) {
++    return FormatIPv6Literal(addr->in6.sin6_addr, str, INET6_ADDRSTRLEN);
++  }
+   return false;
+ }
+ 
+ bool SocketBase::GetNoDelay(intptr_t fd, bool* enabled) {
+-  SetCtrUnsupported(CtrArea::kSocket);
+-  return false;
++  int on = 0;
++  socklen_t len = sizeof(on);
++  int err = NO_RETRY_EXPECTED(getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on,
++                                         &len));
++  if (err == 0) {
++    *enabled = (on != 0);
++  }
++  return err == 0;
+ }
+ 
+ bool SocketBase::SetNoDelay(intptr_t fd, bool enabled) {
+-  SetCtrUnsupported(CtrArea::kSocket);
+-  return false;
++  int on = enabled ? 1 : 0;
++  return NO_RETRY_EXPECTED(
++             setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on))) == 0;
+ }
+ 
+ bool SocketBase::GetMulticastLoop(intptr_t fd,
+                                   intptr_t protocol,
+                                   bool* enabled) {
+-  SetCtrUnsupported(CtrArea::kSocket);
++  if (protocol != SocketAddress::TYPE_IPV4) {
++    errno = EAFNOSUPPORT;
++    return false;
++  }
++  int on = 0;
++  socklen_t len = sizeof(on);
++  if (NO_RETRY_EXPECTED(
++          getsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &on, &len)) == 0) {
++    const int value =
++        (len == 1) ? static_cast<int>(*reinterpret_cast<uint8_t*>(&on)) : on;
++    *enabled = (value != 0);
++    return true;
++  }
+   return false;
+ }
+ 
+ bool SocketBase::SetMulticastLoop(intptr_t fd,
+                                   intptr_t protocol,
+                                   bool enabled) {
+-  SetCtrUnsupported(CtrArea::kSocket);
+-  return false;
++  if (protocol != SocketAddress::TYPE_IPV4) {
++    errno = EAFNOSUPPORT;
++    return false;
++  }
++  int on = enabled ? 1 : 0;
++  return NO_RETRY_EXPECTED(setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &on,
++                                      sizeof(on))) == 0;
+ }
+ 
+ bool SocketBase::GetMulticastHops(intptr_t fd, intptr_t protocol, int* value) {
+-  SetCtrUnsupported(CtrArea::kSocket);
++  if (protocol != SocketAddress::TYPE_IPV4) {
++    errno = EAFNOSUPPORT;
++    return false;
++  }
++  int v = 0;
++  socklen_t len = sizeof(v);
++  if (NO_RETRY_EXPECTED(
++          getsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &v, &len)) == 0) {
++    *value =
++        (len == 1) ? static_cast<int>(*reinterpret_cast<uint8_t*>(&v)) : v;
++    return true;
++  }
+   return false;
+ }
+ 
+ bool SocketBase::SetMulticastHops(intptr_t fd, intptr_t protocol, int value) {
+-  SetCtrUnsupported(CtrArea::kSocket);
+-  return false;
++  if (protocol != SocketAddress::TYPE_IPV4) {
++    errno = EAFNOSUPPORT;
++    return false;
++  }
++  int v = value;
++  return NO_RETRY_EXPECTED(
++             setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &v, sizeof(v))) == 0;
+ }
+ 
+ bool SocketBase::GetBroadcast(intptr_t fd, bool* enabled) {
+-  SetCtrUnsupported(CtrArea::kSocket);
+-  return false;
++  // libctru defines SO_BROADCAST as 0 (always permitted on UDP sockets).
++  int type = 0;
++  socklen_t len = sizeof(type);
++  if (NO_RETRY_EXPECTED(getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len)) !=
++      0) {
++    return false;
++  }
++  *enabled = true;
++  return true;
+ }
+ 
+ bool SocketBase::SetBroadcast(intptr_t fd, bool enabled) {
+-  SetCtrUnsupported(CtrArea::kSocket);
+-  return false;
++  int type = 0;
++  socklen_t len = sizeof(type);
++  if (NO_RETRY_EXPECTED(getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len)) !=
++      0) {
++    return false;
++  }
++  if (!enabled) {
++    errno = EOPNOTSUPP;
++    return false;
++  }
++  return true;
+ }
+ 
+ bool SocketBase::GetOption(intptr_t fd,
+@@ -219,8 +757,10 @@ bool SocketBase::GetOption(intptr_t fd,
+                            int option,
+                            char* data,
+                            unsigned int* length) {
+-  SetCtrUnsupported(CtrArea::kSocket);
+-  return false;
++  socklen_t optlen = static_cast<socklen_t>(*length);
++  auto result = NO_RETRY_EXPECTED(getsockopt(fd, level, option, data, &optlen));
++  *length = static_cast<unsigned int>(optlen);
++  return result == 0;
+ }
+ 
+ bool SocketBase::SetOption(intptr_t fd,
+@@ -228,24 +768,49 @@ bool SocketBase::SetOption(intptr_t fd,
+                            int option,
+                            const char* data,
+                            int length) {
+-  SetCtrUnsupported(CtrArea::kSocket);
+-  return false;
++  return NO_RETRY_EXPECTED(setsockopt(fd, level, option, data, length)) == 0;
+ }
+ 
+ bool SocketBase::JoinMulticast(intptr_t fd,
+                                const RawAddr& addr,
+-                               const RawAddr&,
++                               const RawAddr& interface,
+                                int interfaceIndex) {
+-  SetCtrUnsupported(CtrArea::kSocket);
+-  return false;
++  USE(interfaceIndex);
++  if (addr.ss.ss_family != AF_INET) {
++    errno = EAFNOSUPPORT;
++    return false;
++  }
++  struct ip_mreq mreq;
++  memset(&mreq, 0, sizeof(mreq));
++  mreq.imr_multiaddr = addr.in.sin_addr;
++  if (interface.ss.ss_family == AF_INET) {
++    mreq.imr_interface = interface.in.sin_addr;
++  } else {
++    mreq.imr_interface.s_addr = htonl(INADDR_ANY);
++  }
++  return NO_RETRY_EXPECTED(setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq,
++                                      sizeof(mreq))) == 0;
+ }
+ 
+ bool SocketBase::LeaveMulticast(intptr_t fd,
+                                 const RawAddr& addr,
+-                                const RawAddr&,
++                                const RawAddr& interface,
+                                 int interfaceIndex) {
+-  SetCtrUnsupported(CtrArea::kSocket);
+-  return false;
++  USE(interfaceIndex);
++  if (addr.ss.ss_family != AF_INET) {
++    errno = EAFNOSUPPORT;
++    return false;
++  }
++  struct ip_mreq mreq;
++  memset(&mreq, 0, sizeof(mreq));
++  mreq.imr_multiaddr = addr.in.sin_addr;
++  if (interface.ss.ss_family == AF_INET) {
++    mreq.imr_interface = interface.in.sin_addr;
++  } else {
++    mreq.imr_interface.s_addr = htonl(INADDR_ANY);
++  }
++  return NO_RETRY_EXPECTED(setsockopt(fd, IPPROTO_IP, IP_DROP_MEMBERSHIP, &mreq,
++                                      sizeof(mreq))) == 0;
+ }
+ 
+ }  // namespace bin
+diff --git a/runtime/bin/socket_ctr.cc b/runtime/bin/socket_ctr.cc
+index c036337c..538b6987 100644
+--- a/runtime/bin/socket_ctr.cc
++++ b/runtime/bin/socket_ctr.cc
+@@ -7,11 +7,56 @@
+ 
+ #include "bin/socket.h"
+ 
+-#include "bin/unsupported_ctr.h"
++#include <errno.h>  // NOLINT
++
++#include "bin/fdutils.h"
++#include "platform/signal_blocker.h"
++#include "platform/syslog.h"
++#include "platform/utils.h"
+ 
+ namespace dart {
+ namespace bin {
+ 
++namespace {
++
++constexpr int kDefaultListenBacklog = 128;
++
++intptr_t CreateStreamSocket(const RawAddr& addr) {
++  if (addr.ss.ss_family != AF_INET) {
++    errno = EAFNOSUPPORT;
++    return -1;
++  }
++  intptr_t fd = NO_RETRY_EXPECTED(socket(AF_INET, SOCK_STREAM, 0));
++  if (fd < 0) {
++    return -1;
++  }
++  if (!FDUtils::SetNonBlocking(fd)) {
++    FDUtils::SaveErrorAndClose(fd);
++    return -1;
++  }
++  return fd;
++}
++
++intptr_t ConnectStreamSocket(intptr_t fd, const RawAddr& addr) {
++  intptr_t result = TEMP_FAILURE_RETRY_NO_SIGNAL_BLOCKER(
++      connect(fd, reinterpret_cast<const struct sockaddr*>(&addr.addr),
++              sizeof(sockaddr_in)));
++  if (result == 0 || errno == EINPROGRESS) {
++    return fd;
++  }
++  FDUtils::SaveErrorAndClose(fd);
++  return -1;
++}
++
++bool IsTemporaryAcceptError(int error) {
++  return error == EAGAIN || error == EWOULDBLOCK || error == ENETDOWN ||
++         error == EPROTO || error == ENOPROTOOPT || error == EHOSTDOWN ||
++         error == EHOSTUNREACH || error == EOPNOTSUPP ||
++         error == ENETUNREACH;
++}
++
++}  // namespace
++
+ Socket::Socket(intptr_t fd)
+     : ReferenceCounted(),
+       fd_(fd),
+@@ -28,24 +73,50 @@ void Socket::SetClosedFd() {
+ }
+ 
+ intptr_t Socket::CreateConnect(const RawAddr& addr) {
+-  SetCtrUnsupported(CtrArea::kSocket);
+-  return -1;
++  intptr_t fd = CreateStreamSocket(addr);
++  if (fd < 0) {
++    return fd;
++  }
++  return ConnectStreamSocket(fd, addr);
+ }
+ 
+ intptr_t Socket::CreateUnixDomainConnect(const RawAddr& addr) {
+-  SetCtrUnsupported(CtrArea::kSocket);
++  USE(addr);
++  errno = EAFNOSUPPORT;
+   return -1;
+ }
+ 
+ intptr_t Socket::CreateBindConnect(const RawAddr& addr,
+                                    const RawAddr& source_addr) {
+-  SetCtrUnsupported(CtrArea::kSocket);
+-  return -1;
++  if (addr.ss.ss_family != AF_INET || source_addr.ss.ss_family != AF_INET) {
++    errno = EAFNOSUPPORT;
++    return -1;
++  }
++  intptr_t fd = CreateStreamSocket(addr);
++  if (fd < 0) {
++    return fd;
++  }
++
++  int optval = 1;
++  VOID_NO_RETRY_EXPECTED(
++      setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &optval, sizeof(optval)));
++
++  intptr_t result = TEMP_FAILURE_RETRY_NO_SIGNAL_BLOCKER(
++      bind(fd, reinterpret_cast<const struct sockaddr*>(&source_addr.addr),
++           sizeof(sockaddr_in)));
++  if (result != 0) {
++    FDUtils::SaveErrorAndClose(fd);
++    return -1;
++  }
++
++  return ConnectStreamSocket(fd, addr);
+ }
+ 
+ intptr_t Socket::CreateUnixDomainBindConnect(const RawAddr& addr,
+                                              const RawAddr& source_addr) {
+-  SetCtrUnsupported(CtrArea::kSocket);
++  USE(addr);
++  USE(source_addr);
++  errno = EAFNOSUPPORT;
+   return -1;
+ }
+ 
+@@ -53,31 +124,122 @@ intptr_t Socket::CreateBindDatagram(const RawAddr& addr,
+                                     bool reuseAddress,
+                                     bool reusePort,
+                                     int ttl) {
+-  SetCtrUnsupported(CtrArea::kSocket);
+-  return -1;
++  if (addr.ss.ss_family != AF_INET) {
++    errno = EAFNOSUPPORT;
++    return -1;
++  }
++  intptr_t fd = NO_RETRY_EXPECTED(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
++  if (fd < 0) {
++    return -1;
++  }
++  if (!FDUtils::SetNonBlocking(fd)) {
++    FDUtils::SaveErrorAndClose(fd);
++    return -1;
++  }
++
++  if (reuseAddress) {
++    int optval = 1;
++    VOID_NO_RETRY_EXPECTED(
++        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &optval, sizeof(optval)));
++  }
++
++  if (reusePort) {
++    Syslog::PrintErr(
++        "Dart Socket ERROR: %s:%d: `reusePort` not supported on this "
++        "platform.",
++        __FILE__, __LINE__);
++  }
++
++  if (!SocketBase::SetMulticastHops(fd, SocketAddress::TYPE_IPV4, ttl)) {
++    // Some soc:U implementations reject IP_MULTICAST_TTL for default ttl=1
++    // unicast binds; surface real errors when the caller requested a non-default
++    // TTL, and allow ENOPROTOOPT/EINVAL when ttl == 1.
++    if (ttl != 1 || (errno != ENOPROTOOPT && errno != EOPNOTSUPP &&
++                     errno != EINVAL)) {
++      FDUtils::SaveErrorAndClose(fd);
++      return -1;
++    }
++  }
++
++  if (NO_RETRY_EXPECTED(
++          bind(fd, reinterpret_cast<const struct sockaddr*>(&addr.addr),
++               sizeof(sockaddr_in))) < 0) {
++    FDUtils::SaveErrorAndClose(fd);
++    return -1;
++  }
++  return fd;
+ }
+ 
+ intptr_t ServerSocket::CreateBindListen(const RawAddr& addr,
+                                         intptr_t backlog,
+                                         bool v6_only) {
+-  SetCtrUnsupported(CtrArea::kSocket);
+-  return -1;
++  USE(v6_only);
++  intptr_t fd = CreateStreamSocket(addr);
++  if (fd < 0) {
++    return -1;
++  }
++
++  int optval = 1;
++  VOID_NO_RETRY_EXPECTED(
++      setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &optval, sizeof(optval)));
++
++  if (NO_RETRY_EXPECTED(
++          bind(fd, reinterpret_cast<const struct sockaddr*>(&addr.addr),
++               sizeof(sockaddr_in))) < 0) {
++    FDUtils::SaveErrorAndClose(fd);
++    return -1;
++  }
++
++  // Avoid ephemeral port 65535 (disallowed by some clients), matching Linux.
++  if ((SocketAddress::GetAddrPort(addr) == 0) &&
++      (SocketBase::GetPort(fd) == 65535)) {
++    intptr_t new_fd = CreateBindListen(addr, backlog, v6_only);
++    FDUtils::SaveErrorAndClose(fd);
++    return new_fd;
++  }
++
++  if (NO_RETRY_EXPECTED(
++          listen(fd, backlog > 0 ? static_cast<int>(backlog)
++                                 : kDefaultListenBacklog)) != 0) {
++    FDUtils::SaveErrorAndClose(fd);
++    return -1;
++  }
++
++  return fd;
+ }
+ 
+ intptr_t ServerSocket::CreateUnixDomainBindListen(const RawAddr& addr,
+                                                   intptr_t backlog) {
+-  SetCtrUnsupported(CtrArea::kSocket);
++  USE(addr);
++  USE(backlog);
++  errno = EAFNOSUPPORT;
+   return -1;
+ }
+ 
+ bool ServerSocket::StartAccept(intptr_t fd) {
+-  SetCtrUnsupported(CtrArea::kSocket);
+-  return false;
++  USE(fd);
++  return true;
+ }
+ 
+ intptr_t ServerSocket::Accept(intptr_t fd) {
+-  SetCtrUnsupported(CtrArea::kSocket);
+-  return -1;
++  RawAddr client_addr;
++  memset(reinterpret_cast<void*>(&client_addr), 0, sizeof(client_addr));
++  client_addr.size = sizeof(sockaddr_in);
++  intptr_t client_fd = TEMP_FAILURE_RETRY_NO_SIGNAL_BLOCKER(
++      accept(fd, reinterpret_cast<struct sockaddr*>(&client_addr.addr),
++             &client_addr.size));
++  if (client_fd == -1) {
++    if (IsTemporaryAcceptError(errno)) {
++      ASSERT(kTemporaryFailure != -1);
++      return kTemporaryFailure;
++    }
++    return -1;
++  }
++  if (!FDUtils::SetNonBlocking(client_fd)) {
++    FDUtils::SaveErrorAndClose(client_fd);
++    return -1;
++  }
++  return client_fd;
+ }
+ 
+ }  // namespace bin
+diff --git a/runtime/bin/sync_socket_ctr.cc b/runtime/bin/sync_socket_ctr.cc
+index 893ecca7..929614c9 100644
+--- a/runtime/bin/sync_socket_ctr.cc
++++ b/runtime/bin/sync_socket_ctr.cc
+@@ -7,7 +7,11 @@
+ 
+ #include "bin/sync_socket.h"
+ 
+-#include "bin/unsupported_ctr.h"
++#include <errno.h>  // NOLINT
++
++#include "bin/fdutils.h"
++#include "bin/socket_base.h"
++#include "platform/signal_blocker.h"
+ 
+ namespace dart {
+ namespace bin {
+@@ -17,44 +21,59 @@ bool SynchronousSocket::Initialize() {
+ }
+ 
+ intptr_t SynchronousSocket::CreateConnect(const RawAddr& addr) {
+-  SetCtrUnsupported(CtrArea::kRawSynchronousSocket);
++  if (addr.ss.ss_family != AF_INET) {
++    errno = EAFNOSUPPORT;
++    return -1;
++  }
++  intptr_t fd = NO_RETRY_EXPECTED(socket(AF_INET, SOCK_STREAM, 0));
++  if (fd < 0) {
++    return -1;
++  }
++  intptr_t result = TEMP_FAILURE_RETRY_NO_SIGNAL_BLOCKER(
++      connect(fd, reinterpret_cast<const struct sockaddr*>(&addr.addr),
++              sizeof(sockaddr_in)));
++  if (result == 0) {
++    return fd;
++  }
++  FDUtils::SaveErrorAndClose(fd);
+   return -1;
+ }
+ 
+ intptr_t SynchronousSocket::Available(intptr_t fd) {
+-  SetCtrUnsupported(CtrArea::kRawSynchronousSocket);
+-  return -1;
++  return SocketBase::Available(fd);
+ }
+ 
+ intptr_t SynchronousSocket::GetPort(intptr_t fd) {
+-  SetCtrUnsupported(CtrArea::kRawSynchronousSocket);
+-  return -1;
++  return SocketBase::GetPort(fd);
+ }
+ 
+ SocketAddress* SynchronousSocket::GetRemotePeer(intptr_t fd, intptr_t* port) {
+-  SetCtrUnsupported(CtrArea::kRawSynchronousSocket);
+-  return nullptr;
++  return SocketBase::GetRemotePeer(fd, port);
+ }
+ 
+ intptr_t SynchronousSocket::Read(intptr_t fd,
+                                  void* buffer,
+                                  intptr_t num_bytes) {
+-  SetCtrUnsupported(CtrArea::kRawSynchronousSocket);
+-  return -1;
++  return SocketBase::Read(fd, buffer, num_bytes, SocketBase::kSync);
+ }
+ 
+ intptr_t SynchronousSocket::Write(intptr_t fd,
+                                   const void* buffer,
+                                   intptr_t num_bytes) {
+-  SetCtrUnsupported(CtrArea::kRawSynchronousSocket);
+-  return -1;
++  return SocketBase::Write(fd, buffer, num_bytes, SocketBase::kSync);
+ }
+ 
+-void SynchronousSocket::ShutdownRead(intptr_t fd) {}
++void SynchronousSocket::ShutdownRead(intptr_t fd) {
++  VOID_NO_RETRY_EXPECTED(shutdown(fd, SHUT_RD));
++}
+ 
+-void SynchronousSocket::ShutdownWrite(intptr_t fd) {}
++void SynchronousSocket::ShutdownWrite(intptr_t fd) {
++  VOID_NO_RETRY_EXPECTED(shutdown(fd, SHUT_WR));
++}
+ 
+-void SynchronousSocket::Close(intptr_t fd) {}
++void SynchronousSocket::Close(intptr_t fd) {
++  SocketBase::Close(fd);
++}
+ 
+ }  // namespace bin
+ }  // namespace dart
+diff --git a/runtime/bin/unsupported_ctr.h b/runtime/bin/unsupported_ctr.h
+index 368a3fd1..39507b74 100644
+--- a/runtime/bin/unsupported_ctr.h
++++ b/runtime/bin/unsupported_ctr.h
+@@ -14,18 +14,14 @@
+ namespace dart {
+ namespace bin {
+ 
+-// dart:io areas that are not yet ported to CTR.
++// dart:io areas that are not supported on CTR.
+ enum class CtrArea {
+   kFile,
+   kFileSystemWatcher,
+-  kInternetAddress,
+   kLink,
+-  kNetworkInterface,
+   kPipe,
+   kProcess,
+-  kRawSynchronousSocket,
+   kSignal,
+-  kSocket,
+   kCount,
+ };
+ 
+diff --git a/runtime/bin/utils_ctr.cc b/runtime/bin/utils_ctr.cc
+index 479644ca..33fa4545 100644
+--- a/runtime/bin/utils_ctr.cc
++++ b/runtime/bin/utils_ctr.cc
+@@ -20,14 +20,10 @@ namespace bin {
+ static const char* const kAreaNames[] = {
+     "File",
+     "FileSystemWatcher",
+-    "InternetAddress",
+     "Link",
+-    "NetworkInterface",
+     "Pipe",
+     "Process",
+-    "RawSynchronousSocket",
+     "Signal",
+-    "Socket",
+ };
+ static_assert(ARRAY_SIZE(kAreaNames) == static_cast<int>(CtrArea::kCount));
+ 

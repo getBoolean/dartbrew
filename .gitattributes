@@ -4,6 +4,7 @@
 # Integrity-checked inputs must keep the same bytes in Windows checkouts.
 toolchain/patches/dart/*.patch text eol=lf whitespace=-blank-at-eol
 toolchain/patches/icu/*.patch text eol=lf whitespace=-blank-at-eol
+toolchain/patches/boringssl/*.patch text eol=lf whitespace=-blank-at-eol
 toolchain/*.specs text eol=lf
 
 # Preserve upstream distribution notices byte for byte.

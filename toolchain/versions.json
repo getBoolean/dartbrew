@@ -129,6 +129,14 @@
     {
       "path": "patches/dart/0031-ctr-condvar-waiter-queue.patch",
       "sha256": "67d65be0db2400df4267505846ce6858469bc71800ab4442835e2eceedb31ee1"
+    },
+    {
+      "path": "patches/dart/0032-ctr-sockets.patch",
+      "sha256": "c9eb5501f6451ad99cd2e3c141ac377c2569407a9295b7c0997d4b3b0b585e5f"
+    },
+    {
+      "path": "patches/dart/0033-ctr-boringssl-tls.patch",
+      "sha256": "9792561caa406159a6847f5b26f44f5fca2dd4142751edcc140043dd9f7da7d2"
     }
   ],
   "dependencies": {
@@ -183,6 +191,22 @@
           "sha256": "a8f2e2b6acdd75065ecb8c5446d6fa55bde257f48b342ea06a5ee8e9b9cd658f"
         }
       ]
+    },
+    "boringssl": {
+      "repository": "https://boringssl.googlesource.com/boringssl.git",
+      "revision": "c7eb007fd10627f1abb41a3e368b85e24cd20af9",
+      "patches": [
+        {
+          "path": "patches/boringssl/0001-ctr-newlib-uint32.patch",
+          "sha256": "711bca9fdb9b7812d2ae65807326ce8402c857d56a967b469eddc676d433e9a9"
+        }
+      ]
+    },
+    "root_certificates": {
+      "package": "ca-certificates",
+      "version": "20230311+deb12u1",
+      "source": "Mozilla NSS CA root store (Debian ca-certificates bundle)",
+      "sha256": "a3413a37a8e09cc21b2c11c9ffb23d92d2fc9d1933c9e7617f5c4fba4f72d37d"
     }
   },
   "container": {
