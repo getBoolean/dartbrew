@@ -1,0 +1,11 @@
+name: package_entry
+description: Self-contained CTR package fixture exercising imports, defines, assets, and arguments.
+publish_to: none
+
+environment:
+  sdk: '>=3.11.0 <4.0.0'
+
+dartbrew:
+  title: package_entry
+  assets:
+    - data/

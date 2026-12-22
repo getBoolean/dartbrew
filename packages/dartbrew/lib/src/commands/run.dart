@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:args/args.dart';
 import 'package:args/command_runner.dart';
 import 'package:path/path.dart' as p;
 
@@ -57,6 +58,9 @@ class _RunCommand extends Command<int> {
   final StringSink _out;
   final StringSink _err;
 
+  @override
+  final ArgParser argParser = ArgParser(allowTrailingOptions: false);
+
   _RunCommand(this._runner, this._out, this._err) {
     addDeviceRunOptions(argParser);
     argParser.addFlag(
@@ -75,18 +79,19 @@ class _RunCommand extends Command<int> {
   String get description => 'Run a Dart program on a device.';
 
   @override
-  String get invocation => 'dartbrew run [arguments] [<entry.dart>]';
+  String get invocation =>
+      'dartbrew run [arguments] [<entry.dart> [<program-args...>]]';
 
   @override
   Future<int> run() async {
     final args = argResults!;
-    if (args.rest.length > 1) {
-      throw UsageException('run takes at most one entrypoint.', usage);
-    }
     final settings = DeviceRunSettings.parse(args, usage);
     final path = args.rest.isEmpty
         ? p.join(settings.project, 'bin', 'main.dart')
-        : args.rest.single;
+        : args.rest.first;
+    final appArguments = args.rest.length > 1
+        ? args.rest.sublist(1)
+        : const <String>[];
     if (!File(path).existsSync()) {
       throw UsageException('No entrypoint at $path.', usage);
     }
@@ -103,6 +108,7 @@ class _RunCommand extends Command<int> {
       run = await _runner(
         settings,
         entry: entry,
+        appArguments: appArguments,
         onOutput: _out.writeln,
         err: _err,
       );

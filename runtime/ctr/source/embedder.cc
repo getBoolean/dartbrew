@@ -86,8 +86,18 @@ bool Embedder::Bootstrap() {
   Dart_Handle string_type = Dart_GetNonNullableType(
       Library("dart:core"), String("String"), 0, nullptr);
   if (!Check(string_type)) return false;
-  Dart_Handle arguments = Dart_NewListOfType(string_type, 0);
+  Dart_Handle arguments = Dart_NewListOfTypeFilled(
+      string_type, Dart_EmptyString(), static_cast<intptr_t>(args_.size()));
   if (!Check(arguments)) return false;
+  for (size_t i = 0; i < args_.size(); ++i) {
+    Dart_Handle item = Dart_NewStringFromUTF8(
+        reinterpret_cast<const uint8_t*>(args_[i].data()),
+        static_cast<intptr_t>(args_[i].size()));
+    if (!Check(item) ||
+        !Check(Dart_ListSetAt(arguments, static_cast<intptr_t>(i), item))) {
+      return false;
+    }
+  }
   Dart_Handle args[] = {main, arguments};
   // Schedule main as a VM message, so the VM drains its microtasks too.
   if (!Check(Call(isolate, "_startMainIsolate", 2, args))) return false;

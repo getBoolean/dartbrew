@@ -42,9 +42,12 @@ and exits 1.
 **Cfg file.** Eight `key=value` lines in this order, each ending in a newline:
 `schema`, `run_id`, `fixture`, `mode`, `compatibility`, `artifact_sha256`,
 `build_id`, `environment`. Schema `1` allows nothing after them. Schema `2`
-allows one more line, `host=<a>.<b>.<c>.<d>:<port>` (dotted-decimal IPv4 with
-octets 0-255, port 1-65535, no spaces, newline-terminated), and nothing after
-it. Any other ninth line is rejected.
+allows up to two optional lines in order: `host=<a>.<b>.<c>.<d>:<port>`
+(dotted-decimal IPv4 with octets 0-255, port 1-65535, no spaces,
+newline-terminated) and `args=<base64url>` (an unpadded base64url-encoded
+UTF-8 JSON array of strings, at most 2048 encoded bytes, forwarded to Dart
+`main(List<String>)`). Any other, duplicate, out-of-order, or malformed line
+is rejected.
 
 **Argv tokens.** Each is one argv entry; order is free and each may appear once.
 
@@ -59,6 +62,7 @@ it. Any other ninth line is rejected.
 | `--ctr-run=compatibility=<64 hex>` | no | must equal the linked value |
 | `--ctr-run=build_id=<64 hex>` | no | must equal the linked value |
 | `--ctr-host-port=<1-65535>` | no | host listener port |
+| `--ctr-args=<base64url>` | no | unpadded base64url UTF-8 JSON array of app args (<= 2048 bytes) |
 
 Omitted optional keys take the values linked into the application. Unknown
 `--ctr-` tokens and repeated keys are rejected; entries without the `--ctr-`

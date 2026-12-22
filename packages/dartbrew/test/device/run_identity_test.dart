@@ -104,6 +104,28 @@ void main() {
         ],
       );
     });
+
+    test('encodes non-empty application arguments in both cfg and argv', () {
+      const appArgs = ['hello world', '', '--ctr-run=x', 'café'];
+      final encoded = encodeRunArguments(appArgs);
+      expect(encoded, isNotNull);
+      expect(encoded, isNot(contains('=')));
+      final identity = RunIdentity.ofBuild(
+        _build,
+        schema: 2,
+        environment: RunEnvironment.azahar,
+        runId: _runId,
+        arguments: appArgs,
+      );
+      expect(
+        identity.runConfig(
+          host: (address: InternetAddress.loopbackIPv4, port: 17491),
+        ),
+        endsWith('host=127.0.0.1:17491\nargs=$encoded\n'),
+      );
+      expect(identity.launcherArguments(17491).last, '--ctr-args=$encoded');
+      expect(encodeRunArguments(const []), isNull);
+    });
   });
 
   group('begin record', () {

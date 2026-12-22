@@ -57,6 +57,7 @@ void main() {
     expect(r.code, 0);
     for (final path in [
       'pubspec.yaml',
+      'data/greeting.txt',
       'bin/main.dart',
       'lib/snake.dart',
       'test/snake_test.dart',
@@ -70,6 +71,11 @@ void main() {
     expect(pubspec, contains('name: snake\n'));
     expect(pubspec, contains('title: snake\n'));
     expect(pubspec, contains('# icon: assets/icon.png'));
+    expect(pubspec, contains('assets:\n    - data/\n'));
+    expect(
+      r.file('data/greeting.txt').readAsStringSync(),
+      'Hello from snake\n',
+    );
     final readme = r.file('README.md').readAsStringSync();
     for (final word in [
       'dartbrew compile',
@@ -164,6 +170,26 @@ void main() {
       expect(
         [for (final m in imports) m[1]],
         ['package:test/test.dart', 'package:snake/snake.dart'],
+      );
+    },
+  );
+
+  test(
+    'works when created inside a parent directory containing spaces',
+    () async {
+      final sdk = fakeSdk(tools: {'dart': 0});
+      final parent = Directory.systemTemp.createTempSync(
+        'dartbrew create spaces ',
+      );
+      addTearDown(() => parent.deleteSync(recursive: true));
+      final root = Directory(p.join(parent.path, 'hello_app'));
+      final runner = CommandRunner<int>('dartbrew', 'test')
+        ..addCommand(createCommand(sdkDir: () => sdk.root.path));
+      final code = await runner.run(['create', '--no-pub', root.path]);
+      expect(code, 0);
+      expect(
+        File(p.join(root.path, 'data', 'greeting.txt')).readAsStringSync(),
+        'Hello from hello_app\n',
       );
     },
   );

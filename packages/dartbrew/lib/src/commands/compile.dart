@@ -9,6 +9,7 @@ import '../sdk/sdk.dart';
 import '../targets/ctr/package.dart';
 import '../targets/ctr/pipeline.dart';
 import '../targets/ctr/project_pubspec.dart';
+import 'define_option.dart';
 import 'target_option.dart';
 
 /// The `compile` command, for registration in the runner.
@@ -67,6 +68,7 @@ class CompileCommand extends Command<int> {
         help: 'Resolve packages using only the local pub cache.',
       )
       ..addOption('fixture', hide: true);
+    addDefineOption(argParser);
     addSdkOption(argParser);
   }
 
@@ -79,6 +81,7 @@ class CompileCommand extends Command<int> {
         usage,
       );
     }
+    final defines = parseDefineOption(args, usage);
     final sdk = await NativeSdk.load(sdkDirectory(args));
     final entry = File(args.rest.single).resolveSymbolicLinksSync();
     final project = Directory(
@@ -124,6 +127,7 @@ class CompileCommand extends Command<int> {
           work: work,
           application: File(p.join(output.path, 'application.3dsx')),
           offline: args.flag('offline'),
+          defines: defines,
           start: _start,
           environment: environment,
         ),

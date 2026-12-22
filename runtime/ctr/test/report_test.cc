@@ -200,6 +200,54 @@ void ArgvIdentity() {
   };
   for (const auto& tokens : invalid) assert(Args(tokens, host, &run) == ctr::ArgIdentity::invalid);
 }
+
+void ApplicationArgs() {
+  const uint8_t host[4] = {192, 168, 1, 5};
+  const std::string id = "--ctr-run=run_id=" + run_id;
+  const std::string sha = "--ctr-run=artifact_sha256=" + hash;
+  // Base64url(JSON(["hello world","","--ctr-run=x","caf\u00e9","😀"]))
+  // JSON: ["hello world","","--ctr-run=x","café","😀"]
+  const std::string encoded =
+      "WyJoZWxsbyB3b3JsZCIsIiIsIi0tY3RyLXJ1bj14IiwiY2Fmw6kiLCLwn5iAIl0";
+  const std::vector<std::string> expected = {
+      "hello world", "", "--ctr-run=x", "caf\xC3\xA9", "\xF0\x9F\x98\x80"};
+
+  // 1. Config file with host= and args=, and with args= alone.
+  ctr::RunConfig run;
+  assert(Read(Identity("2") + "host=127.0.0.1:17491\nargs=" + encoded + "\n", &run));
+  assert(run.host && run.port == 17491 && run.args == expected);
+  assert(Read(Identity("2") + "args=" + encoded + "\n", &run));
+  assert(!run.host && run.args == expected);
+  // Empty array is valid.
+  assert(Read(Identity("2") + "args=W10\n", &run) && run.args.empty());
+  // Surrogate pair escape (\uD83D\uDE00 -> 😀) and NUL escape (\u0000).
+  // JSON: ["\uD83D\uDE00","a\u0000b"]
+  assert(Read(Identity("2") + "args=WyJcdUQ4M0RcdURFMDAiLCJhXHUwMDAwYiJd\n", &run));
+  assert(run.args.size() == 2);
+  assert(run.args[0] == "\xF0\x9F\x98\x80");
+  assert(run.args[1].size() == 3 && run.args[1][0] == 'a' && run.args[1][1] == '\0' &&
+         run.args[1][2] == 'b');
+
+  // 2. Netloader --ctr-args= token.
+  const std::string arg_token = "--ctr-args=" + encoded;
+  assert(Args({"--ctr-run=schema=2", id.c_str(), sha.c_str(), "--ctr-run=environment=hardware",
+               "--ctr-host-port=17491", arg_token.c_str()}, host, &run) == ctr::ArgIdentity::ok);
+  assert(run.args == expected);
+
+  // 3. Reject invalid/duplicate/out-of-order/schema-1/oversize args.
+  assert(!Read(Identity("1") + "args=" + encoded + "\n", &run));
+  assert(!Read(Identity("2") + "args=" + encoded + "\nhost=127.0.0.1:17491\n", &run));
+  assert(!Read(Identity("2") + "args=" + encoded + "\nargs=" + encoded + "\n", &run));
+  assert(!Read(Identity("2") + "args=\n", &run));
+  assert(!Read(Identity("2") + "args=not*base64\n", &run));
+  assert(!Read(Identity("2") + "args=e30\n", &run)); // "{}" not an array
+  assert(!Read(Identity("2") + "args=WzFd\n", &run)); // "[1]" non-string element
+  assert(!Read(Identity("2") + "args=WyJcdUQ4MDAiXQ\n", &run)); // lone surrogate
+  assert(!Read(Identity("2") + "args=" + std::string(ctr::kMaxEncodedArgs + 1, 'A') + "\n", &run));
+  assert(Args({"--ctr-run=schema=2", id.c_str(), sha.c_str(), "--ctr-run=environment=hardware",
+               arg_token.c_str(), arg_token.c_str()}, host, &run) == ctr::ArgIdentity::invalid);
+  assert(Args({"--ctr-args=W10"}, host, &run) == ctr::ArgIdentity::invalid);
+}
 std::string OutputRecord(const std::string& text) {
   return "CTR_RUNTIME {\"event\":\"output\",\"run_id\":\"" + run_id + "\",\"text\":\"" + text +
       "\"}\n";
@@ -495,4 +543,5 @@ int main(int argc, char** argv) {
   SchemaTwoBegin(Identity("2") + "host=127.0.0.1:17491\n");
   LinkedOutput();
   ArgvIdentity();
+  ApplicationArgs();
 }

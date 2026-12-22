@@ -49,6 +49,7 @@ by feature and execution mode.
 
    ```console
    dartbrew run
+   dartbrew run -DFLAVOR=dev bin/main.dart arg1 arg2
    dartbrew test
    ```
 

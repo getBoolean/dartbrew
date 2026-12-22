@@ -40,17 +40,20 @@ String fixtureFor(String project, String entry) {
 }
 
 /// The kernel compiler arguments that compile [entry] to [output] for
-/// [mode], resolving packages with [packageConfig] when it exists.
+/// [mode], resolving packages with [packageConfig] when it exists and
+/// forwarding compile-time [defines].
 List<String> kernelArguments(
   NativeSdk sdk, {
   required BuildMode mode,
   required File packageConfig,
   required String output,
   required String entry,
+  Map<String, String> defines = const {},
 }) => [
   if (mode == BuildMode.aot) '--aot',
   '--platform=${sdk.asset(sdk.manifest.runtime.platform)}',
   if (packageConfig.existsSync()) '--packages=${packageConfig.path}',
+  for (final MapEntry(:key, :value) in defines.entries) '-D$key=$value',
   '--output=$output',
   entry,
 ];
@@ -65,6 +68,7 @@ final class CtrBuildRequest {
   final Directory work;
   final File application;
   final bool offline;
+  final Map<String, String> defines;
   final ProcessStarter start;
   final StringSink? warnings;
   final Map<String, String>? environment;
@@ -79,6 +83,7 @@ final class CtrBuildRequest {
     required this.work,
     required this.application,
     this.offline = false,
+    this.defines = const {},
     this.start = startProcess,
     this.warnings,
     this.environment,
@@ -223,6 +228,7 @@ Future<CtrBuild> buildCtrApplication(
       packageConfig: packageConfig,
       output: kernel,
       entry: entry,
+      defines: request.defines,
     ),
     'kernel',
   );

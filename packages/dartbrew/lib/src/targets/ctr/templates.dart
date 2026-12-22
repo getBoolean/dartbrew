@@ -16,19 +16,33 @@ dev_dependencies:
 dartbrew:
   title: $name
   # icon: assets/icon.png
+  assets:
+    - data/
 ''',
+  'data/greeting.txt': 'Hello from $name\n',
   'bin/main.dart':
       '''
 import 'package:$name/$name.dart';
 
 void main(List<String> arguments) {
   final value = add(arguments.length, 42);
-  print('Hello from $name: \$value');
+  print('\${greeting()}: \$value');
 }
 ''',
   'lib/$name.dart': '''
+import 'dart:io';
+
 /// Adds [left] and [right].
 int add(int left, int right) => left + right;
+
+/// Reads the bundled greeting asset from RomFS on CTR or the project tree on
+/// the host.
+String greeting() {
+  final path = Platform.operatingSystem == 'ctr'
+      ? 'romfs:/data/greeting.txt'
+      : 'data/greeting.txt';
+  return File(path).readAsStringSync().trim();
+}
 ''',
   'test/${name}_test.dart':
       '''
@@ -42,6 +56,10 @@ void main() {
 
   test('add handles negative numbers', () {
     expect(add(-1, 1), 0);
+  });
+
+  test('reads the bundled greeting asset', () {
+    expect(greeting(), 'Hello from $name');
   });
 }
 ''',

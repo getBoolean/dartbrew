@@ -5,6 +5,7 @@ import 'package:args/args.dart';
 import 'package:args/command_runner.dart';
 import 'package:path/path.dart' as p;
 
+import '../commands/define_option.dart';
 import '../commands/target_option.dart';
 import '../errors.dart';
 import '../process/process.dart';
@@ -83,6 +84,7 @@ void addDeviceRunOptions(ArgParser parser) {
       negatable: false,
       help: 'Resolve packages using only the local pub cache.',
     );
+  addDefineOption(parser);
   addSdkOption(parser);
 }
 
@@ -99,6 +101,7 @@ final class DeviceRunSettings {
   /// The resolved project root.
   final String project;
   final bool offline;
+  final Map<String, String> defines;
   final String sdkPath;
 
   const DeviceRunSettings({
@@ -109,6 +112,7 @@ final class DeviceRunSettings {
     required this.hostPort,
     required this.project,
     required this.offline,
+    this.defines = const {},
     required this.sdkPath,
   });
 
@@ -170,6 +174,7 @@ final class DeviceRunSettings {
         args.option('project-directory') ?? Directory.current.path,
       ).resolveSymbolicLinksSync(),
       offline: args.flag('offline'),
+      defines: parseDefineOption(args, usage),
       sdkPath: sdkDirectory(args),
     );
   }
@@ -260,11 +265,14 @@ final class DeviceRunner {
     DeviceRunSettings settings, {
     required String entry,
     String? fixture,
+    List<String> appArguments = const [],
     required void Function(String text) onOutput,
     required StringSink err,
     String buildDirectory = 'run',
     BuildProcesses? buildProcesses,
   }) async {
+    // Validate per-launch arguments before compiling or uploading.
+    encodeRunArguments(appArguments);
     final project = settings.project;
     // Azahar is found before building, so a missing emulator fails fast.
     final emulator = switch (settings.device) {
@@ -301,6 +309,7 @@ final class DeviceRunner {
           p.join(output.path, 'dartbrew-$name-${mode.name}.3dsx'),
         ),
         offline: settings.offline,
+        defines: settings.defines,
         start: start,
         warnings: err,
         environment: environment,
@@ -343,6 +352,7 @@ final class DeviceRunner {
         build,
         schema: 2,
         environment: device.environment,
+        arguments: appArguments,
       );
       Future<DeviceRun> launchAndDispose() async {
         try {

@@ -4,7 +4,34 @@ import 'dart:math';
 
 import 'package:path/path.dart' as p;
 
+import '../errors.dart';
 import '../../sdk_manifest.dart' show BuildMode;
+
+/// Maximum length of the base64url-encoded JSON application arguments token
+/// accepted on both netloader (`--ctr-args=`) and `ctr-runtime-run.cfg`
+/// (`args=`). Keeps total netloader argv well within the 3072-byte protocol
+/// ceiling and config lines within the launcher's line buffer.
+const maxEncodedArgumentsLength = 2048;
+
+/// Encodes [arguments] as an unpadded base64url UTF-8 JSON array, or returns
+/// `null` when [arguments] is empty.
+///
+/// Throws a [DartbrewException] when the encoded token exceeds
+/// [maxEncodedArgumentsLength] bytes.
+String? encodeRunArguments(List<String> arguments) {
+  if (arguments.isEmpty) return null;
+  final encoded = base64Url
+      .encode(utf8.encode(jsonEncode(arguments)))
+      .replaceAll('=', '');
+  if (encoded.length > maxEncodedArgumentsLength) {
+    throw DartbrewException(
+      1,
+      'Encoded program arguments take ${encoded.length} bytes; the maximum '
+      'is $maxEncodedArgumentsLength.',
+    );
+  }
+  return encoded;
+}
 
 /// The identity fields produced by a target build and echoed by the launcher.
 abstract interface class BuildRecord {
@@ -53,6 +80,10 @@ final class RunIdentity {
   final String buildId;
   final RunEnvironment environment;
 
+  /// Per-launch application arguments passed to Dart `main(List<String>)`.
+  /// Never included in build or artifact identity.
+  final List<String> arguments;
+
   const RunIdentity({
     required this.schema,
     required this.runId,
@@ -62,6 +93,7 @@ final class RunIdentity {
     required this.artifactSha256,
     required this.buildId,
     required this.environment,
+    this.arguments = const [],
   });
 
   /// The identity of a new run of [build] in [environment], with [runId] or
@@ -71,6 +103,7 @@ final class RunIdentity {
     required this.schema,
     required this.environment,
     String? runId,
+    this.arguments = const [],
   }) : runId = runId ?? newRunId(),
        fixture = build.fixture,
        mode = build.mode,
@@ -98,16 +131,21 @@ final class RunIdentity {
 
   /// The `ctr-runtime-run.cfg` text: one `key=value` line per field, then,
   /// when [host] is given, the `host=` line naming the listener the launcher
-  /// connects to.
-  String runConfig({({InternetAddress address, int port})? host}) => [
-    for (final MapEntry(:key, :value) in _fields.entries) '$key=$value\n',
-    if (host != null) 'host=${host.address.address}:${host.port}\n',
-  ].join();
+  /// connects to, then an optional `args=` line when [arguments] is non-empty.
+  String runConfig({({InternetAddress address, int port})? host}) {
+    final encodedArgs = encodeRunArguments(arguments);
+    return [
+      for (final MapEntry(:key, :value) in _fields.entries) '$key=$value\n',
+      if (host != null) 'host=${host.address.address}:${host.port}\n',
+      if (encodedArgs != null) 'args=$encodedArgs\n',
+    ].join();
+  }
 
   /// The launcher's argv tokens for this identity and the host listener on
-  /// [hostPort].
+  /// [hostPort], plus `--ctr-args=` when [arguments] is non-empty.
   List<String> launcherArguments(int hostPort) {
     final fields = _fields;
+    final encodedArgs = encodeRunArguments(arguments);
     return [
       for (final key in const [
         'schema',
@@ -121,6 +159,7 @@ final class RunIdentity {
       ])
         '--ctr-run=$key=${fields[key]}',
       '--ctr-host-port=$hostPort',
+      if (encodedArgs != null) '--ctr-args=$encodedArgs',
     ];
   }
 
