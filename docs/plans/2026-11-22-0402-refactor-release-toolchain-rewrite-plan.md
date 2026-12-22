@@ -15,7 +15,7 @@ execution: code
 - **Means:** dartbrew compiles the runtime, `dart:io` layer, launcher and soft-math from sources shipped in the SDK with the user's devkitARM, caches the result, and links against the user's libraries (KTD16, KTD18, KTD20); every post-bootstrap release step becomes a Dart executable in `packages/release_tools` (KTD6); dead Python is deleted; the maintainability audit is applied (R13-R16).
 - **Authority:** The Product Contract wins on behavior, KTDs win on mechanism within it. Session-settled decisions are not reopened without new evidence. Where this plan and the code disagree about existing behavior, the code wins and the plan is corrected.
 - **Execution profile:** A spike first proves the runtime compiles from a source bundle with a local devkitPro install on Windows, links, runs, and measures the first-build time (U21). CLI, launcher and Python cleanup run in parallel with the new release tools. Patch-queue changes may be built in the container as they land; the three-host precompiler rebuild and qualification happen once, in U19. Verification runs on Azahar as each unit lands; console checks are collected for a session when the console's network is stable.
-- **Prerequisite:** Console verification of the uncommitted full-compatibility plan U6/U8 work (files, platform, exit codes, stdio) finishes and that work is committed before U21 starts.
+- **Prerequisite:** Console verification of the uncommitted full-compatibility plan U6/U7 work (files, platform, exit codes, stdio) finishes and that work is committed before U21 starts.
 - **Stop conditions:**
   - Stop and ask when U21 fails: the runtime cannot be compiled from the source bundle with the user's devkitPro and run hello AOT on Azahar.
   - Stop and ask when U21 measures a first build of one mode above 15 minutes on the Windows PC.
@@ -95,8 +95,8 @@ A maintainability audit (session 2026-11-22) found dead launcher fallbacks, thre
 
 ### Scope Boundaries
 
-- Console verification of the full-compatibility plan's U6/U8 is a prerequisite, not part of this plan.
-- New Dart compatibility work (full-compatibility plan U7 onward) is not part of this plan.
+- Console verification of the full-compatibility plan's U6/U7 is a prerequisite, not part of this plan.
+- New Dart compatibility work (full-compatibility plan U8 onward) is not part of this plan.
 - Publishing preview.5 is not part of this plan.
 - dartbrew keeps its own 3DSX encoder, SMDH writer and netloader client; it does not start using devkitPro's `3dsxtool`, `smdhtool` or `3dslink`.
 - Not built: a prebuilt-runtime fallback for users who cannot wait for the first build (revisit if first-build time becomes a common complaint).
@@ -107,9 +107,9 @@ A maintainability audit (session 2026-11-22) found dead launcher fallbacks, thre
 
 #### Deferred to Follow-Up Work
 
-- dartbrew compiling a project's own C code with the user's devkitARM gcc (full-compatibility plan U13, revised by U20).
+- dartbrew compiling a project's own C code with the user's devkitARM gcc (full-compatibility plan U15, revised by U20).
 - The homebrew FFI package; devkitPro's portlibs (citro2d, citro3d) come from the user's install.
-- Deleting the loader spike `runtime/ctr/test/loader/` (full-compatibility plan U16 still uses it as reference).
+- Deleting the loader spike `runtime/ctr/test/loader/` (full-compatibility plan U18 still uses it as reference).
 - Process and RSS stubs reporting real values through `svcGetProcessInfo` (a behavior change outside R15 and R17; needs its own requirement and device test).
 - Setting up boat.dev for heavy builds.
 
@@ -126,7 +126,7 @@ A maintainability audit (session 2026-11-22) found dead launcher fallbacks, thre
 - KTD12. **`check_upstream` sources.** GitHub's API for libctru releases and devkitARM releases (devkitPro `buildscripts` release commits), Docker Hub for the `devkitpro/devkitarm` image digest, and the Dart SDK. `check_release` prints the report and never fails on it. (session-settled: user-directed — release-time only; governs R8.)
 - KTD13. **Long output lines are split by the launcher.** `report.cc` emits a stdout or stderr record whenever its buffer reaches a fixed chunk size, marking it as a continuation, so no record exceeds the host's 64 KiB line limit and device memory stays bounded. The chunk size lives in `runtime/ctr/source/report.h`. A long-line vector in `packages/dartbrew/test/data/verdict_vectors.json` is read by both `verdict_test.dart` and `runtime/ctr/test/report_test.cc`, so a change on either side fails a test. (Governs R15.)
 - KTD14. **Python file fates follow the 2026-11-22 classification** (Appendix, Python inventory), with these corrections: `test_ctr_native_offsets.py` is a production step and moves into `build_runtime`; `test_toolchain.py`'s identity tests move to Dart with `build_sdk`; `test_host_vm.py` ports to a gated Dart test before `results.py` is deleted; `native_binutils.py`, `native_clang.py` and their producers are deleted outright rather than rewritten.
-- KTD15. **FFIgen gets libclang from the user's LLVM install.** The homebrew FFI package ships pre-generated bindings, so most users never run FFIgen. (session-settled: user-directed — chosen over bundling libclang.) Recorded here because U20 rewrites the full-compatibility plan's KTD17 and U23 to match.
+- KTD15. **FFIgen gets libclang from the user's LLVM install.** The homebrew FFI package ships pre-generated bindings, so most users never run FFIgen. (session-settled: user-directed — chosen over bundling libclang.) Recorded here because U20 rewrites the full-compatibility plan's KTD17 and U21 to match.
 - KTD16. **One `DevkitPro` type in dartbrew owns finding and querying the install.** It resolves the install root from `DEVKITPRO`/`DEVKITARM`, then the default locations (`/opt/devkitpro`; `C:\devkitPro` on Windows, where `DEVKITPRO` is often an MSYS-style `/opt/devkitpro` that must map to the Windows root). It exposes the tools (`arm-none-eabi-as`, `-ld`, `-gcc`, `-g++`, `-objcopy`), resolves each target file by asking `arm-none-eabi-gcc <ctr cflags> -print-file-name=<name>` (the same query `freeze_runtime.py` uses today), and reports the installed versions: query `devkitARM` and `libctru` with `dkp-pacman -Q` or the bundled `pacman -Q`. Report unknown when a package version is unavailable. Nothing else in dartbrew builds a devkitPro path. (Governs R1, R3, R4.)
 - KTD17. **Version policy.** `runtime.json`, and from it `sdk.json`, records the devkitARM release and libctru version the release was qualified with. `doctor` prints installed against qualified versions. Builds do not warn; when a native compile or `ld` fails, the error adds both version sets and "update dartbrew or devkitPro". (session-settled: user-approved — never refuse; governs R4.)
 - KTD18. **Soft-math is part of the native build.** It is derived from devkitARM's soft-float `libm.a`, so it cannot ship (R2). The native build compiles `toolchain/soft_math_bridge.cc` (shipped as source), processes the user's `libm.a` with `objcopy` and `ld -r` from the user's devkitARM, and runs the existing symbol and attribute validation. The linker script and startup code (`3dsx.ld`, `3dsx_crt0.o`) come from the user's install; the repository copies in `release/target-sources/` are deleted. (Governs R1, R2.)
@@ -268,7 +268,7 @@ The U13/U15 producers, U17 launcher, U18 patch queue and U20 release documentati
 
 **Requirements:** R1, R2, R18
 
-**Dependencies:** Prerequisite (full-compatibility plan U6/U8 console verification committed)
+**Dependencies:** Prerequisite (full-compatibility plan U6/U7 console verification committed)
 
 **Files:** Spike scripts and outputs in the session scratchpad only.
 
@@ -776,7 +776,7 @@ The dev SDK generated the hello snapshot. The local linker used the Windows-buil
 - Create: `docs/releasing.md` (single ordered checklist: bootstrap, container builds, per-host builds, device qualification, `check_upstream`, `check_release`, publish)
 - Delete: `docs/runbooks/ctr-runtime.md` (content folded into `docs/releasing.md` and `docs/ctr-native-sdk.md`), `release/README.md`, `docs/plans/2026-11-19-0250-feat-dartbrew-cli-plan.md`
 - Modify: `docs/ctr-native-sdk.md` (current components only), `docs/ctr-compose.md`, `docs/qualification/README.md`, `README.md` (devkitPro prerequisite and install link; no "GitHub Actions"; three hosts), `CREDITS.md` (devkitPro as the required toolchain and libraries, not bundled), `CLAUDE.md` (project description: SDK plus a devkitPro prerequisite instead of "self-contained"), `.claude/skills/driving-ctr-console/SKILL.md`
-- Modify: `docs/plans/2026-11-20-1741-feat-full-dart-compatibility-plan.md` (KTD10 and U13 to the user's devkitARM gcc, KTD17 and U23 per KTD15, the licensing risk row, the verification table's Python rows, phased delivery's host list)
+- Modify: `docs/plans/2026-11-20-1741-feat-full-dart-compatibility-plan.md` (KTD10 and U15 to the user's devkitARM gcc, KTD17 and U21 per KTD15, the licensing risk row, the verification table's Python rows, phased delivery's host list)
 
 **Approach:** `docs/releasing.md` names each `release_tools` executable in order with its inputs and outputs, and marks which steps run in the container, on each host, or on the Mac with the owner.
 

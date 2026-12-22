@@ -41,7 +41,7 @@ emulator limitation. Every other Azahar result must be `pass`.
   },
   {
     "name": "runtime loader",
-    "covers": "U16",
+    "covers": "U18",
     "results": {
       "console_aot": "pass",
       "console_jit": "pass",

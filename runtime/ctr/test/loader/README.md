@@ -1,6 +1,6 @@
 # U5 runtime loader spike
 
-Go/no-go prototype for loading an ELF shared object on the console at runtime (plan U5, KTD9, R14). This is spike code: U16 rewrites it as the production loader, or replaces it with link-time resolution if the result is no-go.
+Go/no-go prototype for loading an ELF shared object on the console at runtime (plan U5, KTD9, R14). This is spike code: U18 rewrites it as the production loader, or replaces it with link-time resolution if the result is no-go.
 
 ## Files
 

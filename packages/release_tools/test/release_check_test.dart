@@ -336,7 +336,7 @@ void main() {
         [
           {
             'name': 'exit',
-            'covers': 'U8',
+            'covers': 'U7',
             'results': {'console_aot': 'pass', 'console_jit': 'pass'},
           },
         ],

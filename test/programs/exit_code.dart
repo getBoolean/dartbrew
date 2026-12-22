@@ -1,4 +1,4 @@
-// exit(n) ends the program at once (U8). The run is expected to fail with
+// exit(n) ends the program at once (U7). The run is expected to fail with
 // exit code 3: `dartbrew run --verdict` exits 3, and the journal's terminal
 // record carries "outcome":"fail" and "exit_code":3 after a passing cleanup.
 import 'dart:async';
