@@ -86,7 +86,8 @@ final class SourceClosure {
     if (mapped.startsWith('@devkitpro@')) return mapped;
     final actual = file.resolveSymbolicLinksSync();
     final root = roots.keys.firstWhere((r) => p.isWithin(r, file.path));
-    if (!p.isWithin(root, actual)) {
+    final resolvedRoot = Directory(root).resolveSymbolicLinksSync();
+    if (!p.isWithin(resolvedRoot, actual)) {
       throw FormatException('Source dependency escapes $root: $path');
     }
     final name = mapped.substring('@src@/'.length);

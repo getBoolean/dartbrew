@@ -24,12 +24,15 @@ class _Project {
 }
 
 _Project _project({String? pubspec}) {
-  final owner = Directory.systemTemp.createTempSync('dartbrew-compile-');
-  addTearDown(() => owner.deleteSync(recursive: true));
   // The CLI resolves symlinks in the project path (macOS's TMPDIR is
   // /var/folders/..., a symlink to /private/var/...), so expectations must too.
-  final root = Directory(p.join(owner.resolveSymbolicLinksSync(), 'project'))
-    ..createSync();
+  final owner = Directory(
+    Directory.systemTemp
+        .createTempSync('dartbrew-compile-')
+        .resolveSymbolicLinksSync(),
+  );
+  addTearDown(() => owner.deleteSync(recursive: true));
+  final root = Directory(p.join(owner.path, 'project'))..createSync();
   if (pubspec != null) {
     File(p.join(root.path, 'pubspec.yaml')).writeAsStringSync(pubspec);
   }

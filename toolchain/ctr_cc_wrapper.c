@@ -75,9 +75,11 @@ static const char* BaseName(const char* path) {
 
 static int GetExecutablePath(char* out, size_t cap, const char* argv0) {
 #if defined(_WIN32)
+  (void)argv0;
   DWORD n = GetModuleFileNameA(NULL, out, (DWORD)cap);
   return n > 0 && n < cap;
 #elif defined(__APPLE__)
+  (void)argv0;
   uint32_t size = (uint32_t)cap;
   return _NSGetExecutablePath(out, &size) == 0;
 #else
