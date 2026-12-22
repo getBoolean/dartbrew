@@ -276,6 +276,18 @@ final class _SdkAssembler {
       auditFiles.add(relative);
     }
 
+    if (compiler['cc_wrapper'] case final _Json wrapperRecord) {
+      final source = await _checked(
+        precompiler,
+        wrapperRecord['path']! as String,
+        wrapperRecord['sha256']! as String,
+      );
+      final relative = 'bin/ctr-cc-wrapper$suffix';
+      await _copy(source, _member(sdk, relative));
+      executables.add(relative);
+      auditFiles.add(relative);
+    }
+
     final hostDart = Directory(p.join(precompiler.path, 'host-dart'));
     final hostFiles = compiler['host_dart']! as _Json;
     for (final MapEntry(key: name, value: object) in hostFiles.entries) {
@@ -336,6 +348,7 @@ final class _SdkAssembler {
       if (name != plan &&
           name != platform &&
           !name.startsWith('$sourceRoot/') &&
+          !name.startsWith('hook-sources/') &&
           !name.startsWith('source-notices/')) {
         throw FormatException('Unexpected runtime bundle member $name');
       }

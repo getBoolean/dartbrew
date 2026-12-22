@@ -363,6 +363,19 @@ class _TestCommand extends Command<int> {
           ], expectFile: true),
     );
     final runner = SdkStageRunner(sdk, work, start: start);
+    final nativeAssetsPath = ensureSafeProjectPath(settings.project, [
+      '.dart_tool',
+      'dartbrew',
+      'test',
+      'ctr',
+      settings.mode.name,
+      'work',
+      'hooks',
+      'native_assets.yaml',
+    ], expectFile: true);
+    final nativeAssets = File(nativeAssetsPath).existsSync()
+        ? nativeAssetsPath
+        : null;
     final failures = <String, String>{};
     for (var i = 0; i < files.length; i++) {
       final stage = 'check-$i';
@@ -378,6 +391,7 @@ class _TestCommand extends Command<int> {
             defines: settings.buildOptions.defines,
             enableAsserts: settings.buildOptions.enableAsserts,
             verbosity: settings.buildOptions.verbosity,
+            nativeAssets: nativeAssets,
           ),
           stage,
         );

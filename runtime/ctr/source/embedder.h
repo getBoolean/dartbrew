@@ -13,7 +13,8 @@ constexpr uint32_t kProgramHasRomfs = 1u << 0;
 constexpr uint32_t kProgramEnableAsserts = 1u << 1;
 
 // Packaging supplies immutable linked images (AOT) or a retained kernel (JIT).
-// All buffers outlive Dart_Cleanup; the embedder does not load dynamic ELF files.
+// All buffers outlive Dart_Cleanup; optional runtime shared libraries are
+// managed by ctr::DynamicLibraryLoader via NativeAssetsApi.
 struct Program {
   const uint8_t* isolate_data;
   const uint8_t* isolate_instructions;

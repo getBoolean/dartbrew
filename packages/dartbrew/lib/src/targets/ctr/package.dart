@@ -40,6 +40,17 @@ void packageCtrApplication(NativeSdk sdk, CtrBuild build, Directory output) {
   );
   destination.parent.createSync(recursive: true);
   destination.writeAsBytesSync(build.artifact);
+  if (build.sharedLibraries.isNotEmpty) {
+    for (final libPath in [
+      p.join(destination.parent.path, 'lib'),
+      p.join(output.path, 'lib'),
+    ]) {
+      final libDir = Directory(libPath)..createSync(recursive: true);
+      for (final shared in build.sharedLibraries) {
+        shared.file.copySync(p.join(libDir.path, shared.fileName));
+      }
+    }
+  }
   for (final relative in sdk.manifest.files.keys) {
     if (!relative.startsWith('notices/')) continue;
     final notice = File(p.join(destination.parent.path, relative));

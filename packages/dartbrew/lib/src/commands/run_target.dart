@@ -1,15 +1,14 @@
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:args/command_runner.dart';
 import 'package:path/path.dart' as p;
 
 import '../process/process.dart';
+import '../sdk/package_config.dart' show PackageConfig, packageNamePattern;
 import '../sdk/sdk.dart';
 import '../targets/ctr/pipeline.dart' show fixtureMaxLength;
 import '../targets/ctr/project_pubspec.dart';
 
-final _packageNamePattern = RegExp(r'^[a-z_][a-z0-9_]*$');
 final _executableNamePattern = RegExp(r'^[A-Za-z0-9_][A-Za-z0-9_-]*$');
 final _windowsDrivePath = RegExp(r'^[A-Za-z]:[/\\]');
 
@@ -82,7 +81,7 @@ final class PackageExecutableTarget extends RunTarget {
         usage,
       );
     }
-    if (packagePart.isNotEmpty && !_packageNamePattern.hasMatch(packagePart)) {
+    if (packagePart.isNotEmpty && !packageNamePattern.hasMatch(packagePart)) {
       throw UsageException(
         'Invalid package name "$packagePart" in "$spec".',
         usage,
@@ -97,7 +96,7 @@ final class PackageExecutableTarget extends RunTarget {
       appArguments: appArguments,
     );
   }
-  if (_packageNamePattern.hasMatch(spec)) {
+  if (packageNamePattern.hasMatch(spec)) {
     return (
       target: PackageExecutableTarget(spec, spec, explicitColon: false),
       appArguments: appArguments,
@@ -396,88 +395,20 @@ String _findPackageRoot({
   required String packageName,
   required String usage,
 }) {
-  if (configFile.lengthSync() > maxPubspecBytes) {
-    throw FormatException(
-      'Package config exceeds maximum size ($maxPubspecBytes bytes): '
-      '${configFile.path}',
+  final config = PackageConfig.read(configFile);
+  final entry = config.find(packageName);
+  if (entry == null) {
+    throw UsageException(
+      'Could not find package "$packageName" in ${configFile.path}.',
+      usage,
     );
   }
-  final Object? parsed;
-  try {
-    parsed = jsonDecode(configFile.readAsStringSync());
-  } on FormatException catch (error) {
-    throw FormatException(
-      'Invalid package config ${configFile.path}: ${error.message}',
+  final rootDir = Directory(entry.rootPath);
+  if (!rootDir.existsSync()) {
+    throw UsageException(
+      'Package "$packageName" root does not exist: ${entry.rootPath}',
+      usage,
     );
   }
-  if (parsed is! Map || parsed['packages'] is! List) {
-    throw FormatException(
-      'Invalid package config ${configFile.path}: missing "packages" list.',
-    );
-  }
-  final baseUri = configFile.parent.uri;
-  for (final entry in parsed['packages'] as List) {
-    if (entry is! Map || entry['name'] != packageName) continue;
-    final rawUri = entry['rootUri'];
-    if (rawUri is! String || rawUri.isEmpty) {
-      throw FormatException(
-        'Invalid rootUri for package "$packageName" in ${configFile.path}.',
-      );
-    }
-    final parsedUri = Uri.parse(rawUri);
-    if (parsedUri.hasScheme && parsedUri.scheme != 'file') {
-      throw FormatException(
-        'Unsupported rootUri scheme "${parsedUri.scheme}" for package '
-        '"$packageName" in ${configFile.path}.',
-      );
-    }
-    final resolvedUri = parsedUri.hasScheme
-        ? parsedUri
-        : baseUri.resolveUri(parsedUri);
-    if (resolvedUri.scheme != 'file' ||
-        resolvedUri.host.isNotEmpty ||
-        resolvedUri.hasQuery ||
-        resolvedUri.hasFragment) {
-      throw FormatException(
-        'Unsupported rootUri "$rawUri" for package "$packageName" in '
-        '${configFile.path}: must be a local file URI without host, query, '
-        'or fragment.',
-      );
-    }
-    final String rawPath;
-    try {
-      rawPath = resolvedUri.toFilePath();
-    } on UnsupportedError catch (error) {
-      throw FormatException(
-        'Invalid rootUri "$rawUri" for package "$packageName" in '
-        '${configFile.path}: ${error.message}',
-      );
-    } on ArgumentError catch (error) {
-      throw FormatException(
-        'Invalid rootUri "$rawUri" for package "$packageName" in '
-        '${configFile.path}: ${error.message}',
-      );
-    }
-    if (rawPath.contains('\x00') ||
-        rawPath.startsWith(r'\\') ||
-        rawPath.startsWith('//')) {
-      throw FormatException(
-        'Refusing unsafe rootUri "$rawUri" for package "$packageName" in '
-        '${configFile.path}.',
-      );
-    }
-    final rootPath = p.normalize(rawPath);
-    final rootDir = Directory(rootPath);
-    if (!rootDir.existsSync()) {
-      throw UsageException(
-        'Package "$packageName" root does not exist: $rootPath',
-        usage,
-      );
-    }
-    return rootDir.resolveSymbolicLinksSync();
-  }
-  throw UsageException(
-    'Could not find package "$packageName" in ${configFile.path}.',
-    usage,
-  );
+  return rootDir.resolveSymbolicLinksSync();
 }

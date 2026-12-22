@@ -213,6 +213,7 @@ void main() {
 
     setUp(() {
       write('repository/toolchain/native_kernel.dart', 'driver');
+      write('repository/toolchain/ctr_cc_wrapper.c', 'wrapper source');
       write('repository/release/native_stable_sort.c', 'stable sort');
       write('sdk/runtime/bin/BUILD.gn', _graph);
       write('sdk/runtime/vm/os_macos.cc', _osSource);
@@ -300,6 +301,11 @@ void main() {
           log('Dart SDK version: 3.14.0 (ctr)\n');
         case 'ctr-kernel':
           produce(arguments[arguments.indexOf('-o') + 1], 'ctr-kernel');
+        case 'ctr-cc-wrapper':
+          final outArg = arguments.contains('-o')
+              ? arguments[arguments.indexOf('-o') + 1]
+              : arguments.firstWhere((a) => a.startsWith('/Fe:')).substring(4);
+          produce(outArg, 'ctr-cc-wrapper');
       }
     }
 
@@ -340,6 +346,11 @@ void main() {
         'sha256': _sha('ctr-kernel'),
         'driver_sha256': _sha('driver'),
         'host_dart_sha256': _sha('dart binary'),
+      });
+      expect(receipt['cc_wrapper'], {
+        'path': 'ctr-cc-wrapper',
+        'sha256': _sha('ctr-cc-wrapper'),
+        'source_sha256': _sha('wrapper source'),
       });
       expect(receipt['host_dart'], {
         'bin/dart': {'sha256': _sha('dart binary'), 'executable': isA<bool>()},

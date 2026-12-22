@@ -1,0 +1,561 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:path/path.dart' as p;
+
+import '../../errors.dart';
+import '../../process/stage_runner.dart';
+import '../../sdk/package_config.dart';
+import '../../sdk/sdk.dart';
+import 'elf_audit.dart';
+import 'hook_defaults.dart';
+import 'native_config.dart';
+import 'native_sources.dart';
+import 'project_pubspec.dart' show resolveSafeProjectEntry;
+import 'toolchain_config.dart';
+
+/// Outputs produced by executing `package:hooks` build hooks for CTR.
+final class CtrHookResult {
+  /// Static `.a` archives to link into the `.3dsx` application.
+  final List<String> staticLibraries;
+
+  /// Dynamic `.so` libraries to stage alongside the app (and in RomFS for
+  /// netloader runs).
+  final List<StagedSharedLibrary> sharedLibraries;
+
+  /// Generated `native_assets.yaml` file passed via `--native-assets`, or null
+  /// when no code assets were produced.
+  final File? nativeAssetsFile;
+
+  /// Deterministic SHA-256 digests of all produced static and dynamic assets.
+  final List<String> assetDigests;
+
+  const CtrHookResult({
+    this.staticLibraries = const [],
+    this.sharedLibraries = const [],
+    this.nativeAssetsFile,
+    this.assetDigests = const [],
+  });
+
+  static const empty = CtrHookResult();
+
+  bool get isEmpty =>
+      staticLibraries.isEmpty &&
+      sharedLibraries.isEmpty &&
+      nativeAssetsFile == null;
+}
+
+/// Discovers packages in [packageConfig] declaring `hook/build.dart`, runs
+/// each hook under the `package:hooks` v2 JSON protocol with the CTR compiler
+/// wrapper, audits every produced ELF asset for ARMv6K compatibility, and
+/// emits `native_assets.yaml`.
+///
+/// Fails loudly if any package declares an unsupported `hook/link.dart` or
+/// produces a downloaded host/glibc/ARMv7 prebuilt instead of compiling with
+/// devkitARM.
+Future<CtrHookResult> runCtrBuildHooks({
+  required NativeSdk sdk,
+  required CtrToolchainConfig toolchain,
+  required File packageConfig,
+  required CtrNativeConfig nativeConfig,
+  required Directory work,
+  required SdkStageRunner run,
+  required Future<String> Function(String toolName, List<String> arguments)
+  runToolOutput,
+  File? compilerWrapperExecutable,
+}) async {
+  if (!packageConfig.existsSync()) return CtrHookResult.empty;
+  final absPackageConfig = File(p.normalize(p.absolute(packageConfig.path)));
+  final config = PackageConfig.read(absPackageConfig, allowEmptyObject: true);
+  final hookPackages = _discoverHookPackages(config);
+  if (hookPackages.isEmpty) return CtrHookResult.empty;
+
+  final hooksDir = Directory(p.join(work.path, 'hooks'))
+    ..createSync(recursive: true);
+  final packagesWorkDir = Directory(p.join(hooksDir.path, 'packages'))
+    ..createSync(recursive: true);
+  final wrappers = await _stageCompilerWrappers(
+    sdk: sdk,
+    toolchain: toolchain,
+    directory: Directory(p.join(hooksDir.path, 'wrappers')),
+    overrideWrapper: compilerWrapperExecutable,
+  );
+
+  final staticLibraries = <String>[];
+  final sharedLibraries = <StagedSharedLibrary>[];
+  final seenSharedNames = <String>{};
+  final assetDigests = <String>[];
+  final nativeAssetsMap = <String, List<String>>{};
+
+  for (final (:pkg, :buildHook) in hookPackages) {
+    final pkgWorkPath = p.normalize(p.join(packagesWorkDir.path, pkg.name));
+    if (!p.isWithin(packagesWorkDir.path, pkgWorkPath)) {
+      throw FormatException(
+        'Refusing unsafe hook work directory for package "${pkg.name}".',
+      );
+    }
+    final pkgWork = Directory(pkgWorkPath)..createSync(recursive: true);
+    final outDirShared = Directory(p.join(pkgWork.path, 'shared'))
+      ..createSync(recursive: true);
+    final inputFile = File(p.join(pkgWork.path, 'input.json'));
+    final outputFile = File(p.join(pkgWork.path, 'output.json'));
+    final userDefines = resolveHookUserDefines(
+      packageName: pkg.name,
+      sdk: sdk,
+      projectOverrides: nativeConfig.hookUserDefines,
+    );
+    final inputJson = buildHookInputJson(
+      packageName: pkg.name,
+      packageRoot: Directory(pkg.rootPath),
+      outDirShared: outDirShared,
+      outFile: outputFile,
+      linkMode: nativeConfig.linkMode,
+      cc: wrappers.cc,
+      ld: wrappers.ld,
+      ar: wrappers.ar,
+      userDefines: userDefines,
+    );
+    inputFile.writeAsStringSync('${jsonEncode(inputJson)}\n');
+    await run(
+      'dart',
+      [
+        'run',
+        '--packages=${absPackageConfig.path}',
+        buildHook.path,
+        '--config=${inputFile.path}',
+      ],
+      'hook-${pkg.name}',
+      cwd: pkg.rootPath,
+    );
+    final parsed = _parseHookOutput(
+      packageName: pkg.name,
+      outputFile: outputFile,
+    );
+    final allowedAssetRoots = [
+      p.normalize(p.absolute(pkgWork.path)),
+      p.normalize(p.absolute(pkg.rootPath)),
+    ];
+    for (final asset in parsed) {
+      final assetFile = asset.file != null
+          ? _validateHookAssetFile(
+              asset.file!,
+              packageName: pkg.name,
+              assetId: asset.id,
+              allowedRoots: allowedAssetRoots,
+            )
+          : null;
+      switch (asset.linkModeType) {
+        case 'static':
+          if (assetFile == null) {
+            throw FormatException(
+              'Static code asset "${asset.id}" from "${pkg.name}" has no file.',
+            );
+          }
+          await _auditHookBinary(
+            packageName: pkg.name,
+            assetId: asset.id,
+            path: assetFile.path,
+            isSharedLibrary: false,
+            runToolOutput: runToolOutput,
+          );
+          staticLibraries.add(assetFile.path);
+          assetDigests.add(await fileDigest(assetFile));
+          nativeAssetsMap[asset.id] = const ['process'];
+        case 'dynamic_loading_bundle':
+          if (assetFile == null) {
+            throw FormatException(
+              'Dynamic code asset "${asset.id}" from "${pkg.name}" has no file.',
+            );
+          }
+          final soSize = assetFile.lengthSync();
+          if (soSize > ctrMaxSharedObjectBytes) {
+            throw FormatException(
+              'Dynamic code asset "${asset.id}" from "${pkg.name}" exceeds '
+              'maximum CTR shared library size ($ctrMaxSharedObjectBytes '
+              'bytes): $soSize bytes.',
+            );
+          }
+          await _auditHookBinary(
+            packageName: pkg.name,
+            assetId: asset.id,
+            path: assetFile.path,
+            isSharedLibrary: true,
+            runToolOutput: runToolOutput,
+          );
+          final fileName = p.basename(assetFile.path);
+          if (!ctrSharedLibraryNamePattern.hasMatch(fileName) ||
+              fileName.contains('..')) {
+            throw FormatException(
+              'Dynamic code asset "${asset.id}" from "${pkg.name}" produced '
+              'invalid shared library filename "$fileName".',
+            );
+          }
+          if (!seenSharedNames.add(fileName)) {
+            throw FormatException(
+              'Duplicate shared library "$fileName" produced by build hooks.',
+            );
+          }
+          final digest = await fileDigest(assetFile);
+          sharedLibraries.add(
+            StagedSharedLibrary(
+              fileName: fileName,
+              file: assetFile,
+              sha256Hex: digest,
+            ),
+          );
+          assetDigests.add(digest);
+          nativeAssetsMap[asset.id] = ['relative', fileName];
+        case 'dynamic_loading_process':
+          nativeAssetsMap[asset.id] = const ['process'];
+        case 'dynamic_loading_executable':
+          nativeAssetsMap[asset.id] = const ['executable'];
+        case 'dynamic_loading_system':
+          final systemUri = asset.systemUri;
+          if (systemUri == null || systemUri.isEmpty) {
+            throw FormatException(
+              'System code asset "${asset.id}" from "${pkg.name}" has no uri.',
+            );
+          }
+          nativeAssetsMap[asset.id] = ['system', systemUri];
+        default:
+          throw FormatException(
+            'Unsupported link mode "${asset.linkModeType}" for code asset '
+            '"${asset.id}" from package "${pkg.name}".',
+          );
+      }
+    }
+  }
+
+  File? nativeAssetsFile;
+  if (nativeAssetsMap.isNotEmpty) {
+    nativeAssetsFile = File(p.join(hooksDir.path, 'native_assets.yaml'))
+      ..writeAsStringSync(encodeNativeAssetsYaml(nativeAssetsMap));
+  }
+  return CtrHookResult(
+    staticLibraries: List.unmodifiable(staticLibraries),
+    sharedLibraries: List.unmodifiable(sharedLibraries),
+    nativeAssetsFile: nativeAssetsFile,
+    assetDigests: List.unmodifiable(assetDigests),
+  );
+}
+
+/// Builds the `package:hooks` v2 `BuildInput` JSON document for one package.
+Map<String, Object?> buildHookInputJson({
+  required String packageName,
+  required Directory packageRoot,
+  required Directory outDirShared,
+  required File outFile,
+  required NativeLinkMode linkMode,
+  required File cc,
+  required File ld,
+  required File ar,
+  required Map<String, Object?> userDefines,
+}) => {
+  'out_dir_shared': outDirShared.path,
+  'out_file': outFile.path,
+  'package_name': packageName,
+  'package_root': packageRoot.path,
+  if (userDefines.isNotEmpty) 'user_defines': userDefines,
+  'config': {
+    'build_asset_types': const ['code_assets/code'],
+    'linking_enabled': false,
+    'extensions': {
+      'code_assets': {
+        // `code_assets` v2.1 validates target_os against its closed enum
+        // [android, ios, linux, macos, windows]; CTR uses Linux+ARM ELF
+        // conventions while the CTR compiler wrapper enforces ARMv6K flags.
+        'target_os': 'linux',
+        'target_architecture': 'arm',
+        'link_mode_preference': linkMode == NativeLinkMode.staticLink
+            ? 'static'
+            : 'dynamic',
+        'c_compiler': {'cc': cc.path, 'ld': ld.path, 'ar': ar.path},
+      },
+    },
+  },
+};
+
+/// Encodes [assetsById] as a `native_assets.yaml` document for `ctr_arm`.
+String encodeNativeAssetsYaml(Map<String, List<String>> assetsById) {
+  final sorted = <String, List<String>>{
+    for (final key in assetsById.keys.toList()..sort()) key: assetsById[key]!,
+  };
+  return '${jsonEncode({
+    'format-version': [1, 0, 0],
+    'native-assets': {'ctr_arm': sorted},
+  })}\n';
+}
+
+Future<({File cc, File ld, File ar})> _stageCompilerWrappers({
+  required NativeSdk sdk,
+  required CtrToolchainConfig toolchain,
+  required Directory directory,
+  File? overrideWrapper,
+}) async {
+  directory.createSync(recursive: true);
+  final suffix = Platform.isWindows ? '.exe' : '';
+  final wrapperRel = 'bin/ctr-cc-wrapper$suffix';
+  final File sourceWrapper;
+  if (overrideWrapper != null) {
+    sourceWrapper = overrideWrapper;
+  } else if (sdk.manifest.files.containsKey(wrapperRel)) {
+    sourceWrapper = File(sdk.asset(wrapperRel));
+  } else {
+    throw DartbrewException(
+      78,
+      'Missing CTR compiler wrapper ($wrapperRel) in SDK; rebuild or update '
+      'the dartbrew SDK to run package:hooks.',
+    );
+  }
+  final cfgLines = <String>[
+    'gcc=${toolchain.devkitPro.tool('gcc')}',
+    'ld=${toolchain.devkitPro.tool('ld')}',
+    'ar=${toolchain.devkitPro.tool('ar')}',
+    for (final flag in toolchain.cflags) 'flag=$flag',
+    'flag=-D__3DS__',
+    'flag=-I${toolchain.libctruIncludeDir}',
+    if (toolchain.sdkRuntimeIncludeDir != null)
+      'flag=-I${toolchain.sdkRuntimeIncludeDir}',
+    for (final flag in toolchain.sharedLibraryLinkFlags)
+      if (!toolchain.cflags.contains(flag) &&
+          flag != '-fPIC' &&
+          flag != '-shared')
+        'shared_flag=$flag',
+  ];
+  for (final line in cfgLines) {
+    if (line.contains('\r') || line.contains('\n') || line.contains('\x00')) {
+      throw FormatException(
+        'Refusing toolchain.cfg entry containing control characters: '
+        '${jsonEncode(line)}',
+      );
+    }
+  }
+  File(
+    p.join(directory.path, 'toolchain.cfg'),
+  ).writeAsStringSync('${cfgLines.join('\n')}\n');
+
+  Future<File> copyTool(String name) async {
+    final dest = File(p.join(directory.path, '$name$suffix'));
+    await sourceWrapper.copy(dest.path);
+    if (!Platform.isWindows) {
+      final result = await Process.run('chmod', ['755', dest.path]);
+      if (result.exitCode != 0) {
+        throw ProcessException(
+          'chmod',
+          ['755', dest.path],
+          result.stderr.toString(),
+          result.exitCode,
+        );
+      }
+    }
+    return dest;
+  }
+
+  // Names deliberately contain `-gcc`, `-ld`, and `-gcc-ar` so
+  // `native_toolchain_c`'s recognizers identify GNU GCC/LD/AR tools.
+  return (
+    cc: await copyTool('ctr-gcc'),
+    ld: await copyTool('ctr-ld'),
+    ar: await copyTool('ctr-gcc-ar'),
+  );
+}
+
+Future<void> _auditHookBinary({
+  required String packageName,
+  required String assetId,
+  required String path,
+  required bool isSharedLibrary,
+  required Future<String> Function(String toolName, List<String> arguments)
+  runToolOutput,
+}) async {
+  try {
+    await auditCtrElf(
+      path,
+      run: runToolOutput,
+      isSharedLibrary: isSharedLibrary,
+      label: 'hook asset "$assetId" from package "$packageName"',
+    );
+  } on FormatException catch (error) {
+    final hint = ctrHookDefaults[packageName]?.sourceBuildHint;
+    throw FormatException(
+      'Package "$packageName" produced a binary incompatible with CTR '
+      '(likely a downloaded host/Linux prebuilt instead of compiling with '
+      'devkitARM): ${error.message}'
+      '${hint != null ? ' $hint' : ' Configure this package to build from C/C++ source for CTR.'}',
+    );
+  }
+}
+
+typedef _ParsedCodeAsset = ({
+  String id,
+  String linkModeType,
+  File? file,
+  String? systemUri,
+});
+
+File _validateHookAssetFile(
+  File assetFile, {
+  required String packageName,
+  required String assetId,
+  required List<String> allowedRoots,
+}) {
+  final rawPath = assetFile.path;
+  if (rawPath.contains('\x00')) {
+    throw FormatException(
+      'Build hook for package "$packageName" returned invalid asset path for '
+      '"$assetId".',
+    );
+  }
+  final absPath = p.normalize(p.absolute(rawPath));
+  String? matchingRoot;
+  for (final root in allowedRoots) {
+    if (p.isWithin(root, absPath)) {
+      matchingRoot = root;
+      break;
+    }
+  }
+  if (matchingRoot == null) {
+    throw FormatException(
+      'Build hook for package "$packageName" returned asset "$assetId" outside '
+      'its build or package directory: $rawPath',
+    );
+  }
+  final rel = p.relative(absPath, from: matchingRoot);
+  final segments = p.split(rel);
+  final (:resolvedPath, :type) = resolveSafeProjectEntry(
+    matchingRoot,
+    segments,
+    declaration: rawPath,
+    field: 'hook asset "$assetId" from package "$packageName"',
+  );
+  if (type != FileSystemEntityType.file) {
+    throw FormatException(
+      'Build hook for package "$packageName" returned non-regular asset file '
+      'for "$assetId": $rawPath',
+    );
+  }
+  return File(resolvedPath);
+}
+
+List<_ParsedCodeAsset> _parseHookOutput({
+  required String packageName,
+  required File outputFile,
+}) {
+  final type = FileSystemEntity.typeSync(outputFile.path, followLinks: false);
+  if (type == FileSystemEntityType.notFound) {
+    throw FormatException(
+      'Build hook for package "$packageName" succeeded without writing '
+      '${outputFile.path}.',
+    );
+  }
+  if (type != FileSystemEntityType.file) {
+    throw FormatException(
+      'Hook output for package "$packageName" must be a regular file, not a '
+      'symbolic link or special file: ${outputFile.path}',
+    );
+  }
+  final length = outputFile.lengthSync();
+  if (length > maxConfigBytes) {
+    throw FormatException(
+      'Hook output for package "$packageName" exceeds maximum size '
+      '($maxConfigBytes bytes): ${outputFile.path}',
+    );
+  }
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(outputFile.readAsStringSync());
+  } on FormatException catch (error) {
+    throw FormatException(
+      'Invalid hook output JSON from package "$packageName": ${error.message}',
+    );
+  }
+  if (decoded is! Map<String, Object?>) {
+    throw FormatException(
+      'Hook output from package "$packageName" must be a JSON object.',
+    );
+  }
+  final rawAssets = decoded['assets'];
+  if (rawAssets == null) return const [];
+  if (rawAssets is! List<Object?>) {
+    throw FormatException(
+      'Hook output `assets` from package "$packageName" must be a list.',
+    );
+  }
+  final result = <_ParsedCodeAsset>[];
+  for (final raw in rawAssets) {
+    if (raw is! Map<String, Object?>) continue;
+    if (raw['type'] != 'code_assets/code') continue;
+    final encoding = raw['encoding'];
+    if (encoding is! Map<String, Object?>) {
+      throw FormatException(
+        'Malformed code asset encoding from package "$packageName".',
+      );
+    }
+    final id = encoding['id'];
+    final linkMode = encoding['link_mode'];
+    if (id is! String ||
+        id.isEmpty ||
+        linkMode is! Map<String, Object?> ||
+        linkMode['type'] is! String) {
+      throw FormatException(
+        'Malformed code asset metadata from package "$packageName".',
+      );
+    }
+    final rawFile = encoding['file'];
+    final file = rawFile is String && rawFile.isNotEmpty ? File(rawFile) : null;
+    final uri = linkMode['uri'];
+    result.add((
+      id: id,
+      linkModeType: linkMode['type']! as String,
+      file: file,
+      systemUri: uri is String ? uri : null,
+    ));
+  }
+  return result;
+}
+
+List<({PackageConfigEntry pkg, File buildHook})> _discoverHookPackages(
+  PackageConfig config,
+) {
+  final hookPackages = <({PackageConfigEntry pkg, File buildHook})>[];
+  for (final pkg in config.packages) {
+    final hookDirPath = p.join(pkg.rootPath, 'hook');
+    final hookDirType = FileSystemEntity.typeSync(
+      hookDirPath,
+      followLinks: false,
+    );
+    if (hookDirType == FileSystemEntityType.notFound) continue;
+    if (hookDirType == FileSystemEntityType.link) {
+      throw FormatException(
+        'Package "${pkg.name}" has a symbolic link or junction at hook/: '
+        '$hookDirPath',
+      );
+    }
+    if (hookDirType != FileSystemEntityType.directory) continue;
+
+    final linkHook = File(p.join(hookDirPath, 'link.dart'));
+    if (FileSystemEntity.typeSync(linkHook.path, followLinks: false) !=
+        FileSystemEntityType.notFound) {
+      throw FormatException(
+        'Package "${pkg.name}" declares hook/link.dart, which is not yet '
+        'supported on CTR.',
+      );
+    }
+    final buildHook = File(p.join(hookDirPath, 'build.dart'));
+    final buildHookType = FileSystemEntity.typeSync(
+      buildHook.path,
+      followLinks: false,
+    );
+    if (buildHookType == FileSystemEntityType.link) {
+      throw FormatException(
+        'Package "${pkg.name}" has a symbolic link at hook/build.dart: '
+        '${buildHook.path}',
+      );
+    }
+    if (buildHookType == FileSystemEntityType.file) {
+      hookPackages.add((pkg: pkg, buildHook: buildHook));
+    }
+  }
+  hookPackages.sort((a, b) => a.pkg.name.compareTo(b.pkg.name));
+  return hookPackages;
+}

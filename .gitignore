@@ -54,5 +54,6 @@ dkms.conf
 # Managed SDK checkouts and generated build products
 /third_party/
 /out/
+.dart_tool/
 __pycache__/
 *.pyc
