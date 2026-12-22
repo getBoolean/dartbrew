@@ -7,6 +7,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <thread>
@@ -153,6 +154,65 @@ static void HangupIsReportedOnceWithoutSpinning() {
   close(pair[0]);
 }
 
+static void DroppingReadInterestPreservesWriteOnHalfClose() {
+  CtrPollSet set(Now);
+  int pair[2];
+  assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+  // Half-close peer write end: pair[0] reads EOF (POLLIN) and stays writable (POLLOUT).
+  assert(shutdown(pair[1], SHUT_WR) == 0);
+  set.Update(pair[0], POLLIN | POLLOUT, true);
+  assert(set.Wait());
+  assert(set.ready_count() == 1 && HasReady(set, pair[0], POLLIN));
+  // Once EventHandler marks read_closed_, it drops POLLIN while keeping POLLOUT.
+  set.Update(pair[0], POLLOUT, true);
+  assert(set.Wait());
+  assert(set.ready_count() == 1 && HasReady(set, pair[0], POLLOUT));
+  assert(!HasReady(set, pair[0], POLLIN));
+  // Rearming POLLIN after it was dropped from interest must be a no-op.
+  set.Rearm(pair[0], POLLIN);
+  std::thread wake = After(50, [&] { set.Send(9, 10, 11); });
+  assert(set.Wait());
+  wake.join();
+  assert(set.ready_count() == 0 && set.message_count() == 1);
+  // Rearming POLLOUT still works for subsequent writes.
+  std::thread rearm_out = After(20, [&] { set.Rearm(pair[0], POLLOUT); });
+  assert(set.Wait());
+  rearm_out.join();
+  assert(set.ready_count() == 1 && HasReady(set, pair[0], POLLOUT));
+  close(pair[0]);
+  close(pair[1]);
+}
+
+static void ConnectRefusalReportsPollErrorWithoutPollIn() {
+  // Bind and close an ephemeral loopback port to obtain a closed port.
+  int probe = socket(AF_INET, SOCK_STREAM, 0);
+  assert(probe >= 0);
+  sockaddr_in addr = {};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  assert(bind(probe, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+  socklen_t len = sizeof(addr);
+  assert(getsockname(probe, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+  close(probe);
+
+  int client = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+  assert(client >= 0);
+  int rc = connect(client, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+  assert(rc == -1 && (errno == ECONNREFUSED || errno == EINPROGRESS));
+  if (errno == EINPROGRESS) {
+    CtrPollSet set(Now);
+    set.Update(client, POLLOUT, true);
+    assert(set.Wait());
+    assert(set.ready_count() == 1 && set.ready(0).fd == client);
+    assert((set.ready(0).revents & (POLLERR | POLLHUP | POLLOUT)) != 0);
+    int err = 0;
+    socklen_t err_len = sizeof(err);
+    assert(getsockopt(client, SOL_SOCKET, SO_ERROR, &err, &err_len) == 0);
+    assert(err != 0);
+  }
+  close(client);
+}
+
 int main() {
   ReadableSocketReportsOnceUntilRearmed();
   InterruptWakesBlockedWaitInOneCycle();
@@ -160,6 +220,8 @@ int main() {
   CancelledTimerDoesNotFire();
   ClosedRegisteredSocketLeavesWithoutStaleEvent();
   HangupIsReportedOnceWithoutSpinning();
+  DroppingReadInterestPreservesWriteOnHalfClose();
+  ConnectRefusalReportsPollErrorWithoutPollIn();
   puts("eventhandler host test passed");
   return 0;
 }

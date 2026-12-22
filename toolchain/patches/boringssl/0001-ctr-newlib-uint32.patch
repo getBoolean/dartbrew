@@ -1,0 +1,22 @@
+diff --git a/ssl/extensions.cc b/ssl/extensions.cc
+index db650c8..88abb27 100644
+--- a/ssl/extensions.cc
++++ b/ssl/extensions.cc
+@@ -4616,7 +4616,7 @@ static bool ssl_scan_clienthello_tlsext(SSL_HANDSHAKE *hs,
+       return false;
+     }
+ 
+-    unsigned ext_index;
++    uint32_t ext_index;
+     const struct tls_extension *const ext =
+         tls_extension_find(&ext_index, type);
+     if (ext == nullptr) {
+@@ -4702,7 +4702,7 @@ static bool ssl_scan_serverhello_tlsext(SSL_HANDSHAKE *hs, const CBS *cbs,
+       return false;
+     }
+ 
+-    unsigned ext_index;
++    uint32_t ext_index;
+     const struct tls_extension *const ext =
+         tls_extension_find(&ext_index, type);
+ 

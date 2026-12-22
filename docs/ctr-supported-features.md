@@ -13,7 +13,8 @@ Windows x64, Linux x64 and macOS arm64.
 | Core language and collections | Hello, retained GC data, exception/stack, `-D` environment declarations, focused numeric checks, and batched upstream SDK conformance runner (`run_conformance` + `test/conformance/ctr.status`) | Broader upstream suite execution and hardware matrix qualification (Phases 2–5) |
 | Async/timers | Curated asynchronous work completes and cleans up in both modes | Broader timer, cancellation and long-running application coverage |
 | Numeric semantics | Focused target tests plus software-helper/provider checks | Broader upstream/optimization-mode corpus; not universal numeric compatibility |
-| Files, compression, entropy & platform | Files, `Directory.createTemp`, `GZipCodec`/`ZLibCodec`, `Random.secure()`, RomFS assets (`romfs:/`), `stdout`/`stderr` separation, `exit(n)`, `ProcessInfo.currentRss`/`maxRss`, and region-qualified `Platform.localeName` | Sockets, DNS, HTTP and TLS await separate qualification (Phase 3) |
+| Files, compression, entropy & platform | Files, `Directory.createTemp`, `GZipCodec`/`ZLibCodec`, `Random.secure()`, RomFS assets (`romfs:/`), `stdout`/`stderr` separation, `exit(n)`, `ProcessInfo.currentRss`/`maxRss`, and region-qualified `Platform.localeName` | Links, file watching and child processes remain unsupported by design |
+| Networking, HTTP, WebSocket & TLS | IPv4 TCP (`Socket`, `ServerSocket`, `RawSocket`, `RawSynchronousSocket`), UDP (`RawDatagramSocket`), DNS (`InternetAddress.lookup`/`reverse`), `NetworkInterface.list`, `HttpClient`/`HttpServer`, `WebSocket`, and BoringSSL TLS (`SecureSocket`, `SecureServerSocket`, `SecurityContext` with pinned Mozilla CA root store) | IPv4-only (`AF_INET6` and `AF_UNIX` rejected with `SocketException`); physical console qualification pending |
 | Public isolates | `Isolate.spawn`, `Isolate.run`, `Isolate.exit`, `SendPort`/`ReceivePort`, `TransferableTypedData`, `Capability` pause/resume/kill, `onExit`/`onError`, concurrent fan-out (bounded to 32 live child isolates), and catchable `IsolateSpawnException` for `Isolate.spawnUri` | Cooperative core-0 scheduling pending physical hardware thread tuning; `Isolate.spawnUri` unsupported by design |
 | FFI/native packages | Native runtime linkage and internal helper ABI checks | Public static/dynamic FFI, callbacks, `dart_api_dl`, and `package:hooks` (Phase 4) |
 | Flutter | Planned after universal Dart compatibility | No Flutter engine rendering or application qualification |
@@ -22,10 +23,10 @@ Windows x64, Linux x64 and macOS arm64.
 ## `dart:io` and runtime behavior on CTR
 
 The runtime links the SDK's own `dart:io` layer ported to CTR (SDK patch queue
-`0001`–`0031` in `toolchain/versions.json`), so `dart:io` calls execute real
-platform code. Areas not yet implemented fail with standard Dart I/O
-exceptions carrying `<Area> is not supported on CTR (dart:io)` rather than
-aborting the VM.
+`0001`–`0033` plus BoringSSL portability patch `0001` in
+`toolchain/versions.json`), so `dart:io` calls execute real platform code.
+Areas not supported by design fail with standard Dart I/O exceptions rather
+than aborting the VM.
 
 - **Supported today:** files, directories, `Directory.createTemp`, `GZipCodec`
   / `ZLibCodec` (`dart:io` zlib), `Random.secure()` (via `ps:ps`
@@ -33,11 +34,17 @@ aborting the VM.
   `stdout` / `stderr` streaming with separate `stdout`/`stderr` channel
   routing, `exit(n)`, `ProcessInfo.currentRss` / `maxRss`, region-qualified
   `Platform.localeName`, timers on the `dart:io` event handler, `Uri.base`
-  (`file:///`), and public same-group isolates (`Isolate.spawn`, `Isolate.run`,
+  (`file:///`), public same-group isolates (`Isolate.spawn`, `Isolate.run`,
   `Isolate.exit`, `TransferableTypedData`, `Capability` pause/resume/kill,
-  `onExit`/`onError`, up to 32 concurrent live child isolates).
-- **Not yet implemented (planned in Phases 3–4) or unsupported by design:**
-  - Sockets, UDP, DNS, HTTP, WebSocket, and TLS (`SocketException` — Phase 3).
+  `onExit`/`onError`, up to 32 concurrent live child isolates), IPv4 TCP/UDP/sync
+  sockets (`Socket`, `ServerSocket`, `RawSocket`, `RawDatagramSocket`,
+  `RawSynchronousSocket`), DNS (`InternetAddress.lookup`/`reverse`),
+  `NetworkInterface.list`, `HttpClient`/`HttpServer`, `WebSocket`, and
+  BoringSSL TLS (`SecureSocket`, `SecureServerSocket`, `SecurityContext` with
+  a pinned Mozilla CA root certificate store).
+- **Not yet implemented (planned in Phase 4) or unsupported by design:**
+  - IPv6 (`AF_INET6`) and Unix domain (`AF_UNIX`) sockets (`SocketException` —
+    `soc:U` is IPv4-only).
   - `DynamicLibrary.open` (`ArgumentError` — Phase 4).
   - `Isolate.spawnUri` (`IsolateSpawnException` — CTR ships linked images
     without runtime source/URI isolate groups).

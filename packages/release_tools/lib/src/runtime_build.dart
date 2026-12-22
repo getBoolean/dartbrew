@@ -232,13 +232,23 @@ final class _RuntimeBuilder {
       }
     }
     for (final name in licenses.toList()..sort()) {
+      final direct = File(p.join(sourcePath, 'third_party', name, 'LICENSE'));
+      final nested = File(
+        p.join(sourcePath, 'third_party', name, 'src', 'LICENSE'),
+      );
       await _copyFile(
         bundle,
-        File(p.join(sourcePath, 'third_party', name, 'LICENSE')),
+        direct.existsSync() ? direct : nested,
         'source-notices/$name.LICENSE',
         shipped,
       );
     }
+    await _copyFile(
+      bundle,
+      File(p.join(repository.path, 'release/licenses/ca-certificates.LICENSE')),
+      'source-notices/mozilla-root-certificates.LICENSE',
+      shipped,
+    );
     await _copyFile(
       bundle,
       File(p.join(sourcePath, 'LICENSE')),
@@ -416,6 +426,13 @@ Future<Map<String, Object>> _proveBundle({
       'RUNTIME=${built.runtimeArchive}',
       'OBJDUMP=${install.tool("objdump")}',
     ], 'barriers-${mode.name}');
+    await run.call('make', [
+      '-C',
+      p.join(repository.path, 'runtime/ctr'),
+      'io-barrier-check',
+      'IO_ARCHIVE=${built.ioArchive}',
+      'OBJDUMP=${install.tool("objdump")}',
+    ], 'io-barriers-${mode.name}');
     // Force unreferenced I/O objects into the link to expose missing OS symbols.
     final ioLink = await ctrLinkArguments(
       ctrLinkTemplate
@@ -448,6 +465,7 @@ Future<Map<String, Object>> _proveBundle({
     ], 'verify-io-${mode.name}');
     final modeProof = <String, Object>{
       'barrier_check': 'pass',
+      'io_barrier_check': 'pass',
       'runtime_archive_sha256': await fileDigest(File(built.runtimeArchive)),
       'io_archive_sha256': await fileDigest(File(built.ioArchive)),
       'whole_io_link_sha256': await fileDigest(

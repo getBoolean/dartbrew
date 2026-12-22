@@ -13,9 +13,9 @@ class Sink {
  protected:
   ~Sink() = default;
 };
-// The one owner of soc:U and its 1 MiB, 0x1000-aligned buffer, for the host
-// link and, once dart:io sockets exist, the I/O layer. It starts before its
-// users and stops after them.
+// The one owner of soc:U and its 1 MiB, 0x1000-aligned buffer, shared by the
+// host link and dart:io sockets. It starts before its users and stops after
+// them.
 class SocketService {
  public:
   ~SocketService() { Stop(); }

@@ -13,7 +13,8 @@ import urllib.request
 import zipfile
 
 from common import (DEFAULT_MANIFEST, DEFAULT_SOURCE, ROOT, command, file_hash, git,
-                    patch_inputs, source_identity, source_inputs, verify_icu, verify_source)
+                    patch_inputs, patched_dependencies, source_identity, source_inputs,
+                    verify_dependencies, verify_source)
 
 GN_DOWNLOAD_TIMEOUT_SECONDS = 120
 
@@ -86,30 +87,27 @@ def apply_patches(source, manifest, patches):
     return verify_source(source, manifest)
 
 
-def icu_inputs(source, pin):
-    return Path(source) / 'third_party' / 'icu', {'dart': pin, 'patches': pin['patches']}
+def dependency_inputs(source, relative_path, pin):
+    return Path(source) / relative_path, {'dart': pin, 'patches': pin['patches']}
 
 
-def icu_needs_patches(source, pin):
-    """False for an already patched ICU; True for a clean checkout at the pin; else raises."""
-    dependency, inputs = icu_inputs(source, pin)
+def dependency_needs_patches(source, name, relative_path, pin):
+    """False for an already patched dependency; True for a clean checkout at the pin; else raises."""
+    dependency, inputs = dependency_inputs(source, relative_path, pin)
     if git(dependency, 'status', '--porcelain', '--untracked-files=all'):
-        raise RuntimeError(f'dirty ICU checkout: {dependency}; preserve/export edits before retrying')
+        raise RuntimeError(f'dirty {name} checkout: {dependency}; preserve/export edits before retrying')
     if git(dependency, 'rev-parse', 'HEAD') != pin['revision']:
         verify_source(dependency, inputs)
         return False
     return True
 
 
-def patch_icu(source, manifest, manifest_path):
-    pin = manifest.get('dependencies', {}).get('icu')
-    if not pin:
-        return
-    dependency, inputs = icu_inputs(source, pin)
-    patches = patch_inputs(manifest_path, pin['patches'])
-    if not icu_needs_patches(source, pin):
-        return verify_source(dependency, inputs)
-    return apply_patches(dependency, inputs, patches)
+def patch_dependencies(source, manifest, manifest_path):
+    for name, relative_path, pin in patched_dependencies(manifest):
+        dependency, inputs = dependency_inputs(source, relative_path, pin)
+        patches = patch_inputs(manifest_path, pin['patches'])
+        if dependency_needs_patches(source, name, relative_path, pin):
+            apply_patches(dependency, inputs, patches)
 
 
 def depot_tools_environment(depot):
@@ -142,10 +140,10 @@ def sync_dependencies(source, manifest, depot, manifest_path, host):
     actual = file_hash(source / pin['path'])
     if actual != pin['sha256']:
         raise RuntimeError(f"DEPS hash mismatch: expected {pin['sha256']}, got {actual}")
-    # Check ICU before gclient can change its checkout. Never reset dirty state.
-    icu = manifest['dependencies'].get('icu')
-    if icu and icu_inputs(source, icu)[0].exists():
-        icu_needs_patches(source, icu)
+    # Check patched subrepos before gclient can change them. Never reset dirty state.
+    for name, relative_path, dep_pin in patched_dependencies(manifest):
+        if dependency_inputs(source, relative_path, dep_pin)[0].exists():
+            dependency_needs_patches(source, name, relative_path, dep_pin)
     write_gclient_config(source, manifest)
     materialize(depot, {'dart': manifest['dependencies']['depot_tools'], 'patches': []}, [])
     env = depot_tools_environment(depot)
@@ -153,8 +151,8 @@ def sync_dependencies(source, manifest, depot, manifest_path, host):
     command([gclient, 'sync', '--no-history', '--shallow', '--nohooks'],
             cwd=source.parent, env=env, capture=False)
     command([gclient, 'runhooks'], cwd=source.parent, env=env, capture=False)
-    patch_icu(source, manifest, manifest_path)
-    verify_icu(source, manifest)
+    patch_dependencies(source, manifest, manifest_path)
+    verify_dependencies(source, manifest)
     verify_source(source, manifest)
     return env
 
@@ -190,7 +188,7 @@ def verify(source, manifest_path):
     """Check a checkout against the pins without changing it; returns its source state."""
     manifest, _ = source_inputs(manifest_path)
     state = verify_source(source, manifest)
-    verify_icu(source, manifest)
+    verify_dependencies(source, manifest)
     return state
 
 
@@ -204,7 +202,7 @@ def main():
     parser.add_argument('--depot-tools', type=Path, default=ROOT / 'third_party' / 'depot_tools')
     actions = parser.add_subparsers(dest='action')
     verify_parser = actions.add_parser(
-        'verify', help='exit non-zero unless the checkout, patches and ICU match the pins')
+        'verify', help='exit non-zero unless the checkout, patches and patched dependencies match the pins')
     # Suppressed defaults keep options given before the subcommand.
     verify_parser.add_argument('--manifest', type=Path, default=argparse.SUPPRESS)
     verify_parser.add_argument('--source', type=Path, default=argparse.SUPPRESS)

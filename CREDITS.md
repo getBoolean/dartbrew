@@ -13,6 +13,14 @@ toolchain, patch and dependency pins are in `toolchain/versions.json`.
 - **ICU and Unicode contributors:** the pinned Dart build's Unicode dependency,
   with a recorded newlib portability patch. [ICU](https://github.com/unicode-org/icu),
   [bundled notice](release/licenses/icu.LICENSE).
+- **BoringSSL and OpenSSL contributors:** TLS and cryptographic primitives
+  compiled into the CTR `dart:io` runtime from the pinned Dart SDK checkout
+  (`third_party/boringssl`). [BoringSSL](https://boringssl.googlesource.com/boringssl/),
+  [bundled notice](release/licenses/boringssl.LICENSE).
+- **Mozilla NSS / Debian `ca-certificates` contributors:** pinned CA root
+  certificate store embedded for `SecurityContext.defaultContext` TLS
+  verification on CTR. [bundled notice](release/licenses/ca-certificates.LICENSE),
+  [MPL-2.0](release/licenses/MPL-2.0.txt).
 - **devkitPro, GCC, newlib and GNU Binutils contributors:** SDK users install
   devkitARM and libctru from devkitPro. Native builds use its compiler,
   assembler, linker, startup code, selected runtime libraries and headers. The

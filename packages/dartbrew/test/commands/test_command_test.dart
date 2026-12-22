@@ -229,15 +229,15 @@ void main() {
     expect(source, isNot(contains('helper.dart')));
   });
 
-  test('AE3: one pure test and one socket connect report sockets as '
+  test('one pure test and one subprocess spawn report processes as '
       'unsupported, 1 passed 1 failed, exit 1', () async {
-    final project = _project({'test/net_test.dart': _testFile});
-    final console = await _console(RecordedStream.unsupportedSocket());
+    final project = _project({'test/proc_test.dart': _testFile});
+    final console = await _console(RecordedStream.unsupportedProcess());
     final r = await _test(project, [], console: console);
 
     expect(r.code, 1);
-    expect(r.out, contains('net_test.dart: connects [E]'));
-    expect(r.out, contains('sockets is not supported on CTR'));
+    expect(r.out, contains('proc_test.dart: spawns [E]'));
+    expect(r.out, contains('processes is not supported on CTR'));
     expect(r.out, endsWith('+1 -1: Some tests failed.\n'));
   });
 
@@ -274,7 +274,7 @@ void main() {
       script: (app) async {
         app.begin();
         stream.lines.forEach(app.output);
-        app.output("Failed to resolve native function 'Socket_CreateConnect'");
+        app.output("Failed to resolve native function 'Process_Start'");
         await app.close(); // No terminal record: the VM died.
       },
     );
@@ -282,7 +282,7 @@ void main() {
     final r = await _test(project, [], console: console);
 
     expect(r.code, 1);
-    expect(r.out, contains('sockets is not supported on CTR'));
+    expect(r.out, contains('processes is not supported on CTR'));
     expect(r.out, endsWith('+1 -2: Some tests failed.\n'));
   });
 
@@ -324,8 +324,8 @@ void main() {
             as Map<String, Object?>;
 
     test('when a test fails', () async {
-      final project = _project({'test/net_test.dart': _testFile});
-      final console = await _console(RecordedStream.unsupportedSocket());
+      final project = _project({'test/proc_test.dart': _testFile});
+      final console = await _console(RecordedStream.unsupportedProcess());
       final r = await _test(project, ['-r', 'json'], console: console);
 
       expect(r.code, 1);

@@ -14,7 +14,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import bootstrap  # noqa: E402
-from common import DEFAULT_MANIFEST, read_json, verify_icu  # noqa: E402
+from common import DEFAULT_MANIFEST, patched_dependencies, read_json, verify_dependencies  # noqa: E402
 
 
 def run(*args, cwd=None):
@@ -134,40 +134,43 @@ class ToolchainTest(unittest.TestCase):
         self.assertIn('hash', result.stderr.lower())
         self.assertFalse(self.source.exists())
 
-    def test_icu_patch_is_replayed_and_preserves_local_changes(self):
-        pin = {**self.data['dart'], 'patches': self.data['patches']}
-        self.data['dependencies']['icu'] = pin
-        self.save_manifest()
-        dependency = self.source / 'third_party' / 'icu'
-        dependency.parent.mkdir(parents=True)
-        self.git('clone', str(self.upstream), str(dependency), cwd=self.base)
-        self.git('config', 'core.autocrlf', 'false', cwd=dependency)
-        bootstrap.patch_icu(self.source, self.data, self.manifest)
-        self.assertEqual((dependency / 'feature.txt').read_text(), 'ctr patch\n')
-        head = self.git('rev-parse', 'HEAD', cwd=dependency).stdout
-        bootstrap.patch_icu(self.source, self.data, self.manifest)
-        self.assertEqual(self.git('rev-parse', 'HEAD', cwd=dependency).stdout, head)
-        verify_icu(self.source, self.data)
-        # gclient can restore the pinned clean dependency on a later sync.
-        self.git('checkout', '--detach', self.rev, cwd=dependency)
-        bootstrap.patch_icu(self.source, self.data, self.manifest)
-        self.assertEqual(self.git('rev-parse', 'HEAD', cwd=dependency).stdout, head)
-        (dependency / 'feature.txt').write_text('unexpected committed change\n')
-        self.git('add', 'feature.txt', cwd=dependency)
-        self.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
-                 'commit', '-m', 'unexpected dependency commit', cwd=dependency)
-        with self.assertRaisesRegex(RuntimeError, 'mismatch'):
-            bootstrap.patch_icu(self.source, self.data, self.manifest)
-        self.git('checkout', '--detach', head.strip(), cwd=dependency)
-        (dependency / 'feature.txt').write_text('private edit\n')
-        with self.assertRaisesRegex(RuntimeError, 'dirty'):
-            bootstrap.patch_icu(self.source, self.data, self.manifest)
-        self.assertEqual((dependency / 'feature.txt').read_text(), 'private edit\n')
-        with self.assertRaisesRegex(RuntimeError, 'dirty'):
-            verify_icu(self.source, self.data)
+    def test_dependency_patches_are_replayed_and_preserve_local_changes(self):
+        for name, rel in (('icu', Path('third_party/icu')), ('boringssl', Path('third_party/boringssl/src'))):
+            with self.subTest(dependency=name):
+                pin = {**self.data['dart'], 'patches': self.data['patches']}
+                self.data['dependencies'][name] = pin
+                self.save_manifest()
+                dependency = self.source / rel
+                dependency.parent.mkdir(parents=True, exist_ok=True)
+                self.git('clone', str(self.upstream), str(dependency), cwd=self.base)
+                self.git('config', 'core.autocrlf', 'false', cwd=dependency)
+                bootstrap.patch_dependencies(self.source, self.data, self.manifest)
+                self.assertEqual((dependency / 'feature.txt').read_text(), 'ctr patch\n')
+                head = self.git('rev-parse', 'HEAD', cwd=dependency).stdout
+                bootstrap.patch_dependencies(self.source, self.data, self.manifest)
+                self.assertEqual(self.git('rev-parse', 'HEAD', cwd=dependency).stdout, head)
+                verify_dependencies(self.source, self.data)
+                # gclient can restore the pinned clean dependency on a later sync.
+                self.git('checkout', '--detach', self.rev, cwd=dependency)
+                bootstrap.patch_dependencies(self.source, self.data, self.manifest)
+                self.assertEqual(self.git('rev-parse', 'HEAD', cwd=dependency).stdout, head)
+                (dependency / 'feature.txt').write_text('unexpected committed change\n')
+                self.git('add', 'feature.txt', cwd=dependency)
+                self.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                         'commit', '-m', 'unexpected dependency commit', cwd=dependency)
+                with self.assertRaisesRegex(RuntimeError, 'mismatch'):
+                    bootstrap.patch_dependencies(self.source, self.data, self.manifest)
+                self.git('checkout', '--detach', head.strip(), cwd=dependency)
+                (dependency / 'feature.txt').write_text('private edit\n')
+                with self.assertRaisesRegex(RuntimeError, 'dirty'):
+                    bootstrap.patch_dependencies(self.source, self.data, self.manifest)
+                self.assertEqual((dependency / 'feature.txt').read_text(), 'private edit\n')
+                with self.assertRaisesRegex(RuntimeError, 'dirty'):
+                    verify_dependencies(self.source, self.data)
+                self.git('checkout', '--', 'feature.txt', cwd=dependency)
 
-    def test_icu_patch_hash_is_checked_before_source_creation(self):
-        self.data['dependencies']['icu'] = {
+    def test_dependency_patch_hash_is_checked_before_source_creation(self):
+        self.data['dependencies']['boringssl'] = {
             **self.data['dart'], 'patches': self.data['patches']}
         self.data['patches'] = []
         self.save_manifest()
@@ -180,7 +183,9 @@ class ToolchainTest(unittest.TestCase):
     def test_pinned_patch_and_specs_bytes_survive_autocrlf_checkout(self):
         shutil.copyfile(ROOT.parent / '.gitattributes', self.upstream / '.gitattributes')
         manifest = json.loads((ROOT / 'versions.json').read_text())
-        all_patches = manifest['patches'] + manifest['dependencies'].get('icu', {}).get('patches', [])
+        all_patches = list(manifest['patches'])
+        for _, _, pin in patched_dependencies(manifest):
+            all_patches.extend(pin['patches'])
         files = [ROOT / patch['path'] for patch in all_patches] + [ROOT / name for name in
             ('ctr.specs', 'versions.json', 'target-ctr.json')]
         for path in files:
@@ -260,8 +265,9 @@ class SdkPatchReproductionTest(unittest.TestCase):
             manifest['dart']['repository'] = str(actual)
             for patch in manifest['patches']:
                 patch['path'] = str((ROOT / patch['path']).resolve())
-            for patch in manifest['dependencies'].get('icu', {}).get('patches', []):
-                patch['path'] = str((ROOT / patch['path']).resolve())
+            for _, _, pin in patched_dependencies(manifest):
+                for patch in pin['patches']:
+                    patch['path'] = str((ROOT / patch['path']).resolve())
             fixture = base / 'versions.json'
             fixture.write_text(json.dumps(manifest))
             reproduced = base / 'dart-sdk'
