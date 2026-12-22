@@ -27,7 +27,7 @@ class Runner {
   // unwinds: the run ends after the current message, without running the
   // pending ones. Code 0 passes; any other code fails carrying it.
   void Exit(int64_t code);
-  bool exited() const { return exited_; }
+  bool exited();
   // Runs the application to its end. exit(n) ends it with n: 0 passes, any
   // other code fails. A program that otherwise passes fails when
   // read_exit_code, which returns dart:io's exitCode, is nonzero.

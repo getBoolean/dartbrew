@@ -1,6 +1,8 @@
 #include "lifecycle.h"
 #include <cassert>
+#include <chrono>
 #include <optional>
+#include <thread>
 
 struct VM : ctr::Application {
   bool bootstrap = true, live = true, error = false;
@@ -85,4 +87,82 @@ int main() {
   ctr::Runner still_stopped;
   VM stopping; still_stopped.RequestStop();
   assert(Is(still_stopped.Run(stopping, ExitCodeSetting), ctr::Outcome::incomplete));
+
+  // A child isolate thread calling Exit(code) while the main isolate is parked
+  // waiting for messages must wake Runner::Run without deadlock.
+  {
+    ctr::Runner cross_thread;
+    VM idle;
+    std::thread child([&]() {
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      cross_thread.Exit(7);
+    });
+    assert(Is(cross_thread.Run(idle, ExitCodeSetting), ctr::Outcome::fail, 7));
+    child.join();
+    assert(cross_thread.exited());
+    assert(idle.shutdowns == 1);
+  }
+  {
+    ctr::Runner cross_thread_zero;
+    VM idle;
+    std::thread child([&]() {
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      cross_thread_zero.Exit(0);
+    });
+    assert(Is(cross_thread_zero.Run(idle, ExitCodeSetting),
+              ctr::Outcome::pass, 0));
+    child.join();
+    assert(cross_thread_zero.exited());
+    assert(idle.shutdowns == 1);
+  }
+
+  // First Exit() wins; an Exit(7) firing during Shutdown() after normal
+  // completion still reports fail with exit code 7 (never pass with 7).
+  {
+    struct ShutdownExitVM final : ctr::Application {
+      ctr::Runner* runner = nullptr;
+      bool Bootstrap() override { return true; }
+      bool HasLivePorts() override { return false; }
+      bool HandleMessage() override { return true; }
+      void ShutdownIsolate() override {
+        runner->Exit(7);
+        runner->Exit(0);
+      }
+    };
+    ctr::Runner shutdown_race;
+    ShutdownExitVM vm;
+    vm.runner = &shutdown_race;
+    assert(Is(shutdown_race.Run(vm, ExitCodeSetting), ctr::Outcome::fail, 7));
+  }
+  // A late child exit(0) firing during Shutdown() after a main-isolate failure
+  // or stop must never mask the failure/stop as Outcome::pass.
+  {
+    struct FailThenChildExitZeroVM final : ctr::Application {
+      ctr::Runner* runner = nullptr;
+      bool Bootstrap() override { return true; }
+      bool HasLivePorts() override { return true; }
+      bool HandleMessage() override { return false; }
+      void ShutdownIsolate() override { runner->Exit(0); }
+    };
+    ctr::Runner failed_race;
+    FailThenChildExitZeroVM vm;
+    vm.runner = &failed_race;
+    failed_race.Notify();
+    assert(Is(failed_race.Run(vm, ExitCodeSetting), ctr::Outcome::fail));
+  }
+  {
+    struct StopThenChildExitZeroVM final : ctr::Application {
+      ctr::Runner* runner = nullptr;
+      bool Bootstrap() override { return true; }
+      bool HasLivePorts() override { return true; }
+      bool HandleMessage() override { return true; }
+      void ShutdownIsolate() override { runner->Exit(0); }
+    };
+    ctr::Runner stopped_race;
+    StopThenChildExitZeroVM vm;
+    vm.runner = &stopped_race;
+    stopped_race.RequestStop();
+    assert(
+      Is(stopped_race.Run(vm, ExitCodeSetting), ctr::Outcome::incomplete));
+  }
 }

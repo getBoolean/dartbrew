@@ -125,6 +125,10 @@
     {
       "path": "patches/dart/0030-ctr-crypto-rss-fixes.patch",
       "sha256": "d6b462ca44ff3ed78896c9ab03fa2daf94b20993cc47ae10f3481576f521e155"
+    },
+    {
+      "path": "patches/dart/0031-ctr-condvar-waiter-queue.patch",
+      "sha256": "67d65be0db2400df4267505846ce6858469bc71800ab4442835e2eceedb31ee1"
     }
   ],
   "dependencies": {

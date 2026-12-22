@@ -3,6 +3,21 @@
 #include <cstring>
 #include "bin/dart_io_api.h"
 namespace ctr {
+namespace {
+// Sentinel stored in child isolate callback data so CleanupChildIsolate
+// decrements live_children only for successfully initialized child isolates
+// (never for the main isolate or failed initializations).
+int kChildIsolateTag = 0;
+
+char* DupCString(const char* text) {
+  if (!text) text = "isolate error";
+  const size_t size = std::strlen(text) + 1;
+  char* copy = static_cast<char*>(std::malloc(size));
+  if (copy) std::memcpy(copy, text, size);
+  return copy;
+}
+}  // namespace
+
 static Dart_Handle String(const char* text) {
   return Dart_NewStringFromCString(text);
 }
@@ -16,9 +31,6 @@ static Dart_Handle Call(Dart_Handle library,
   if (Dart_IsError(library)) return library;
   return Dart_Invoke(library, String(name), argc, argv);
 }
-Embedder* Embedder::Current() {
-  return static_cast<Embedder*>(Dart_IsolateData(Dart_CurrentIsolate()));
-}
 void Embedder::Notify(Dart_Isolate isolate) {
   auto* self = static_cast<Embedder*>(Dart_IsolateData(isolate));
   self->runner_.Notify();
@@ -26,8 +38,88 @@ void Embedder::Notify(Dart_Isolate isolate) {
 bool Embedder::Check(Dart_Handle result) {
   if (!Dart_IsError(result)) return true;
   // Dart_GetError includes the exception and stack for unhandled Dart errors.
-  report_.Output(Dart_GetError(result));
+  group_.report->Output(Dart_GetError(result));
   return false;
+}
+Dart_Handle Embedder::ConfigureIsolate(const char* script) {
+  Dart_Handle hooks = Library("dart:_ctr");
+  if (Dart_IsError(hooks)) return hooks;
+  Dart_Handle result = Dart_SetNativeResolver(hooks, Resolve, nullptr);
+  if (Dart_IsError(result)) return result;
+  Dart_Handle isolate = Library("dart:isolate");
+  if (Dart_IsError(isolate)) return isolate;
+  result = Call(isolate, "_setupHooks");
+  if (Dart_IsError(result)) return result;
+  Dart_Handle immediate = Call(isolate, "_getIsolateScheduleImmediateClosure");
+  if (Dart_IsError(immediate)) return immediate;
+  result = Call(Library("dart:async"), "_setScheduleImmediateClosure", 1,
+                &immediate);
+  if (Dart_IsError(result)) return result;
+  Dart_Handle print = Call(hooks, "_getPrintClosure");
+  if (Dart_IsError(print)) return print;
+  result = Dart_SetField(Library("dart:_internal"), String("_printClosure"),
+                         print);
+  if (Dart_IsError(result)) return result;
+  Dart_Handle io = Library("dart:io");
+  if (Dart_IsError(io)) return io;
+  dart::bin::DartIoSettings settings;
+  settings.script_uri = script;
+  settings.enable_network_profiling = false;
+  result = dart::bin::SetupDartIoLibrary(settings);
+  if (Dart_IsError(result)) return result;
+  Dart_Handle uri_base = Call(io, "_getUriBaseClosure");
+  if (Dart_IsError(uri_base)) return uri_base;
+  return Dart_SetField(Library("dart:core"), String("_uriBaseClosure"),
+                       uri_base);
+}
+bool Embedder::InitializeChildIsolate(void** child_callback_data,
+                                      char** error) {
+  if (child_callback_data == nullptr) {
+    if (error) *error = DupCString("Missing child isolate callback data slot");
+    return false;
+  }
+  auto* group =
+      static_cast<IsolateGroupContext*>(Dart_CurrentIsolateGroupData());
+  if (group == nullptr) {
+    if (error) *error = DupCString("Missing CTR isolate group context");
+    return false;
+  }
+  if (!group->TryAcquireChildSlot()) {
+    if (error) {
+      *error = DupCString(
+          group->shutting_down.load(std::memory_order_acquire)
+              ? "Isolate spawn rejected during shutdown"
+              : "Too many concurrent CTR child isolates");
+    }
+    return false;
+  }
+  Dart_EnterScope();
+  Dart_Handle result = ConfigureIsolate(group->script);
+  if (Dart_IsError(result)) {
+    if (error) *error = DupCString(Dart_GetError(result));
+    Dart_ExitScope();
+    group->ReleaseChildSlot();
+    return false;
+  }
+  *child_callback_data = &kChildIsolateTag;
+  Dart_ExitScope();
+  return true;
+}
+void Embedder::CleanupChildIsolate(void* isolate_group_data,
+                                   void* isolate_data) {
+  if (isolate_group_data != nullptr && isolate_data == &kChildIsolateTag) {
+    static_cast<IsolateGroupContext*>(isolate_group_data)->ReleaseChildSlot();
+  }
+}
+Dart_Isolate Embedder::CreateIsolateGroup(const char* /*script_uri*/,
+                                          const char* /*main*/,
+                                          const char* /*package_root*/,
+                                          const char* /*package_config*/,
+                                          Dart_IsolateFlags* /*flags*/,
+                                          void* /*isolate_data*/,
+                                          char** error) {
+  if (error) *error = DupCString("Isolate.spawnUri is not supported on CTR");
+  return nullptr;
 }
 bool Embedder::Bootstrap() {
   char* error = nullptr;
@@ -36,14 +128,14 @@ bool Embedder::Bootstrap() {
 #if defined(DART_PRECOMPILED_RUNTIME)
   isolate_ = Dart_CreateIsolateGroup(
       "ctr:application", "application", program_.isolate_data,
-      program_.isolate_instructions, &flags, this, this, &error);
+      program_.isolate_instructions, &flags, &group_, this, &error);
 #else
   isolate_ = Dart_CreateIsolateGroupFromKernel(
       "ctr:application", "application", program_.kernel, program_.kernel_size,
-      &flags, this, this, &error);
+      &flags, &group_, this, &error);
 #endif
   if (!isolate_) {
-    report_.Output(error ? error : "isolate creation failed");
+    group_.report->Output(error ? error : "isolate creation failed");
     free(error);
     return false;
   }
@@ -51,36 +143,13 @@ bool Embedder::Bootstrap() {
   Dart_EnterScope();
   Dart_SetMessageNotifyCallback(Notify);
   if (!Check(Dart_FinalizeLoading(false))) return false;
-  Dart_Handle hooks = Library("dart:_ctr");
-  if (!Check(hooks) || !Check(Dart_SetNativeResolver(hooks, Resolve, nullptr)))
-    return false;
-  Dart_Handle isolate = Library("dart:isolate");
-  if (!Check(Call(isolate, "_setupHooks"))) return false;
-  Dart_Handle immediate = Call(isolate, "_getIsolateScheduleImmediateClosure");
-  if (!Check(immediate) ||
-      !Check(Call(Library("dart:async"), "_setScheduleImmediateClosure", 1,
-                  &immediate)))
-    return false;
-  Dart_Handle print = Call(hooks, "_getPrintClosure");
-  if (!Check(print) || !Check(Dart_SetField(Library("dart:_internal"),
-                                            String("_printClosure"), print)))
-    return false;
 #if !defined(DART_PRECOMPILED_RUNTIME)
   if (!Check(Dart_LoadScriptFromKernel(program_.kernel, program_.kernel_size)))
     return false;
 #endif
-  Dart_Handle io = Library("dart:io");
-  if (!Check(io)) return false;
-  dart::bin::DartIoSettings settings;
-  settings.script_uri = script_;
-  settings.enable_network_profiling = false;
-  if (!Check(dart::bin::SetupDartIoLibrary(settings))) return false;
-  Dart_Handle uri_base = Call(io, "_getUriBaseClosure");
-  if (!Check(uri_base) ||
-      !Check(Dart_SetField(Library("dart:core"), String("_uriBaseClosure"),
-                           uri_base))) {
-    return false;
-  }
+  if (!Check(ConfigureIsolate(group_.script))) return false;
+  Dart_Handle isolate = Library("dart:isolate");
+  if (!Check(isolate)) return false;
   Dart_Handle main = Dart_GetField(Dart_RootLibrary(), String("main"));
   if (!Check(main)) return false;
   Dart_Handle string_type = Dart_GetNonNullableType(
@@ -106,7 +175,7 @@ bool Embedder::Bootstrap() {
   error = Dart_IsolateMakeRunnable(isolate_);
   Dart_EnterIsolate(isolate_);
   if (error) {
-    report_.Output(error);
+    group_.report->Output(error);
     free(error);
     return false;
   }
@@ -136,7 +205,11 @@ static void Propagate(Dart_Handle handle) {
 void Embedder::Print(Dart_NativeArguments args) {
   const char* text;
   Propagate(Dart_StringToCString(Dart_GetNativeArgument(args, 0), &text));
-  Current()->report_.Output(text);
+  auto* group =
+      static_cast<IsolateGroupContext*>(Dart_CurrentIsolateGroupData());
+  if (group != nullptr && group->report != nullptr) {
+    group->report->Output(text);
+  }
   Dart_SetReturnValue(args, Dart_Null());
 }
 Dart_NativeFunction Embedder::Resolve(Dart_Handle name, int argc, bool* scope) {

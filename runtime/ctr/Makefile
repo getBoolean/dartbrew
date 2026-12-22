@@ -30,6 +30,8 @@ check-sdk:
 host-test: build-dir
 	$(CXX) $(HOST_FLAGS) test/lifecycle_test.cc source/lifecycle.cc -o "$(BUILD)/lifecycle_test"
 	$(TEST_TIMEOUT) "$(BUILD)/lifecycle_test"
+	$(CXX) $(HOST_FLAGS) test/isolate_context_test.cc -o "$(BUILD)/isolate_context_test"
+	$(TEST_TIMEOUT) "$(BUILD)/isolate_context_test"
 	$(CXX) $(HOST_FLAGS) test/report_test.cc source/report.cc -o "$(BUILD)/report_test"
 	$(TEST_TIMEOUT) "$(BUILD)/report_test" "$(VERDICT_VECTORS)"
 	$(CXX) $(HOST_FLAGS) test/storage_test.cc source/storage.cc -o "$(BUILD)/storage_test"

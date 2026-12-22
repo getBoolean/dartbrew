@@ -1,0 +1,9 @@
+spawn:echo:ping
+run:42:bad-input
+exit:42
+transfer:55
+pause-resume:resumed
+kill:ok
+on-error:true
+fan-out:0,1,4,9,16,25
+spawn-uri:unsupported

@@ -10,11 +10,11 @@ Windows x64, Linux x64 and macOS arm64.
 | Native AOT | Nine curated programs match their expected output and exit codes on New 3DS, plus `--enable-asserts` support in AOT and JIT | Wider language/library and resource coverage |
 | On-device JIT | The same nine programs match their expected output and exit codes on New 3DS | Wider optimization, lifecycle and compiler stress |
 | CLI packaging | Each extracted preview.5 SDK passed seven integration checks, including AOT and JIT builds; 1:1 official `dart` CLI surface across `compile [exe]`, `run`, `test`, `create`, and passthrough | Gatekeeper rejected the quarantined CLI on macOS 27.0. [Native SDK](ctr-native-sdk.md) |
-| Core language and collections | Hello, retained GC data, exception/stack, `-D` environment declarations, and focused numeric checks | No complete language/corelib compatibility claim yet (Phase 2 conformance runner) |
+| Core language and collections | Hello, retained GC data, exception/stack, `-D` environment declarations, focused numeric checks, and batched upstream SDK conformance runner (`run_conformance` + `test/conformance/ctr.status`) | Broader upstream suite execution and hardware matrix qualification (Phases 2–5) |
 | Async/timers | Curated asynchronous work completes and cleans up in both modes | Broader timer, cancellation and long-running application coverage |
 | Numeric semantics | Focused target tests plus software-helper/provider checks | Broader upstream/optimization-mode corpus; not universal numeric compatibility |
 | Files, compression, entropy & platform | Files, `Directory.createTemp`, `GZipCodec`/`ZLibCodec`, `Random.secure()`, RomFS assets (`romfs:/`), `stdout`/`stderr` separation, `exit(n)`, `ProcessInfo.currentRss`/`maxRss`, and region-qualified `Platform.localeName` | Sockets, DNS, HTTP and TLS await separate qualification (Phase 3) |
-| Public isolates | Internal VM threading/ports support tested applications | Public isolate API, multiple-isolate semantics and resource limits (Phase 2) |
+| Public isolates | `Isolate.spawn`, `Isolate.run`, `Isolate.exit`, `SendPort`/`ReceivePort`, `TransferableTypedData`, `Capability` pause/resume/kill, `onExit`/`onError`, concurrent fan-out (bounded to 32 live child isolates), and catchable `IsolateSpawnException` for `Isolate.spawnUri` | Cooperative core-0 scheduling pending physical hardware thread tuning; `Isolate.spawnUri` unsupported by design |
 | FFI/native packages | Native runtime linkage and internal helper ABI checks | Public static/dynamic FFI, callbacks, `dart_api_dl`, and `package:hooks` (Phase 4) |
 | Flutter | Planned after universal Dart compatibility | No Flutter engine rendering or application qualification |
 | Other Nintendo targets | Research scope only | Original 3DS, DS/DS Lite, Switch and Switch 2 are unqualified |
@@ -22,7 +22,7 @@ Windows x64, Linux x64 and macOS arm64.
 ## `dart:io` and runtime behavior on CTR
 
 The runtime links the SDK's own `dart:io` layer ported to CTR (SDK patch queue
-`0001`–`0030` in `toolchain/versions.json`), so `dart:io` calls execute real
+`0001`–`0031` in `toolchain/versions.json`), so `dart:io` calls execute real
 platform code. Areas not yet implemented fail with standard Dart I/O
 exceptions carrying `<Area> is not supported on CTR (dart:io)` rather than
 aborting the VM.
@@ -32,12 +32,15 @@ aborting the VM.
   `PS_GenerateRandomBytes`), embedded RomFS assets (`romfs:/`), `stdin` /
   `stdout` / `stderr` streaming with separate `stdout`/`stderr` channel
   routing, `exit(n)`, `ProcessInfo.currentRss` / `maxRss`, region-qualified
-  `Platform.localeName`, timers on the `dart:io` event handler, and
-  `Uri.base` (`file:///`).
-- **Not yet implemented (planned in Phases 2–4):**
+  `Platform.localeName`, timers on the `dart:io` event handler, `Uri.base`
+  (`file:///`), and public same-group isolates (`Isolate.spawn`, `Isolate.run`,
+  `Isolate.exit`, `TransferableTypedData`, `Capability` pause/resume/kill,
+  `onExit`/`onError`, up to 32 concurrent live child isolates).
+- **Not yet implemented (planned in Phases 3–4) or unsupported by design:**
   - Sockets, UDP, DNS, HTTP, WebSocket, and TLS (`SocketException` — Phase 3).
-  - `Isolate.spawn` (`UnsupportedError` — Phase 2).
   - `DynamicLibrary.open` (`ArgumentError` — Phase 4).
+  - `Isolate.spawnUri` (`IsolateSpawnException` — CTR ships linked images
+    without runtime source/URI isolate groups).
   - Subprocess spawning (`Process.run` / `Process.start` — CTR has no child
     processes).
 

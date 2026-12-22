@@ -63,11 +63,8 @@ final List<UnsupportedArea> unsupportedAreas = [
     RegExp(r'File system watching is not supported'),
   ),
   UnsupportedArea(
-    'isolates',
-    RegExp(
-      r'IsolateSpawnException|Unable to spawn isolate|Isolate\.spawn|'
-      r'\bIsolate_spawn\w*',
-    ),
+    'Isolate.spawnUri',
+    RegExp(r'Isolate\.spawnUri|Isolate_spawnUri|no library tag handler'),
   ),
   UnsupportedArea(
     'FFI',

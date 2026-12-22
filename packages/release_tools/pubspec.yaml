@@ -20,4 +20,5 @@ executables:
   build_sdk:
   check_release:
   check_upstream:
+  run_conformance:
   update_upstream:

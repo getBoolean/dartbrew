@@ -102,5 +102,22 @@ A program can return a nonzero exit code with `exit(n)`. The launcher's
 terminal record includes `exit_code` for an explicit exit, and dartbrew returns
 that code to its caller.
 
+The launcher registers `initialize_isolate`, `cleanup_isolate`, and
+`create_group` callbacks on `Dart_InitializeParams` backed by a shared
+`ctr::IsolateGroupContext` that outlives `Dart_Cleanup()`. Same-group isolates
+(`Isolate.spawn`, `Isolate.run`, `Isolate.exit`) share the embedder's `Report`
+sink and are capped at 32 concurrent live children; `Isolate.spawnUri` returns
+a catchable `IsolateSpawnException`. During shutdown, the launcher marks the
+isolate group shutting down and calls `Dart_Cleanup()` to terminate and join
+child isolates before stopping the keepalive thread and `dart:io` event
+handler.
+
+Upstream Dart SDK conformance suites can be executed via
+`packages/release_tools/bin/run_conformance.dart` against
+`test/conformance/ctr.status`. The runner batches tests into a single `.3dsx`
+using one child isolate per test, emits `CTR_CONFORMANCE` JSON events, isolates
+compile errors via binary bisection, and continues in O(1) after mid-batch
+crashes.
+
 See the [supported features](ctr-supported-features.md) for the current extent
 of file I/O, timers and other platform services.

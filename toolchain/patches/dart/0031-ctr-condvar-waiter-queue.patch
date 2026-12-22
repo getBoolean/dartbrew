@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dartbrew <dartbrew@local>
+Date: Tue, 22 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ctr: replace libctru CondVar with per-waiter queue to prevent multi-waiter lost wakeups
+
+libctru's CondVar decrements a shared waiter counter before unlocking the mutex
+and calls svcArbitrateAddress(WAIT_IF_LESS_THAN, 0) afterwards. When multiple
+threads concurrently wait on the same ConditionVariable (such as Dart VM's
+IsolateGroup::active_mutators_monitor_ during concurrent Isolate.spawn), a
+signal arriving between unlock and the wait SVC can leave the shared counter at
+zero while another waiter still sleeps permanently.
+
+Replace ConditionVariableImpl on CTR with an intrusive stack-allocated waiter
+queue guarded by a LightLock, where each waiter blocks on its own private
+futex word via syncArbitrateAddress / syncArbitrateAddressWithTimeout.
+---
+ runtime/platform/synchronization.h      | 15 ++++++-
+ runtime/platform/synchronization_ctr.cc | 76 +++++++++++++++++++++++++++++++--
+ 2 files changed, 87 insertions(+), 4 deletions(-)
+
+diff --git a/runtime/platform/synchronization.h b/runtime/platform/synchronization.h
+index 1111111..2222222 100644
+--- a/runtime/platform/synchronization.h
++++ b/runtime/platform/synchronization.h
+@@ -25,8 +25,21 @@ using MutexImpl = pthread_mutex_t;
+ using MutexImpl = SRWLOCK;
+ using ConditionVariableImpl = CONDITION_VARIABLE;
+ #elif defined(DART_HOST_OS_CTR)
++struct CtrCondVarWaiter {
++  s32 state = 0;
++  CtrCondVarWaiter* next = nullptr;
++  CtrCondVarWaiter* prev = nullptr;
++  bool queued = false;
++  bool signaled = false;
++};
++struct CtrCondVar {
++  LightLock queue_lock;
++  CtrCondVarWaiter* head = nullptr;
++  CtrCondVarWaiter* tail = nullptr;
++};
++
+ using MutexImpl = LightLock;
+-using ConditionVariableImpl = CondVar;
++using ConditionVariableImpl = CtrCondVar;
+ #else
+ #error Unknown target os.
+ #endif
+diff --git a/runtime/platform/synchronization_ctr.cc b/runtime/platform/synchronization_ctr.cc
+index 3333333..4444444 100644
+--- a/runtime/platform/synchronization_ctr.cc
++++ b/runtime/platform/synchronization_ctr.cc
+@@ -25,9 +25,13 @@ void Mutex::Unlock() {
+   LightLock_Unlock(&mutex_);
+ }
+ ConditionVariable::ConditionVariable() {
+-  CondVar_Init(&cv_);
++  LightLock_Init(&cv_.queue_lock);
++  cv_.head = nullptr;
++  cv_.tail = nullptr;
+ }
+-ConditionVariable::~ConditionVariable() {}
++ConditionVariable::~ConditionVariable() {
++  DEBUG_ASSERT(cv_.head == nullptr && cv_.tail == nullptr);
++}
+ ConditionVariable::WaitResult ConditionVariable::Wait(Mutex* mutex,
+                                                       int64_t millis) {
+   RELEASE_ASSERT(millis >= 0 && millis <= kMaxInt64 / 1000);
+@@ -36,22 +40,94 @@ ConditionVariable::WaitResult ConditionVariable::Wait(Mutex* mutex,
+ ConditionVariable::WaitResult ConditionVariable::WaitMicros(Mutex* mutex,
+                                                             int64_t micros) {
+   RELEASE_ASSERT(micros >= 0 && micros <= kMaxInt64 / 1000);
++  CtrCondVarWaiter waiter;
++  waiter.state = 0;
++  waiter.queued = true;
++  waiter.signaled = false;
++  LightLock_Lock(&cv_.queue_lock);
++  waiter.prev = cv_.tail;
++  waiter.next = nullptr;
++  if (cv_.tail != nullptr) {
++    cv_.tail->next = &waiter;
++  } else {
++    cv_.head = &waiter;
++  }
++  cv_.tail = &waiter;
++  LightLock_Unlock(&cv_.queue_lock);
++
+   mutex->owner_.Release();
+-  WaitResult result = kNotified;
++  LightLock_Unlock(&mutex->mutex_);
++
+   if (micros == kNoTimeout) {
+-    CondVar_Wait(&cv_, &mutex->mutex_);
+-  } else if (CondVar_WaitTimeout(&cv_, &mutex->mutex_, micros * 1000)) {
+-    result = kTimedOut;
++    while (__atomic_load_n(&waiter.state, __ATOMIC_ACQUIRE) == 0) {
++      syncArbitrateAddress(&waiter.state, ARBITRATION_WAIT_IF_LESS_THAN, 1);
++    }
++  } else {
++    if (__atomic_load_n(&waiter.state, __ATOMIC_ACQUIRE) == 0) {
++      syncArbitrateAddressWithTimeout(&waiter.state,
++                                      ARBITRATION_WAIT_IF_LESS_THAN_TIMEOUT, 1,
++                                      micros * 1000);
++    }
+   }
+-  // Both libctru paths reacquire the light lock before returning.
++
++  // Reacquire queue_lock before destroying the stack-allocated waiter so any
++  // concurrent Notify/NotifyAll finishes signaling waiter.state first.
++  LightLock_Lock(&cv_.queue_lock);
++  if (waiter.queued) {
++    if (waiter.prev != nullptr) {
++      waiter.prev->next = waiter.next;
++    } else {
++      cv_.head = waiter.next;
++    }
++    if (waiter.next != nullptr) {
++      waiter.next->prev = waiter.prev;
++    } else {
++      cv_.tail = waiter.prev;
++    }
++    waiter.queued = false;
++  }
++  const bool was_signaled = waiter.signaled;
++  LightLock_Unlock(&cv_.queue_lock);
++
++  LightLock_Lock(&mutex->mutex_);
+   mutex->owner_.Acquire();
+-  return result;
++  return was_signaled ? kNotified : kTimedOut;
+ }
+ void ConditionVariable::Notify() {
+-  CondVar_Signal(&cv_);
++  LightLock_Lock(&cv_.queue_lock);
++  CtrCondVarWaiter* waiter = cv_.head;
++  if (waiter != nullptr) {
++    cv_.head = waiter->next;
++    if (cv_.head != nullptr) {
++      cv_.head->prev = nullptr;
++    } else {
++      cv_.tail = nullptr;
++    }
++    waiter->next = nullptr;
++    waiter->prev = nullptr;
++    waiter->queued = false;
++    waiter->signaled = true;
++    __atomic_store_n(&waiter->state, 1, __ATOMIC_RELEASE);
++    syncArbitrateAddress(&waiter->state, ARBITRATION_SIGNAL, 1);
++  }
++  LightLock_Unlock(&cv_.queue_lock);
+ }
+ void ConditionVariable::NotifyAll() {
+-  CondVar_Broadcast(&cv_);
++  LightLock_Lock(&cv_.queue_lock);
++  CtrCondVarWaiter* waiter = cv_.head;
++  cv_.head = nullptr;
++  cv_.tail = nullptr;
++  while (waiter != nullptr) {
++    CtrCondVarWaiter* next = waiter->next;
++    waiter->next = nullptr;
++    waiter->prev = nullptr;
++    waiter->queued = false;
++    waiter->signaled = true;
++    __atomic_store_n(&waiter->state, 1, __ATOMIC_RELEASE);
++    syncArbitrateAddress(&waiter->state, ARBITRATION_SIGNAL, 1);
++    waiter = next;
++  }
++  LightLock_Unlock(&cv_.queue_lock);
+ }
+ }  // namespace dart
+ #endif
+-- 
+2.43.0

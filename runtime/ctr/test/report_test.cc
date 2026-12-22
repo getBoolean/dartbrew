@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -538,6 +539,49 @@ void ContinuationsStayAdjacent() {
   assert(std::equal(expected.begin(), expected.end(), records.begin()));
   fclose(journal);
 }
+
+// Multiple child isolate threads emitting print() and stdout/stderr lines
+// concurrently must never interleave partial JSON records or drop lines.
+void ConcurrentOutputFromIsolates() {
+  ctr::RunConfig run;
+  assert(Read(Identity("2"), &run));
+  FILE* journal = tmpfile();
+  ctr::Report report;
+  assert(report.Begin(run, journal, build));
+  constexpr int kThreads = 6;
+  constexpr int kMessages = 40;
+  std::vector<std::thread> workers;
+  workers.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    workers.emplace_back([&, t]() {
+      for (int i = 0; i < kMessages; ++i) {
+        const std::string text =
+            "iso-" + std::to_string(t) + "-" + std::to_string(i);
+        if ((i & 1) == 0) {
+          report.Output(text.c_str());
+        } else {
+          const std::string line = text + "\n";
+          report.Stdio(1, line.data(), line.size());
+        }
+      }
+    });
+  }
+  for (auto& worker : workers) worker.join();
+  assert(report.End(passed, true) == ctr::Outcome::pass);
+  const std::vector<std::string> records = Records(journal);
+  // kThreads * kMessages output records + 1 assertion + 1 terminal record.
+  assert(records.size() == static_cast<size_t>(kThreads * kMessages + 2));
+  int output_count = 0;
+  for (const std::string& record : records) {
+    assert(record.rfind("CTR_RUNTIME {", 0) == 0);
+    assert(record.size() >= 2 && record[record.size() - 2] == '}');
+    if (record.find("\"event\":\"output\"") != std::string::npos) {
+      ++output_count;
+    }
+  }
+  assert(output_count == kThreads * kMessages);
+  fclose(journal);
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -549,6 +593,7 @@ int main(int argc, char** argv) {
   BoundedBuffer();
   QuotedChunkFits();
   ContinuationsStayAdjacent();
+  ConcurrentOutputFromIsolates();
   StandardStreams();
   InvalidUtf8Sanitized();
   PromptFlush();

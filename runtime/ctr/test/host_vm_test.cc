@@ -37,8 +37,14 @@ int main(int argc, char** argv) {
     free(error);
     return 1;
   }
+  ctr::IsolateGroupContext group;
+  group.report = &report;
+  group.script = argv[1];
   Dart_InitializeParams params = {};
   params.version = DART_INITIALIZE_PARAMS_CURRENT_VERSION;
+  params.create_group = ctr::Embedder::CreateIsolateGroup;
+  params.initialize_isolate = ctr::Embedder::InitializeChildIsolate;
+  params.cleanup_isolate = ctr::Embedder::CleanupChildIsolate;
   dart::bin::BootstrapDartIo();
   error = Dart_Initialize(&params);
   if (error) {
@@ -54,14 +60,15 @@ int main(int argc, char** argv) {
     });
   ctr::Completion completion;
   std::thread owner([&] {
-    ctr::Embedder application(program, runner, report);
+    ctr::Embedder application(program, runner, group);
     completion = runner.Run(application, [] { return 0; });
   });
   owner.join();
   if (stop.joinable()) stop.join();
-  dart::bin::CleanupDartIo();
+  group.BeginShutdown();
   error = Dart_Cleanup();
   if (error) report.Output(error);
+  dart::bin::CleanupDartIo();
   const ctr::Outcome result = report.End(completion, error == nullptr);
   free(error);
   assert(fclose(journal) == 0);

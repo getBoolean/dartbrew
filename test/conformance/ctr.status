@@ -1,0 +1,36 @@
+# Upstream Dart SDK conformance expectations for CTR (3DS).
+#
+# Every non-Pass entry MUST carry an R19 category tag and reason:
+#   [unsupported-by-design] Platform cannot support this feature (e.g. spawnUri, Process.start, mirrors).
+#   [out-of-scope]          Deferred to a later compatibility milestone or external to CTR scope.
+#   [azahar-limitation]     Works on real CTR hardware but not emulated by Azahar.
+#   [resource-limit]        Exceeds CTR's 128 MiB RAM / 32-child isolate / Horizon thread budget.
+
+# ---- Isolate.spawnUri & package/source URI loading ----
+lib/isolate/*spawn_uri*: Skip # [unsupported-by-design] CTR ships linked AOT/JIT images without runtime source/URI isolate groups.
+lib/isolate/package_*: Skip # [unsupported-by-design] Package URI resolution tests depend on Isolate.spawnUri.
+lib/isolate/deferred_in_isolate*: Skip # [unsupported-by-design] Deferred library loading in isolates requires spawnUri.
+lib/isolate/scenarios/**: Skip # [unsupported-by-design] Multi-file spawnUri package config scenarios are unsupported on CTR.
+lib/isolate/detect_nullsafety_*: Skip # [unsupported-by-design] Depends on Isolate.spawnUri and package config loading.
+lib/isolate/resolve_package_uri_*: Skip # [unsupported-by-design] Isolate.resolvePackageUri requires runtime package config.
+lib/isolate/issue_21398_parent_isolate_test: Skip # [unsupported-by-design] Depends on Isolate.spawnUri.
+
+# ---- Mirrors, browser, and VM service / developer-only suites ----
+lib/mirrors/**: Skip # [unsupported-by-design] dart:mirrors is unavailable in AOT and not shipped on CTR.
+lib/html/**: Skip # [unsupported-by-design] Browser-only dart:html suite.
+lib/js/**: Skip # [unsupported-by-design] Browser-only dart:js suite.
+lib/js_interop_unsafe/**: Skip # [unsupported-by-design] Browser-only JS interop suite.
+lib/web/**: Skip # [unsupported-by-design] Browser-only dart:web suite.
+
+# ---- Deferred networking and FFI subsystems ----
+standalone/io/socket_*: Skip # [out-of-scope] Sockets and UDP over soc:U are not yet implemented.
+standalone/io/http_*: Skip # [out-of-scope] HTTP and WebSocket over soc:U/TLS are not yet implemented.
+standalone/io/secure_socket_*: Skip # [out-of-scope] BoringSSL TLS is not yet implemented.
+standalone/io/process_*: Skip # [unsupported-by-design] CTR Horizon OS has no child process spawning.
+ffi/**: Skip # [out-of-scope] Public static/dynamic FFI and callbacks are not yet implemented.
+
+# ---- Cooperative Horizon OS scheduling & CTR resource caps ----
+lib/isolate/kill_self_synchronously_test: Pass, Timeout # [resource-limit] Non-preemptive core-0 cooperative scheduling on CTR.
+lib/isolate/count_test: Skip # [resource-limit] Spawns more than CTR's 32 concurrent child isolate cap.
+lib/isolate/large_byte_data_leak_test: Skip # [resource-limit] Allocates buffers exceeding CTR's 128 MiB RAM budget.
+lib/isolate/oom_error_test: Skip # [resource-limit] Intentionally triggers OOM beyond CTR's memory budget.
