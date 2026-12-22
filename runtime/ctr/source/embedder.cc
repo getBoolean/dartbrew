@@ -2,6 +2,9 @@
 #include <cstdlib>
 #include <cstring>
 #include "bin/dart_io_api.h"
+#if defined(__3DS__)
+#include "ctr/runtime_hooks.h"
+#endif
 namespace ctr {
 namespace {
 // Sentinel stored in child isolate callback data so CleanupChildIsolate
@@ -16,6 +19,20 @@ char* DupCString(const char* text) {
   if (copy) std::memcpy(copy, text, size);
   return copy;
 }
+
+#if defined(__3DS__)
+void* CtrNativeAssetsDlopen(const char* path, char** error) {
+  return DartCtrLoadDynamicLibrary(path, error);
+}
+void* CtrNativeAssetsDlopenProcess(char** /*error*/) { return nullptr; }
+void* CtrNativeAssetsDlsym(void* handle, const char* symbol, char** error) {
+  return DartCtrResolveDynamicLibrarySymbol(handle, symbol, error);
+}
+void CtrNativeAssetsDlclose(void* handle, char** error) {
+  if (handle == nullptr) return;
+  DartCtrUnloadDynamicLibrary(handle, error);
+}
+#endif
 }  // namespace
 
 static Dart_Handle String(const char* text) {
@@ -170,6 +187,18 @@ bool Embedder::Bootstrap() {
   Dart_Handle args[] = {main, arguments};
   // Schedule main as a VM message, so the VM drains its microtasks too.
   if (!Check(Call(isolate, "_startMainIsolate", 2, args))) return false;
+#if defined(__3DS__)
+  NativeAssetsApi native_assets;
+  std::memset(&native_assets, 0, sizeof(native_assets));
+  native_assets.dlopen_absolute = &CtrNativeAssetsDlopen;
+  native_assets.dlopen_relative = &CtrNativeAssetsDlopen;
+  native_assets.dlopen_system = &CtrNativeAssetsDlopen;
+  native_assets.dlopen_executable = &CtrNativeAssetsDlopenProcess;
+  native_assets.dlopen_process = &CtrNativeAssetsDlopenProcess;
+  native_assets.dlsym = &CtrNativeAssetsDlsym;
+  native_assets.dlclose = &CtrNativeAssetsDlclose;
+  Dart_InitializeNativeAssetsResolver(&native_assets);
+#endif
   Dart_ExitScope();
   Dart_ExitIsolate();
   error = Dart_IsolateMakeRunnable(isolate_);

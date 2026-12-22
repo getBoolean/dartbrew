@@ -17,6 +17,7 @@ const _compileOutputChildren = {
   'artifact.json',
   'run.json',
   'application.3dsx',
+  'lib',
   'SDROOT',
   'work',
 };

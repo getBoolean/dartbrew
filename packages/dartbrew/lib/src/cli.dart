@@ -7,6 +7,7 @@ import 'commands/compile.dart';
 import 'commands/create.dart';
 import 'commands/devices.dart';
 import 'commands/doctor.dart';
+import 'commands/ffigen.dart';
 import 'commands/passthrough.dart';
 import 'commands/run.dart';
 import 'commands/test.dart';
@@ -62,6 +63,7 @@ CommandRunner<int> createRunner({StringSink? out}) {
       ),
     )
     ..addCommand(devicesCommand())
+    ..addCommand(ffigenCommand())
     ..addCommand(DoctorCommand());
   passthroughCommands().forEach(runner.addCommand);
   return runner;

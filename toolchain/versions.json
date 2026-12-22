@@ -137,6 +137,10 @@
     {
       "path": "patches/dart/0033-ctr-boringssl-tls.patch",
       "sha256": "9792561caa406159a6847f5b26f44f5fca2dd4142751edcc140043dd9f7da7d2"
+    },
+    {
+      "path": "patches/dart/0034-ctr-ffi-dynamic-library.patch",
+      "sha256": "aa9dd6ca690ae8b00b7608c1c4dd6c4614120bbce100a7f48bba2c19015cfbb0"
     }
   ],
   "dependencies": {

@@ -12,15 +12,21 @@ import '../../process/stage_runner.dart';
 import '../../sdk/devkitpro.dart';
 import '../../sdk/sdk.dart';
 import 'build_options.dart';
+import 'hooks.dart';
 import 'link_template.dart';
 import 'native_build.dart';
+import 'native_config.dart';
 import 'native_elf.dart';
+import 'native_sources.dart';
 import 'project_assets.dart';
 import 'project_pubspec.dart';
 import 'romfs.dart';
 import 'smdh.dart';
+import 'symbol_table.dart';
+import 'toolchain_config.dart';
 
 export '../../../sdk_manifest.dart' show BuildMode;
+export 'native_sources.dart' show StagedSharedLibrary;
 
 /// The longest fixture identity token the launcher's fixed fields hold.
 const fixtureMaxLength = 64;
@@ -42,7 +48,8 @@ String fixtureFor(String project, String entry) {
 
 /// The kernel compiler arguments that compile [entry] to [output] for
 /// [mode], resolving packages with [packageConfig] when it exists and
-/// forwarding compile-time [defines], [enableAsserts], and [verbosity].
+/// forwarding compile-time [defines], [enableAsserts], [verbosity],
+/// [nativeAssets], and [writeNativeSymbols].
 List<String> kernelArguments(
   NativeSdk sdk, {
   required BuildMode mode,
@@ -52,10 +59,14 @@ List<String> kernelArguments(
   Map<String, String> defines = const {},
   bool enableAsserts = false,
   String? verbosity,
+  String? nativeAssets,
+  String? writeNativeSymbols,
 }) => [
   if (mode == BuildMode.aot) '--aot',
   if (enableAsserts) '--enable-asserts',
   if (verbosity != null) '--verbosity=$verbosity',
+  if (nativeAssets != null) '--native-assets=$nativeAssets',
+  if (writeNativeSymbols != null) '--write-native-symbols=$writeNativeSymbols',
   '--platform=${sdk.asset(sdk.manifest.runtime.platform)}',
   if (packageConfig.existsSync()) '--packages=${packageConfig.path}',
   for (final MapEntry(:key, :value) in defines.entries) '-D$key=$value',
@@ -119,8 +130,11 @@ final class CtrBuild implements BuildRecord {
   final String sdkHead;
 
   /// The SHA-256 digest of the embedded RomFS image, or null when the app has
-  /// no declared assets.
+  /// no declared assets or staged shared libraries.
   final String? romfsSha256;
+
+  /// Dynamic `.so` libraries produced by project declarations or build hooks.
+  final List<StagedSharedLibrary> sharedLibraries;
 
   const CtrBuild({
     required this.application,
@@ -135,6 +149,7 @@ final class CtrBuild implements BuildRecord {
     required this.sdkManifestSha256,
     required this.sdkHead,
     this.romfsSha256,
+    this.sharedLibraries = const [],
   });
 }
 
@@ -173,14 +188,16 @@ ${values.entries.map((e) => '${e.key}:\n.asciz ${jsonEncode(e.value)}').join('\n
 
 /// Compiles [request] into its CTR `.3dsx` binary.
 ///
-/// Runs the `packages` (only when the project has a `pubspec.yaml`),
-/// `kernel`, `snapshot` (AOT only), `assemble-payload`, `assemble-program`
-/// and `link` stages with the SDK's tools. Intermediate files, per-stage logs
-/// and `commands.json` go into [CtrBuildRequest.work], which must already
-/// exist. A failed stage throws a [StageFailure] and the application file is
-/// not written.
+/// Runs the `packages` (only when the project has a `pubspec.yaml`), build
+/// hooks (when packages declare `hook/build.dart`), `kernel`, `snapshot` (AOT
+/// only), project native C/C++ builds (when declared in `dartbrew.native`),
+/// `assemble-payload`, `assemble-program`, optional `assemble-exports`, and
+/// `link` stages with the SDK's tools. Intermediate files, per-stage logs and
+/// `commands.json` go into [CtrBuildRequest.work], which must already exist.
+/// A failed stage throws a [StageFailure] and the application file is not
+/// written.
 ///
-/// Project metadata (SMDH) and declared `dartbrew.assets` (RomFS) are
+/// Project metadata (SMDH), `dartbrew.assets`, and `dartbrew.native` are
 /// validated before any build stage runs.
 Future<CtrBuild> buildCtrApplication(
   CtrBuildRequest request,
@@ -197,9 +214,8 @@ Future<CtrBuild> buildCtrApplication(
     fallbackTitle: p.basenameWithoutExtension(entry),
     warnings: request.warnings ?? stderr,
   );
-  final assets = resolveProjectAssets(project);
-  final romfs = assets == null ? null : encodeRomfs(assets);
-  final romfsHash = romfs == null ? null : sha256.convert(romfs).toString();
+  final declaredAssets = resolveProjectAssets(project);
+  final nativeConfig = readCtrNativeConfig(project);
 
   final buildOptions = request.buildOptions;
   final explicitPackages = buildOptions.packagesPath;
@@ -216,6 +232,7 @@ Future<CtrBuild> buildCtrApplication(
     start: processes.start,
   );
   final advice = devkitPro.mismatchAdvice(sdk.manifest.runtime.devkitPro);
+  final toolchain = CtrToolchainConfig.resolve(devkitPro: devkitPro, sdk: sdk);
   final aot = mode == BuildMode.aot;
 
   if (explicitPackages == null &&
@@ -231,6 +248,51 @@ Future<CtrBuild> buildCtrApplication(
       cwd: project,
     );
   }
+
+  Future<String> runToolOutput(String toolName, List<String> args) =>
+      processes.run(devkitPro.tool(toolName), args);
+
+  final hookResult = await runCtrBuildHooks(
+    sdk: sdk,
+    toolchain: toolchain,
+    packageConfig: packageConfig,
+    nativeConfig: nativeConfig,
+    work: work,
+    run: run,
+    runToolOutput: runToolOutput,
+  );
+
+  final packageIncludeDirs = resolvePackageIncludeDirs(
+    nativeConfig.includePackages,
+    packageConfig,
+  );
+  final compiledNative = await compileProjectNativeSources(
+    config: nativeConfig,
+    toolchain: toolchain,
+    work: work,
+    run: run,
+    runToolOutput: runToolOutput,
+    extraIncludeDirs: packageIncludeDirs,
+    failureAdvice: advice,
+  );
+
+  final allSharedLibraries = _mergeSharedLibraries(
+    compiledNative.sharedLibraries,
+    hookResult.sharedLibraries,
+  );
+  final romfsTree = _mergeRomfsWithSharedLibraries(
+    declaredAssets,
+    allSharedLibraries,
+  );
+  final romfs = romfsTree == null ? null : encodeRomfs(romfsTree);
+  final romfsHash = romfs == null ? null : sha256.convert(romfs).toString();
+
+  final hasNativeWork =
+      !nativeConfig.isEmpty ||
+      !hookResult.isEmpty ||
+      allSharedLibraries.isNotEmpty;
+  final nativeSymbolsFile = File(p.join(work.path, 'native_symbols.json'));
+
   final kernel = p.join(work.path, 'application.dill');
   await run(
     'kernel',
@@ -243,6 +305,8 @@ Future<CtrBuild> buildCtrApplication(
       defines: buildOptions.defines,
       enableAsserts: buildOptions.enableAsserts,
       verbosity: buildOptions.verbosity,
+      nativeAssets: hookResult.nativeAssetsFile?.path,
+      writeNativeSymbols: nativeSymbolsFile.path,
     ),
     'kernel',
   );
@@ -260,6 +324,7 @@ Future<CtrBuild> buildCtrApplication(
       '.incbin "application.dill"\n.section .note.GNU-stack,"",%progbits\n',
     );
   }
+
   final runtime = sdk.manifest.runtime;
   final profile = switch (mode) {
     BuildMode.aot => runtime.aot,
@@ -268,6 +333,67 @@ Future<CtrBuild> buildCtrApplication(
   final compatibility = profile.compatibility;
   final payloadHash = await fileDigest(File(aot ? assembly.path : kernel));
   final sdkHash = sdk.manifestSha256;
+
+  final native = await NativeBuild(
+    sdk: sdk,
+    devkitPro: devkitPro,
+    environment: request.environment,
+    start: request.start,
+  ).build(mode: mode.name, sdkManifestSha256: sdkHash, processes: processes);
+
+  final kernelSymbols = _readKernelNativeSymbols(nativeSymbolsFile);
+  final nativeInputs = <String>[];
+  String? exportsHash;
+  if (hasNativeWork || kernelSymbols.isNotEmpty) {
+    final projectAndHookElfs = [
+      ...compiledNative.objectPaths,
+      ...hookResult.staticLibraries,
+    ];
+    final (:objectPath, :assemblySha256) = await buildCtrExportTable(
+      projectAndHookElfs: projectAndHookElfs,
+      explicitExports: nativeConfig.exports,
+      kernelNativeSymbols: kernelSymbols,
+      sharedLibraryPaths: [for (final s in allSharedLibraries) s.file.path],
+      runtimeArchive: native.runtimeArchive,
+      ioArchive: native.ioArchive,
+      devkitPro: devkitPro,
+      work: work,
+      run: run,
+      runToolOutput: runToolOutput,
+      failureAdvice: advice,
+    );
+    exportsHash = assemblySha256;
+    if (objectPath != null) nativeInputs.add(objectPath);
+    nativeInputs.addAll(compiledNative.objectPaths);
+    if (hookResult.staticLibraries.isNotEmpty) {
+      nativeInputs.addAll([
+        '--start-group',
+        ...hookResult.staticLibraries,
+        '--end-group',
+      ]);
+    }
+  }
+
+  final nativeDigest =
+      compiledNative.objectDigests.isEmpty &&
+          hookResult.assetDigests.isEmpty &&
+          exportsHash == null &&
+          allSharedLibraries.isEmpty
+      ? null
+      : sha256
+            .convert(
+              utf8.encode(
+                jsonEncode([
+                  ...compiledNative.objectDigests,
+                  ...hookResult.assetDigests,
+                  ?exportsHash,
+                  for (final s in allSharedLibraries)
+                    '${s.fileName}:${s.sha256Hex}',
+                ]),
+              ),
+            )
+            .toString();
+
   final buildId = sha256
       .convert(
         utf8.encode(
@@ -277,6 +403,7 @@ Future<CtrBuild> buildCtrApplication(
             fixture,
             payloadHash,
             ?romfsHash,
+            ?nativeDigest,
             if (buildOptions.enableAsserts) 'asserts',
           ]),
         ),
@@ -311,15 +438,10 @@ Future<CtrBuild> buildCtrApplication(
     );
   }
   final elf = File(p.join(work.path, 'application.elf'));
-  final native = await NativeBuild(
-    sdk: sdk,
-    devkitPro: devkitPro,
-    environment: request.environment,
-    start: request.start,
-  ).build(mode: mode.name, sdkManifestSha256: sdkHash, processes: processes);
   final linkArguments = await ctrLinkArguments(
     runtime.linkTemplate,
     launcher: native.launcherObjects,
+    nativeInputs: nativeInputs,
     outputs: {
       'map': p.join(work.path, 'link.map'),
       'elf': elf.path,
@@ -355,5 +477,76 @@ Future<CtrBuild> buildCtrApplication(
     sdkManifestSha256: sdkHash,
     sdkHead: runtime.sdkHead,
     romfsSha256: romfsHash,
+    sharedLibraries: allSharedLibraries,
   );
 }, parent: request.processes);
+
+Set<String> _readKernelNativeSymbols(File? file) {
+  if (file == null || !file.existsSync()) return const {};
+  final decoded = jsonDecode(file.readAsStringSync());
+  if (decoded case {'symbols': final List<Object?> symbols}) {
+    return {
+      for (final s in symbols)
+        if (s is String) s,
+    };
+  }
+  return const {};
+}
+
+List<StagedSharedLibrary> _mergeSharedLibraries(
+  List<StagedSharedLibrary> projectLibs,
+  List<StagedSharedLibrary> hookLibs,
+) {
+  if (projectLibs.isEmpty && hookLibs.isEmpty) return const [];
+  final merged = <StagedSharedLibrary>[];
+  final seen = <String>{};
+  for (final lib in [...projectLibs, ...hookLibs]) {
+    if (!seen.add(lib.fileName)) {
+      throw FormatException(
+        'Duplicate shared library filename "${lib.fileName}" across project '
+        'declarations and build hooks.',
+      );
+    }
+    merged.add(lib);
+  }
+  merged.sort((a, b) => a.fileName.compareTo(b.fileName));
+  return List.unmodifiable(merged);
+}
+
+RomfsAssetTree? _mergeRomfsWithSharedLibraries(
+  RomfsAssetTree? assets,
+  List<StagedSharedLibrary> sharedLibraries,
+) {
+  if (sharedLibraries.isEmpty) return assets;
+  final dirs = <String>{if (assets != null) ...assets.directories, 'lib'};
+  final files = <String, Uint8List>{if (assets != null) ...assets.files};
+  for (final lib in sharedLibraries) {
+    final romfsPath = 'lib/${lib.fileName}';
+    if (files.containsKey(romfsPath)) {
+      throw FormatException(
+        'Staged shared library "$romfsPath" collides with declared '
+        'dartbrew.assets entry.',
+      );
+    }
+    final type = FileSystemEntity.typeSync(lib.file.path, followLinks: false);
+    if (type != FileSystemEntityType.file) {
+      throw FormatException(
+        'Staged shared library "${lib.fileName}" is missing or not a regular '
+        'file: ${lib.file.path}',
+      );
+    }
+    final length = lib.file.lengthSync();
+    if (length > ctrMaxSharedObjectBytes) {
+      throw FormatException(
+        'Staged shared library "${lib.fileName}" exceeds maximum CTR size '
+        '($ctrMaxSharedObjectBytes bytes): $length bytes.',
+      );
+    }
+    files[romfsPath] = lib.file.readAsBytesSync();
+  }
+  final sortedDirs = dirs.toList()..sort();
+  final sortedFiles = <String, Uint8List>{
+    for (final key in files.keys.toList()..sort()) key: files[key]!,
+  };
+  return RomfsAssetTree(directories: sortedDirs, files: sortedFiles);
+}

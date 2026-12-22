@@ -1,3 +1,5 @@
+import 'package:yaml/yaml.dart';
+
 const _maxYamlFlowOpeners = 128;
 const _maxYamlIndentColumns = 128;
 const _maxYamlLineBlockIndicators = 32;
@@ -378,3 +380,17 @@ void validateSafeYamlSource(String source, String path) {
     i++;
   }
 }
+
+/// Converts a parsed [YamlMap] recursively into plain Dart `Map`/`List`/scalar
+/// objects suitable for JSON encoding.
+Map<String, Object?> yamlMapToPlain(YamlMap map) => {
+  for (final entry in map.entries)
+    if (entry.key is String)
+      entry.key as String: _yamlValueToPlain(entry.value),
+};
+
+Object? _yamlValueToPlain(Object? value) => switch (value) {
+  final YamlMap m => yamlMapToPlain(m),
+  final YamlList l => [for (final item in l) _yamlValueToPlain(item)],
+  _ => value,
+};

@@ -1,9 +1,9 @@
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
 import '../../sdk/sdk.dart' show fileDigest;
+import 'elf_audit.dart';
 
 const _exports = {
   'CtrLibmPow',
@@ -100,7 +100,7 @@ Future<File> buildSoftMath({
   final work = await output.absolute.createTemp('math-');
   File file(String name) => File(p.join(work.path, name));
   try {
-    final symbols = _definedSymbols(
+    final symbols = parseDefinedElfSymbols(
       await run(tool('nm'), [
         '-g',
         '--defined-only',
@@ -176,7 +176,7 @@ Future<void> _audit(
   String component,
   Future<String> Function(String name, List<String> arguments) run,
 ) async {
-  final exports = _definedSymbols(
+  final exports = parseDefinedElfSymbols(
     await run('nm', ['-g', '--defined-only', '--format=posix', component]),
   );
   final missing = _exports.difference(exports);
@@ -186,72 +186,16 @@ Future<void> _audit(
       'Software math exports differ: missing $missing, unexpected $extra',
     );
   }
-  final unresolved = await run('nm', ['-u', component]);
-  final imports = {
-    for (final line in const LineSplitter().convert(unresolved))
-      if (line.trim().isNotEmpty) line.trim().split(RegExp(r'\s+')).last,
-  };
+  final imports = parseUndefinedElfSymbols(await run('nm', ['-u', component]));
   final unexpected = imports.difference(_imports);
   if (unexpected.isNotEmpty) {
     throw FormatException('Unexpected software math imports: $unexpected');
   }
-  final header = await run('readelf', ['-h', component]);
-  final attributes = await run('readelf', ['-A', component]);
-  if (!header.contains('ELF32') ||
-      !header.contains('little endian') ||
-      !RegExp(r'Machine:\s+ARM\s*$', multiLine: true).hasMatch(header) ||
-      !attributes.contains('Tag_ABI_VFP_args: VFP registers')) {
-    throw const FormatException(
-      'Software math object lacks the CTR hard-float ELF interface.',
-    );
-  }
-  _checkInstructions(await run('objdump', ['-d', component]));
-}
-
-Set<String> _definedSymbols(String listing) => {
-  for (final match in RegExp(
-    r'^(\S+)[ \t]+\S[ \t]+[0-9a-fA-F]+\b',
-    multiLine: true,
-  ).allMatches(listing))
-    match[1]!,
-};
-
-void _checkInstructions(String disassembly) {
-  final instructions = RegExp(
-    r'^[ \t]*[0-9a-f]+:[ \t]+(?:[0-9a-f]{8}|[0-9a-f]{4}(?: [0-9a-f]{4})?)[ \t]+(\S+)([^\r\n]*)',
-    multiLine: true,
-  ).allMatches(disassembly);
-  if (instructions.isEmpty) {
-    throw const FormatException(
-      'No instructions in software math disassembly.',
-    );
-  }
-  final highRegister = RegExp(r'\b(?:d(?:1[6-9]|2[0-9]|3[01])|q\d+)\b');
-  const allowedVfp = ['vmov', 'vldr', 'vstr', 'vpush', 'vpop'];
-  const unavailable = [
-    'sdiv',
-    'udiv',
-    'movw',
-    'movt',
-    'dmb',
-    'dsb',
-    'isb',
-    'ubfx',
-    'sbfx',
-    'bfi',
-    'bfc',
-    'rbit',
-  ];
-  for (final instruction in instructions) {
-    final op = instruction[1]!;
-    final operands = instruction[2]!;
-    if (unavailable.any(op.startsWith) ||
-        op.startsWith('v') &&
-            (!allowedVfp.any(op.startsWith) ||
-                highRegister.hasMatch(operands))) {
-      throw FormatException(
-        'Unsupported software math instruction: $op$operands',
-      );
-    }
-  }
+  await auditCtrElf(
+    component,
+    run: run,
+    allowVfpArithmetic: false,
+    requireInstructions: true,
+    label: 'software math',
+  );
 }

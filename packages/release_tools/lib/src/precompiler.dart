@@ -494,6 +494,48 @@ Future<Map<String, Object?>> buildPrecompiler(
     workingDirectory: source.path,
     environment: environment,
   );
+  final wrapperSource = p.join(
+    request.repository.path,
+    'toolchain',
+    'ctr_cc_wrapper.c',
+  );
+  final wrapperName = 'ctr-cc-wrapper${host.executableSuffix}';
+  final wrapperOutput = p.join(output.path, wrapperName);
+  String? macosSysroot;
+  if (host.os == HostOs.macos) {
+    macosSysroot = Platform.environment['SDKROOT'];
+    if (macosSysroot == null || macosSysroot.isEmpty) {
+      await run(
+        'xcrun',
+        ['--show-sdk-path'],
+        'macos-sdk-path',
+        workingDirectory: work.path,
+        environment: environment,
+      );
+      macosSysroot = stageOutput('macos-sdk-path');
+    }
+  }
+  await run(
+    clang,
+    host.os == HostOs.windows
+        ? ['/nologo', '/O2', '/W3', wrapperSource, '/Fe:$wrapperOutput']
+        : [
+            if (macosSysroot != null && macosSysroot.isNotEmpty) ...[
+              '-isysroot',
+              macosSysroot,
+            ],
+            '-O2',
+            '-Wall',
+            '-Wextra',
+            '-Werror',
+            wrapperSource,
+            '-o',
+            wrapperOutput,
+          ],
+    'ctr-cc-wrapper',
+    workingDirectory: work.path,
+    environment: environment,
+  );
   final hostDart = Directory(p.join(output.path, 'host-dart'));
   _copyDirectory(Directory(hostSdk), hostDart);
 
@@ -535,6 +577,11 @@ Future<Map<String, Object?>> buildPrecompiler(
       'sha256': _fileHash(kernelCompiler),
       'driver_sha256': _fileHash(driver),
       'host_dart_sha256': _fileHash(dart),
+    },
+    'cc_wrapper': {
+      'path': wrapperName,
+      'sha256': _fileHash(wrapperOutput),
+      'source_sha256': _fileHash(wrapperSource),
     },
     'host_dart': _hostDartRecord(Directory(hostSdk)),
   };

@@ -11,6 +11,7 @@
 #include "input.h"
 #include "keyboard.h"
 #include "link.h"
+#include "loader.h"
 #include "ctr/thread_priorities.h"
 #include "stdin_source.h"
 #include "storage.h"
@@ -124,7 +125,7 @@ int main(int argc, char** argv) {
   }
   FILE* journal = fopen("sdmc:/ctr-runtime.log", "a");
   bool began = identified && run.report.Begin(identity, journal, ctr_program.build, link_error);
-  bool initialized = false, io = false, cleanup = true;
+  bool initialized = false, cleanup = true;
   ctr::Outcome outcome = ctr::Outcome::fail;
   ctr::Input input;
   ctr::Keyboard keyboard(ctr::Keyboard::SystemPrompt);
@@ -184,7 +185,12 @@ int main(int argc, char** argv) {
       dart::bin::SetCtrStdio({WriteStdio, ReadStdin});
       dart::bin::SetExitHook(Exited);
       dart::bin::BootstrapDartIo();
-      io = true;
+      ctr::DynamicLibraryLoader::Config loader_config;
+      loader_config.app_dir = folder;
+      loader_config.fixture = ctr_program.build.fixture;
+      loader_config.has_romfs = romfs_mounted;
+      ctr::DynamicLibraryLoader dl_loader(std::move(loader_config));
+      ctr::InstallDynamicLibraryLoader(&dl_loader);
       run.group.report = &run.report;
       run.group.script = run.script.c_str();
       Dart_InitializeParams params = {};
@@ -197,52 +203,58 @@ int main(int argc, char** argv) {
       error = Dart_Initialize(&params);
       if (error) { run.report.Output(error); free(error); }
       else initialized = true;
-    }
-    if (initialized) {
-      Thread keepalives = nullptr;
-      if (dart::OSThread::TryStart("CTR application", Execute,
-                                  reinterpret_cast<dart::uword>(&run)) != 0) {
-        run.report.Output("application runner creation failed");
-      } else {
-        bool input_lost = false;
-        keepalives = threadCreate(SendKeepalives, &run, 4 * 1024,
-                                  dart::ctr::kServicePriority, 0, false);
-        // Stopping also ends stdin, so a program blocked reading it returns.
-        while (!run.done.load(std::memory_order_acquire)) {
-          if (!aptMainLoop()) { run.runner.RequestStop(); standard_input.Stop(); }
-          else if (!input_lost) {
-            u32 keys = 0;
-            if (!input.Poll(&keys)) {
-              input_lost = true;
-              cleanup = false;
-              run.runner.Fail();
+      if (initialized) {
+        Thread keepalives = nullptr;
+        if (dart::OSThread::TryStart("CTR application", Execute,
+                                     reinterpret_cast<dart::uword>(&run)) !=
+            0) {
+          run.report.Output("application runner creation failed");
+        } else {
+          bool input_lost = false;
+          keepalives = threadCreate(SendKeepalives, &run, 4 * 1024,
+                                    dart::ctr::kServicePriority, 0, false);
+          // Stopping also ends stdin, so a program blocked reading it returns.
+          while (!run.done.load(std::memory_order_acquire)) {
+            if (!aptMainLoop()) {
+              run.runner.RequestStop();
               standard_input.Stop();
-            } else if (keys & KEY_START) { run.runner.RequestStop(); standard_input.Stop(); }
+            } else if (!input_lost) {
+              u32 keys = 0;
+              if (!input.Poll(&keys)) {
+                input_lost = true;
+                cleanup = false;
+                run.runner.Fail();
+                standard_input.Stop();
+              } else if (keys & KEY_START) {
+                run.runner.RequestStop();
+                standard_input.Stop();
+              }
+            }
+            // A stdin read without a host link opens the keyboard here.
+            keyboard.Serve();
+            gspWaitForVBlank();
           }
-          // A stdin read without a host link opens the keyboard here.
-          keyboard.Serve();
-          gspWaitForVBlank();
+          dart::OSThread::Join(run.join);
+          if (input_lost)
+            run.report.Output("CTR input shared memory became unavailable");
         }
-        dart::OSThread::Join(run.join);
-        if (input_lost)
-          run.report.Output("CTR input shared memory became unavailable");
+        // Reject late child-isolate spawns, unblock any child waiting on stdin,
+        // then shut down the VM (killing and joining remaining child isolates
+        // while EventHandler, IOService, Report, and keepalives remain alive).
+        run.group.BeginShutdown();
+        standard_input.Stop();
+        error = Dart_Cleanup();
+        if (error) { cleanup = false; run.report.Output(error); free(error); }
+        run.keepalives_done.store(true, std::memory_order_release);
+        if (keepalives) {
+          threadJoin(keepalives, U64_MAX);
+          threadFree(keepalives);
+        }
       }
-      // Reject late child-isolate spawns, unblock any child waiting on stdin,
-      // then shut down the VM (killing and joining remaining child isolates
-      // while EventHandler, IOService, Report, and keepalives remain alive).
-      run.group.BeginShutdown();
-      standard_input.Stop();
-      error = Dart_Cleanup();
-      if (error) { cleanup = false; run.report.Output(error); free(error); }
-      run.keepalives_done.store(true, std::memory_order_release);
-      if (keepalives) {
-        threadJoin(keepalives, U64_MAX);
-        threadFree(keepalives);
-      }
+      ctr::InstallDynamicLibraryLoader(nullptr);
+      dl_loader.UnloadAll();
       dart::bin::CleanupDartIo();
-      io = false;
     }
-    if (io) dart::bin::CleanupDartIo();
     if (romfs_mounted) {
       Result unmounted = romfsUnmount("romfs");
       if (R_FAILED(unmounted)) {

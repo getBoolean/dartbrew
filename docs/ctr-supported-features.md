@@ -16,14 +16,14 @@ Windows x64, Linux x64 and macOS arm64.
 | Files, compression, entropy & platform | Files, `Directory.createTemp`, `GZipCodec`/`ZLibCodec`, `Random.secure()`, RomFS assets (`romfs:/`), `stdout`/`stderr` separation, `exit(n)`, `ProcessInfo.currentRss`/`maxRss`, and region-qualified `Platform.localeName` | Links, file watching and child processes remain unsupported by design |
 | Networking, HTTP, WebSocket & TLS | IPv4 TCP (`Socket`, `ServerSocket`, `RawSocket`, `RawSynchronousSocket`), UDP (`RawDatagramSocket`), DNS (`InternetAddress.lookup`/`reverse`), `NetworkInterface.list`, `HttpClient`/`HttpServer`, `WebSocket`, and BoringSSL TLS (`SecureSocket`, `SecureServerSocket`, `SecurityContext` with pinned Mozilla CA root store) | IPv4-only (`AF_INET6` and `AF_UNIX` rejected with `SocketException`); physical console qualification pending |
 | Public isolates | `Isolate.spawn`, `Isolate.run`, `Isolate.exit`, `SendPort`/`ReceivePort`, `TransferableTypedData`, `Capability` pause/resume/kill, `onExit`/`onError`, concurrent fan-out (bounded to 32 live child isolates), and catchable `IsolateSpawnException` for `Isolate.spawnUri` | Cooperative core-0 scheduling pending physical hardware thread tuning; `Isolate.spawnUri` unsupported by design |
-| FFI/native packages | Native runtime linkage and internal helper ABI checks | Public static/dynamic FFI, callbacks, `dart_api_dl`, and `package:hooks` (Phase 4) |
+| FFI/native packages | Static `@Native`, `DynamicLibrary.process()`/`executable()`, project C/C++ builds (`dartbrew.native`), `exports.S` symbol table, `dart_api_dl` (`Dart_PostCObject_DL` from native threads), `package:hooks` v2 code assets (`ctr-cc-wrapper` + ARMv6K ELF audit), `packages/dartbrew_channels` (`StandardMessageCodec` / `MethodChannel` / `BasicMessageChannel`), `dartbrew ffigen`, and production ELF32 ARMv6K `.so` runtime loader (`DynamicLibrary.open`) | `NativeCallable` callbacks and `DynamicLibrary.open` require Luma3DS executable memory (catchable error on Azahar); TLS in loaded `.so`s deferred; physical console qualification pending |
 | Flutter | Planned after universal Dart compatibility | No Flutter engine rendering or application qualification |
 | Other Nintendo targets | Research scope only | Original 3DS, DS/DS Lite, Switch and Switch 2 are unqualified |
 
 ## `dart:io` and runtime behavior on CTR
 
 The runtime links the SDK's own `dart:io` layer ported to CTR (SDK patch queue
-`0001`–`0033` plus BoringSSL portability patch `0001` in
+`0001`–`0034` plus BoringSSL portability patch `0001` in
 `toolchain/versions.json`), so `dart:io` calls execute real platform code.
 Areas not supported by design fail with standard Dart I/O exceptions rather
 than aborting the VM.
@@ -39,13 +39,20 @@ than aborting the VM.
   `onExit`/`onError`, up to 32 concurrent live child isolates), IPv4 TCP/UDP/sync
   sockets (`Socket`, `ServerSocket`, `RawSocket`, `RawDatagramSocket`,
   `RawSynchronousSocket`), DNS (`InternetAddress.lookup`/`reverse`),
-  `NetworkInterface.list`, `HttpClient`/`HttpServer`, `WebSocket`, and
-  BoringSSL TLS (`SecureSocket`, `SecureServerSocket`, `SecurityContext` with
-  a pinned Mozilla CA root certificate store).
-- **Not yet implemented (planned in Phase 4) or unsupported by design:**
+  `NetworkInterface.list`, `HttpClient`/`HttpServer`, `WebSocket`, BoringSSL
+  TLS (`SecureSocket`, `SecureServerSocket`, `SecurityContext` with a pinned
+  Mozilla CA root certificate store), and native interop (project C/C++ builds
+  via `dartbrew.native`, `@Native`, `DynamicLibrary.process()` /
+  `executable()`, `dart_api_dl` `Dart_PostCObject_DL`, `package:hooks` v2 code
+  assets, Flutter-compatible `dartbrew_channels`, `dartbrew ffigen`, and
+  runtime ELF32 `.so` loading via `DynamicLibrary.open` plus `NativeCallable`
+  callbacks on Luma3DS hardware).
+- **Unsupported by design or Azahar-only limits:**
   - IPv6 (`AF_INET6`) and Unix domain (`AF_UNIX`) sockets (`SocketException` —
     `soc:U` is IPv4-only).
-  - `DynamicLibrary.open` (`ArgumentError` — Phase 4).
+  - `DynamicLibrary.open` and `NativeCallable` callbacks on Azahar (`ArgumentError`
+    / `UnsupportedError` naming Luma3DS — executable memory requires Luma3DS
+    custom SVC `0x80`; works on physical Luma3DS consoles).
   - `Isolate.spawnUri` (`IsolateSpawnException` — CTR ships linked images
     without runtime source/URI isolate groups).
   - Subprocess spawning (`Process.run` / `Process.start` — CTR has no child

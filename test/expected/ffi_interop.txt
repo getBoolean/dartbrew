@@ -1,0 +1,5 @@
+static-ffi:5:42:15:true
+abi-oracle:true:true:true:true
+dart-api-dl:true
+channels:true:5:true:true:ping-from-c:reply-ok
+exec-features:luma-required:luma-required

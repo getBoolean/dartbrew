@@ -27,7 +27,9 @@ standalone/io/*ipv6*: Skip # [unsupported-by-design] CTR soc:U is IPv4-only; IPv
 standalone/io/*unix_socket*: Skip # [unsupported-by-design] CTR soc:U does not support AF_UNIX domain sockets.
 standalone/io/http_cross_process_test: Skip # [unsupported-by-design] Spawns a helper subprocess; CTR Horizon OS has no child processes.
 standalone/io/process_*: Skip # [unsupported-by-design] CTR Horizon OS has no child process spawning.
-ffi/**: Skip # [out-of-scope] Public static/dynamic FFI and callbacks are not yet implemented.
+ffi/*callback*: Skip # [azahar-limitation] FFI callback trampolines require Luma3DS executable memory SVCs.
+ffi/*dynamic_library*: Skip # [azahar-limitation] Runtime .so loading via DynamicLibrary.open requires Luma3DS executable memory SVCs.
+ffi/vmspecific_*: Skip # [out-of-scope] Upstream VM test fixtures require host-built ffi_test_functions shared library.
 
 # ---- Cooperative Horizon OS scheduling & CTR resource caps ----
 lib/isolate/kill_self_synchronously_test: Pass, Timeout # [resource-limit] Non-preemptive core-0 cooperative scheduling on CTR.

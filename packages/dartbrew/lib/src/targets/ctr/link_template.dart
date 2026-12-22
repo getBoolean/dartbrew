@@ -37,11 +37,17 @@ const ctrLinkTemplate = <String>[
 
 /// Expands a manifest template in order. Local toolchain files are queried
 /// only when a role requires them. Each expanded path is one process argument.
+///
+/// When [nativeInputs] is non-empty, it is inserted immediately after
+/// `{payload}` and before `{soft_math}` so exported symbol references resolve
+/// against project objects, static hook archives, `{runtime}`, `{libctru.a}`,
+/// and the system libraries to their right without modifying `ctrLinkTemplate`.
 Future<List<String>> ctrLinkArguments(
   List<String> template, {
   required Map<String, String> outputs,
   required List<String> launcher,
   required Future<String> Function(String) targetFile,
+  List<String> nativeInputs = const [],
 }) async {
   final arguments = <String>[];
   for (final token in template) {
@@ -55,6 +61,9 @@ Future<List<String>> ctrLinkArguments(
     } else if (token.startsWith('{')) {
       final role = token.substring(1, token.length - 1);
       arguments.add(outputs[role] ?? await targetFile(role));
+      if (role == 'payload' && nativeInputs.isNotEmpty) {
+        arguments.addAll(nativeInputs);
+      }
     } else {
       arguments.add(token);
     }

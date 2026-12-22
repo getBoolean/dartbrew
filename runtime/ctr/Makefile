@@ -10,7 +10,7 @@ TEST_TIMEOUT = timeout 20
 HOST_FLAGS = -std=c++20 -Wall -Wextra -Werror -pthread -Isource
 # Journal vectors shared with the host's verdict tests.
 VERDICT_VECTORS = ../../packages/dartbrew/test/data/verdict_vectors.json
-SOURCES = source/embedder.cc source/lifecycle.cc source/report.cc source/link.cc source/keyboard.cc source/stdin_source.cc source/storage.cc
+SOURCES = source/embedder.cc source/lifecycle.cc source/report.cc source/link.cc source/loader.cc source/keyboard.cc source/stdin_source.cc source/storage.cc
 # Host stand-ins for libctru that the SDK host tests compile SDK sources against.
 SDK_FIXTURES = ../../toolchain/test
 SDK_VM_FLAGS = -std=c++20 -D__3DS__ -DDEBUG
@@ -108,6 +108,23 @@ sdk-host-test: check-sdk build-dir
 	  "$(SDK)/runtime/platform/utils.cc" "$(SDK)/runtime/platform/utils_ctr.cc" \
 	  -Wl,--gc-sections -o "$(BUILD)/basename_test"
 	$(TEST_TIMEOUT) "$(BUILD)/basename_test"
+	# Production ELF32 ARMv6K shared-object loader host test (compiled against real arm-none-eabi .so fixtures when devkitARM is present).
+	$(CXX) $(HOST_FLAGS) test/loader_test.cc source/loader.cc -o "$(BUILD)/loader_test"
+	@if [ -x /opt/devkitpro/devkitARM/bin/arm-none-eabi-gcc ]; then \
+	  printf '#include <stdlib.h>\nextern int host_log(const char*);\nstatic int g = 7;\n__attribute__((constructor)) static void init_fn(void) { g += 10; }\nint add(int a, int b) { return a + b; }\nint use_imports(int a, int b) { host_log("ok"); return a / b + g; }\n' > "$(BUILD)/sample_so.c" && \
+	  printf '__thread int tls_var = 1;\nint get_tls(void) { return tls_var; }\n' > "$(BUILD)/tls_so.c" && \
+	  /opt/devkitpro/devkitARM/bin/arm-none-eabi-gcc -marm -march=armv6k -mtune=mpcore -mfpu=vfp -mfloat-abi=hard -mtp=soft -fPIC -O2 -shared -nostdlib -Wl,-Bsymbolic -Wl,--hash-style=sysv -Wl,-z,max-page-size=0x1000 "$(BUILD)/sample_so.c" -o "$(BUILD)/libsample.so" && \
+	  /opt/devkitpro/devkitARM/bin/arm-none-eabi-gcc -marm -march=armv6k -mtune=mpcore -mfpu=vfp -mfloat-abi=hard -mtp=soft -fPIC -O2 -shared -nostdlib -Wl,-Bsymbolic -Wl,--hash-style=sysv -Wl,-z,max-page-size=0x1000 "$(BUILD)/tls_so.c" -o "$(BUILD)/libtls.so" && \
+	  $(TEST_TIMEOUT) "$(BUILD)/loader_test" "$(BUILD)/libsample.so" "$(BUILD)/libtls.so"; \
+	else \
+	  $(TEST_TIMEOUT) "$(BUILD)/loader_test"; \
+	fi
+	# dartbrew_channels C bridge input validation and send/shutdown concurrency test.
+	$(CC) -std=c11 -Wall -Wextra -Werror -pthread -I../../packages/dartbrew_channels/native -I"$(SDK)/runtime/include" \
+	  -c ../../packages/dartbrew_channels/native/dartbrew_channel.c -o "$(BUILD)/dartbrew_channel.o"
+	$(CXX) $(HOST_FLAGS) -I../../packages/dartbrew_channels/native -I"$(SDK)/runtime/include" \
+	  test/channel_test.cc "$(BUILD)/dartbrew_channel.o" -o "$(BUILD)/channel_test"
+	$(TEST_TIMEOUT) "$(BUILD)/channel_test"
 
 define CHECK_BANNED_MNEMONICS
 	@disassembly=$$(mktemp) && trap 'rm -f "$$disassembly"' EXIT && \

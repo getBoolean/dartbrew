@@ -1,0 +1,20 @@
+name: ffi_interop
+description: CTR native interop fixture (static FFI, C++, ABI oracle, dart_api_dl, channels, dynamic loader).
+publish_to: none
+environment:
+  sdk: '>=3.11.0 <4.0.0'
+dependencies:
+  dartbrew_channels:
+    path: ../../../packages/dartbrew_channels
+
+dartbrew:
+  native:
+    sources:
+      - native/interop.c
+      - native/interop_cpp.cc
+    include_packages:
+      - dartbrew_channels
+    shared_libraries:
+      libsample.so:
+        sources:
+          - native/sample_so.c

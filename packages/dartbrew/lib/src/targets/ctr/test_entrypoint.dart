@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import '../../sdk/package_config.dart';
 import '../../test_runner/events.dart';
 import '../../test_runner/selection.dart';
 import 'project_pubspec.dart';
@@ -43,22 +44,19 @@ String? resolvedTestApiVersion(String project) {
           FileSystemEntityType.directory &&
       FileSystemEntity.typeSync(configPath, followLinks: false) ==
           FileSystemEntityType.file) {
-    final config = File(configPath);
-    if (config.lengthSync() <= maxPubspecBytes) {
-      try {
-        final packages =
-            (jsonDecode(config.readAsStringSync()) as Map)['packages'];
-        for (final package in packages as List) {
-          if (package is Map && package['name'] == 'test_api') {
-            final match = RegExp(
-              r'test_api-(\d+\.\d+\.\d+[^/]*)/?$',
-            ).firstMatch('${package['rootUri']}');
-            return match?.group(1);
-          }
-        }
-      } on Object {
-        return null;
+    try {
+      final entry = PackageConfig.read(
+        File(configPath),
+        allowEmptyObject: true,
+      ).find('test_api');
+      if (entry != null) {
+        final match = RegExp(
+          r'test_api-(\d+\.\d+\.\d+[^/\\]*)[/\\]?$',
+        ).firstMatch(entry.rootPath);
+        return match?.group(1);
       }
+    } on Object {
+      return null;
     }
   }
   return null;

@@ -83,8 +83,8 @@ Future<Process> startBuildStub(
   if (tool == 'readelf') {
     return _QueryResult(
       arguments.first == '-A'
-          ? 'Tag_ABI_VFP_args: VFP registers'
-          : 'ELF32 little endian\nMachine: ARM',
+          ? 'Tag_CPU_arch: v6K\nTag_FP_arch: VFPv2\nTag_ABI_VFP_args: VFP registers'
+          : 'ELF Header:\n  Class: ELF32\n  Data: little endian\n  Machine: ARM',
     );
   }
   if (tool == 'objdump') return _QueryResult(' 0: e12fff1e bx lr');
