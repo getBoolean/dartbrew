@@ -32,6 +32,8 @@ host-test: build-dir
 	$(TEST_TIMEOUT) "$(BUILD)/lifecycle_test"
 	$(CXX) $(HOST_FLAGS) test/isolate_context_test.cc -o "$(BUILD)/isolate_context_test"
 	$(TEST_TIMEOUT) "$(BUILD)/isolate_context_test"
+	$(CXX) $(HOST_FLAGS) test/resource_limits_test.cc -o "$(BUILD)/resource_limits_test"
+	$(TEST_TIMEOUT) "$(BUILD)/resource_limits_test"
 	$(CXX) $(HOST_FLAGS) test/report_test.cc source/report.cc -o "$(BUILD)/report_test"
 	$(TEST_TIMEOUT) "$(BUILD)/report_test" "$(VERDICT_VECTORS)"
 	$(CXX) $(HOST_FLAGS) test/storage_test.cc source/storage.cc -o "$(BUILD)/storage_test"

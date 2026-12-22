@@ -2,7 +2,10 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:args/args.dart';
+import 'package:path/path.dart' as p;
+import 'package:release_tools/src/conformance/bounded_file.dart';
 import 'package:release_tools/src/conformance/models.dart';
+import 'package:release_tools/src/conformance/public_api_inventory.dart';
 import 'package:release_tools/src/conformance/runner.dart';
 
 const _usage =
@@ -22,6 +25,12 @@ Future<void> main(List<String> arguments) async {
       help: 'Test suite(s) under <dart-sdk>/tests/ to run (repeatable).',
     )
     ..addOption('status-file', help: 'Path to ctr.status expectations file.')
+    ..addOption(
+      'public-api-inventory',
+      help:
+          'Optional path to public_api_inventory.json to reconcile against '
+          '<dart-sdk>/sdk/lib/libraries.json before running suites.',
+    )
     ..addOption(
       'mode',
       allowed: const ['aot', 'jit'],
@@ -208,6 +217,66 @@ Future<void> main(List<String> arguments) async {
     );
     exitCode = 64;
     return;
+  }
+
+  final inventoryPath = options.option('public-api-inventory');
+  if (inventoryPath != null) {
+    if (inventoryPath.trim().isEmpty) {
+      stderr.writeln('Invalid --public-api-inventory (must not be empty).');
+      exitCode = 64;
+      return;
+    }
+    try {
+      final inventoryText = await readBoundedTextFile(File(inventoryPath));
+      final inventory = PublicApiInventory.parse(inventoryText);
+      final sdkDir = Directory(dartSdkPath);
+      if (!await sdkDir.exists()) {
+        throw FileSystemException(
+          'Dart SDK directory does not exist',
+          dartSdkPath,
+        );
+      }
+      final canonicalSdk = await sdkDir.resolveSymbolicLinks();
+      final librariesJsonFile = File(
+        p.join(canonicalSdk, 'sdk', 'lib', 'libraries.json'),
+      );
+      if (!await librariesJsonFile.exists()) {
+        throw FileSystemException(
+          'SDK libraries.json was not found',
+          librariesJsonFile.path,
+        );
+      }
+      final resolvedLibrariesJson = await librariesJsonFile
+          .resolveSymbolicLinks();
+      if (!isWithinDirectory(canonicalSdk, resolvedLibrariesJson)) {
+        throw FormatException(
+          'Refusing sdk/lib/libraries.json outside --dart-sdk root: '
+          '$resolvedLibrariesJson',
+        );
+      }
+      final librariesJsonText = await readBoundedTextFile(
+        File(resolvedLibrariesJson),
+      );
+      final drift = inventory.reconcileWithSdkLibrariesJson(librariesJsonText);
+      if (drift.isNotEmpty) {
+        for (final issue in drift) {
+          stderr.writeln('PUBLIC API INVENTORY DRIFT: $issue');
+        }
+        exitCode = 65;
+        return;
+      }
+    } on FormatException catch (error) {
+      stderr.writeln('Public API inventory error: ${error.message}');
+      exitCode = 65;
+      return;
+    } on FileSystemException catch (error) {
+      stderr.writeln(
+        'Public API inventory filesystem error: ${error.message} '
+        '(${error.path ?? ''})',
+      );
+      exitCode = 78;
+      return;
+    }
   }
 
   final config = ConformanceRunConfig(

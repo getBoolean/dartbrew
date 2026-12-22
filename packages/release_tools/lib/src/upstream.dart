@@ -99,26 +99,70 @@ final class ContainerPin {
 final class Pins {
   final ContainerPin container;
   final String dartVersion;
+  final String dartRevision;
 
-  const Pins({required this.container, required this.dartVersion});
+  const Pins({
+    required this.container,
+    required this.dartVersion,
+    this.dartRevision = '',
+  });
 
   factory Pins.parse(String versionsJson) {
-    final document = jsonDecode(versionsJson) as Map<String, Object?>;
-    final container = document['container']! as Map<String, Object?>;
-    final image = container['image']! as String;
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(versionsJson);
+    } on FormatException catch (error) {
+      throw FormatException('Invalid versions.json: ${error.message}');
+    }
+    if (decoded is! Map<String, Object?>) {
+      throw const FormatException('versions.json root must be a JSON object');
+    }
+    final container = decoded['container'];
+    if (container is! Map<String, Object?>) {
+      throw const FormatException('versions.json container must be an object');
+    }
+    final image = container['image'];
     const prefix = '$devkitArmImageRepository@';
-    if (!image.startsWith(prefix)) {
+    if (image is! String || !image.startsWith(prefix)) {
       throw FormatException('container image $image is not $prefix<digest>');
+    }
+    final devkitArm = container['devkitARM'];
+    final libctru = container['libctru'];
+    final gcc = container['gcc'];
+    if (devkitArm is! String || devkitArm.trim().isEmpty) {
+      throw const FormatException(
+        'container.devkitARM must be a non-empty string',
+      );
+    }
+    if (libctru is! String || libctru.trim().isEmpty) {
+      throw const FormatException(
+        'container.libctru must be a non-empty string',
+      );
+    }
+    if (gcc is! String || gcc.trim().isEmpty) {
+      throw const FormatException('container.gcc must be a non-empty string');
+    }
+    final dart = decoded['dart'];
+    if (dart is! Map<String, Object?>) {
+      throw const FormatException('versions.json dart must be an object');
+    }
+    final dartVersion = dart['version'];
+    final dartRevision = dart['revision'];
+    if (dartVersion is! String || dartVersion.trim().isEmpty) {
+      throw const FormatException('dart.version must be a non-empty string');
+    }
+    if (dartRevision is! String || dartRevision.trim().isEmpty) {
+      throw const FormatException('dart.revision must be a non-empty string');
     }
     return Pins(
       container: ContainerPin(
         digest: image.substring(prefix.length),
-        devkitArm: container['devkitARM']! as String,
-        libctru: container['libctru']! as String,
-        gcc: container['gcc']! as String,
+        devkitArm: devkitArm,
+        libctru: libctru,
+        gcc: gcc,
       ),
-      dartVersion:
-          (document['dart']! as Map<String, Object?>)['version']! as String,
+      dartVersion: dartVersion,
+      dartRevision: dartRevision,
     );
   }
 }

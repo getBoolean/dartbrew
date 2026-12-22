@@ -1,0 +1,225 @@
+{
+  "schema": 1,
+  "dart_version": "3.14.0-315.3.beta",
+  "dart_revision": "f6300bc9c8d2015d2865687987728885cd32277f",
+  "libraries": [
+    {
+      "library": "dart:async",
+      "status": "supported",
+      "failure_mode": "none",
+      "notes": "Futures, Completers, Streams, Zones (runZonedGuarded), microtasks, and Timers backed by the CTR event handler."
+    },
+    {
+      "library": "dart:cli",
+      "status": "supported",
+      "failure_mode": "none",
+      "notes": "Deprecated empty post-Dart-3.4 stub library (waitFor removed upstream); importable without error."
+    },
+    {
+      "library": "dart:collection",
+      "status": "supported",
+      "failure_mode": "none",
+      "notes": "Full pure-Dart collection library."
+    },
+    {
+      "library": "dart:concurrent",
+      "status": "out-of-scope",
+      "failure_mode": "import-time",
+      "notes": "Gated upstream behind --experimental-shared-data (disabled by default in Dart 3.14); not enabled on CTR."
+    },
+    {
+      "library": "dart:convert",
+      "status": "supported",
+      "failure_mode": "none",
+      "notes": "JSON, UTF-8 (including malformed-input handling), Base64, ASCII, Latin1, and LineSplitter."
+    },
+    {
+      "library": "dart:core",
+      "status": "supported",
+      "failure_mode": "none",
+      "notes": "Full core language library including 64-bit ints, BigInt, RegExp, Uri, DateTime (UTC/local), monotonic Stopwatch, Expando, WeakReference, and Finalizer."
+    },
+    {
+      "library": "dart:developer",
+      "status": "partial",
+      "failure_mode": "call-time",
+      "notes": "log, Timeline, inspect, and debugger(when: false) are accepted without crash; VM service APIs return no-service defaults because CTR does not run a VM service.",
+      "unsupported_members": [
+        {
+          "member": "Service.getInfo / Service.controlWebServer / registerExtension / postEvent delivery",
+          "failure_mode": "call-time",
+          "behavior": "No-op / returns null serverUri because no VM service isolate runs on CTR."
+        }
+      ]
+    },
+    {
+      "library": "dart:ffi",
+      "status": "partial",
+      "failure_mode": "call-time",
+      "notes": "Static @Native, DynamicLibrary.process()/executable(), dart_api_dl, Finalizable/NativeFinalizer, and ARMv6K hard-float ABI work in AOT/JIT and Azahar; runtime .so loading and NativeCallable callbacks work on Luma3DS consoles and fail catchably on Azahar.",
+      "unsupported_members": [
+        {
+          "member": "DynamicLibrary.open (on Azahar without Luma3DS SVC 0x80)",
+          "failure_mode": "call-time",
+          "behavior": "Throws ArgumentError naming Luma3DS; works on physical Luma3DS hardware for CTR ARMv6K hard-float .so files without PT_TLS or DT_NEEDED."
+        },
+        {
+          "member": "NativeCallable.listener / isolateLocal / isolateGroupBound (on Azahar without Luma3DS SVC 0x80)",
+          "failure_mode": "call-time",
+          "behavior": "Throws UnsupportedError naming Luma3DS; works on physical Luma3DS hardware."
+        }
+      ]
+    },
+    {
+      "library": "dart:html",
+      "status": "unsupported-by-design",
+      "failure_mode": "import-time",
+      "notes": "Browser-only DOM library."
+    },
+    {
+      "library": "dart:html_common",
+      "status": "unsupported-by-design",
+      "failure_mode": "import-time",
+      "notes": "Browser-only DOM support library."
+    },
+    {
+      "library": "dart:indexed_db",
+      "status": "unsupported-by-design",
+      "failure_mode": "import-time",
+      "notes": "Browser-only IndexedDB library."
+    },
+    {
+      "library": "dart:io",
+      "status": "partial",
+      "failure_mode": "call-time",
+      "notes": "Supports SD files/directories (FAT32), RomFS assets (romfs:/), GZipCodec/ZLibCodec, stdio, Platform, exit, ProcessInfo RSS, IPv4 TCP/UDP/sync sockets, DNS, NetworkInterface, HttpClient/HttpServer, WebSocket, and BoringSSL TLS with pinned Mozilla CA roots.",
+      "unsupported_members": [
+        {
+          "member": "Process.run / Process.start",
+          "failure_mode": "call-time",
+          "behavior": "Throws ProcessException (Horizon OS has no child processes)."
+        },
+        {
+          "member": "Process.killPid",
+          "failure_mode": "call-time",
+          "behavior": "Returns false without aborting (Horizon OS has no child processes)."
+        },
+        {
+          "member": "ProcessSignal.watch",
+          "failure_mode": "call-time",
+          "behavior": "Throws SignalException / UnsupportedError (Horizon OS has no POSIX signals)."
+        },
+        {
+          "member": "Link.*",
+          "failure_mode": "call-time",
+          "behavior": "Throws FileSystemException (CTR FAT32 SD card has no symbolic links)."
+        },
+        {
+          "member": "FileSystemEntity.watch / Directory.watch / File.watch",
+          "failure_mode": "call-time",
+          "behavior": "Throws FileSystemException / UnsupportedError (no kernel filesystem watcher)."
+        },
+        {
+          "member": "File.setLastModified / setLastModifiedSync / setLastAccessed / setLastAccessedSync",
+          "failure_mode": "call-time",
+          "behavior": "Throws FileSystemException (ENOSYS; Horizon OS FSUSER / devkitARM does not implement utimes; reading lastModifiedSync works)."
+        },
+        {
+          "member": "IPv6 (InternetAddressType.IPv6), IPv6 multicast, and Unix domain (InternetAddressType.unix) sockets",
+          "failure_mode": "call-time",
+          "behavior": "Throws SocketException / OSError (CTR soc:U is IPv4-only; IPv4 multicast is supported)."
+        }
+      ]
+    },
+    {
+      "library": "dart:isolate",
+      "status": "partial",
+      "failure_mode": "call-time",
+      "notes": "Supports same-group isolates (Isolate.spawn, Isolate.run, Isolate.exit, SendPort/ReceivePort, TransferableTypedData, Capability pause/resume/kill, onExit/onError) capped at 32 live child isolates.",
+      "unsupported_members": [
+        {
+          "member": "Isolate.spawnUri",
+          "failure_mode": "call-time",
+          "behavior": "Throws IsolateSpawnException (CTR ships linked images without runtime source/URI isolate groups)."
+        },
+        {
+          "member": "Isolate.resolvePackageUri / resolvePackageUriSync",
+          "failure_mode": "call-time",
+          "behavior": "Throws UnsupportedError (AOT) or returns null (JIT) because CTR ships linked images without runtime package config files."
+        }
+      ]
+    },
+    {
+      "library": "dart:js",
+      "status": "unsupported-by-design",
+      "failure_mode": "import-time",
+      "notes": "Browser/JS-only interop library."
+    },
+    {
+      "library": "dart:js_interop",
+      "status": "unsupported-by-design",
+      "failure_mode": "import-time",
+      "notes": "Browser/JS-only interop library."
+    },
+    {
+      "library": "dart:js_interop_unsafe",
+      "status": "unsupported-by-design",
+      "failure_mode": "import-time",
+      "notes": "Browser/JS-only interop library."
+    },
+    {
+      "library": "dart:js_util",
+      "status": "unsupported-by-design",
+      "failure_mode": "import-time",
+      "notes": "Browser/JS-only interop library."
+    },
+    {
+      "library": "dart:math",
+      "status": "supported",
+      "failure_mode": "none",
+      "notes": "Random, Random.secure() (via ps:ps hardware RNG), and IEEE-754 double math via CTR software math bridge."
+    },
+    {
+      "library": "dart:mirrors",
+      "status": "unsupported-by-design",
+      "failure_mode": "import-time",
+      "notes": "Unavailable in Dart AOT and not shipped on CTR."
+    },
+    {
+      "library": "dart:nativewrappers",
+      "status": "supported",
+      "failure_mode": "none",
+      "notes": "VM native field wrapper base classes used by embedders and C extensions."
+    },
+    {
+      "library": "dart:svg",
+      "status": "unsupported-by-design",
+      "failure_mode": "import-time",
+      "notes": "Browser-only SVG DOM library."
+    },
+    {
+      "library": "dart:typed_data",
+      "status": "supported",
+      "failure_mode": "none",
+      "notes": "ByteData (little/big endian and unaligned accesses), typed list views, Float32x4, Int32x4, and Float64x2."
+    },
+    {
+      "library": "dart:vmservice_io",
+      "status": "unsupported-by-design",
+      "failure_mode": "call-time",
+      "notes": "VM service transport library; CTR does not start or expose a VM service isolate."
+    },
+    {
+      "library": "dart:web_audio",
+      "status": "unsupported-by-design",
+      "failure_mode": "import-time",
+      "notes": "Browser-only Web Audio library."
+    },
+    {
+      "library": "dart:web_gl",
+      "status": "unsupported-by-design",
+      "failure_mode": "import-time",
+      "notes": "Browser-only WebGL library."
+    }
+  ]
+}

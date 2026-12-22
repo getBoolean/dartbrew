@@ -27,12 +27,21 @@ standalone/io/*ipv6*: Skip # [unsupported-by-design] CTR soc:U is IPv4-only; IPv
 standalone/io/*unix_socket*: Skip # [unsupported-by-design] CTR soc:U does not support AF_UNIX domain sockets.
 standalone/io/http_cross_process_test: Skip # [unsupported-by-design] Spawns a helper subprocess; CTR Horizon OS has no child processes.
 standalone/io/process_*: Skip # [unsupported-by-design] CTR Horizon OS has no child process spawning.
-ffi/*callback*: Skip # [azahar-limitation] FFI callback trampolines require Luma3DS executable memory SVCs.
-ffi/*dynamic_library*: Skip # [azahar-limitation] Runtime .so loading via DynamicLibrary.open requires Luma3DS executable memory SVCs.
-ffi/vmspecific_*: Skip # [out-of-scope] Upstream VM test fixtures require host-built ffi_test_functions shared library.
+standalone/io/signals_*: Skip # [unsupported-by-design] CTR Horizon OS has no POSIX process signals.
+standalone/io/link_*: Skip # [unsupported-by-design] CTR FAT32 SD storage has no symbolic links.
+standalone/io/directory_watch_*: Skip # [unsupported-by-design] CTR has no kernel filesystem watch API.
 
 # ---- Cooperative Horizon OS scheduling & CTR resource caps ----
 lib/isolate/kill_self_synchronously_test: Pass, Timeout # [resource-limit] Non-preemptive core-0 cooperative scheduling on CTR.
 lib/isolate/count_test: Skip # [resource-limit] Spawns more than CTR's 32 concurrent child isolate cap.
 lib/isolate/large_byte_data_leak_test: Skip # [resource-limit] Allocates buffers exceeding CTR's 128 MiB RAM budget.
 lib/isolate/oom_error_test: Skip # [resource-limit] Intentionally triggers OOM beyond CTR's memory budget.
+
+# ---- Azahar-only emulator limits (run on physical Luma3DS consoles) ----
+[ $environment == azahar ]
+ffi/*callback*: Skip # [azahar-limitation] FFI callback trampolines require Luma3DS executable memory SVCs.
+ffi/*dynamic_library*: Skip # [azahar-limitation] Runtime .so loading via DynamicLibrary.open requires Luma3DS executable memory SVCs.
+
+# ---- Host-fixture FFI tests excluded on both Azahar and hardware (last-match-wins) ----
+[ $environment == azahar || $environment == hardware ]
+ffi/vmspecific_*: Skip # [out-of-scope] Upstream VM test fixtures require host-built ffi_test_functions shared library.

@@ -3,7 +3,9 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
+import 'package:release_tools/src/conformance/public_api_inventory.dart';
 import 'package:release_tools/src/release_check.dart';
+import 'package:release_tools/src/upstream.dart';
 import 'package:test/test.dart';
 
 const version = '9.9.9-test';
@@ -307,6 +309,12 @@ void main() {
               'reason': 'Azahar cannot run the runtime .so loader',
             },
           }),
+          feature('ffi callbacks', {
+            'azahar_aot': {
+              'result': 'not_applicable',
+              'reason': 'Azahar cannot run Luma3DS executable memory SVCs',
+            },
+          }),
           feature('jit-only', {
             'azahar_aot': {'result': 'not_applicable', 'reason': azaharNoJit},
           }),
@@ -599,6 +607,48 @@ void main() {
             'qualification feature record must have a non-empty string name',
             'duplicate qualification feature stdio',
           ]),
+        );
+      },
+    );
+  });
+
+  group('public API inventory pin check', () {
+    test(
+      'refuses release when inventory pin differs from versions.json',
+      () async {
+        final inventory = PublicApiInventory.parse(
+          jsonEncode({
+            'schema': 1,
+            'dart_version': '3.14.0-315.3.beta',
+            'dart_revision': 'aaa',
+            'libraries': [
+              {
+                'library': 'dart:core',
+                'status': 'supported',
+                'failure_mode': 'none',
+                'notes': 'Core.',
+              },
+            ],
+          }),
+        );
+        const pins = Pins(
+          container: ContainerPin(
+            digest: 'sha256:0',
+            devkitArm: 'r68-1',
+            libctru: '2.7.0-1',
+            gcc: '16.1.0',
+          ),
+          dartVersion: '3.15.0',
+          dartRevision: 'bbb',
+        );
+        await expectLater(
+          checkRelease(
+            results: fixture.results(qualifiedResults()),
+            archives: fixture.allArchives(),
+            version: version,
+            apiInventoryCheck: (inventory: inventory, pins: pins),
+          ),
+          refusedWith([contains('dart_version'), contains('dart_revision')]),
         );
       },
     );
