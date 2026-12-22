@@ -2,14 +2,12 @@
 #define CTR_ISOLATE_CONTEXT_H_
 #include <atomic>
 #include "report.h"
+#include "resource_limits.h"
 namespace ctr {
 // Shared across the main isolate and all lightweight child isolates spawned in
 // the same isolate group. Must outlive Dart_Cleanup().
 struct IsolateGroupContext {
-  // Lightweight isolates multiplex onto the bounded VM ThreadPool rather than
-  // creating one OS thread per isolate, so 32 concurrent child isolates stay
-  // within CTR's thread/memory budgets while preventing unbounded spawn bombs.
-  static constexpr int kMaxLiveChildIsolates = 32;
+  static constexpr int kMaxLiveChildIsolates = ctr::kMaxLiveChildIsolates;
 
   Report* report = nullptr;
   const char* script = nullptr;

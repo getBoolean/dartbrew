@@ -5,6 +5,8 @@ import 'dart:isolate';
 import 'package:dartbrew/native_build.dart' show fileDigest;
 import 'package:path/path.dart' as p;
 
+import 'conformance/bounded_file.dart';
+import 'conformance/public_api_inventory.dart';
 import 'host.dart';
 import 'upstream.dart';
 
@@ -43,14 +45,24 @@ final class ReleaseRefused implements Exception {
 /// Checks that every archive in [archives] was qualified for [version] by
 /// the `results.json` at [results], and returns the archives' file names.
 ///
-/// [version] defaults to the version in `release/preview.json`. Throws
-/// [ReleaseRefused] listing every problem found.
+/// [version] defaults to the version in `release/preview.json`. When
+/// [apiInventoryCheck] is supplied, verifies that the pinned public API
+/// inventory matches `toolchain/versions.json`. Throws [ReleaseRefused] listing
+/// every problem found.
 Future<List<String>> checkRelease({
   required File results,
   required List<File> archives,
   String? version,
+  ({PublicApiInventory inventory, Pins pins})? apiInventoryCheck,
 }) async {
-  final document = jsonDecode(await results.readAsString());
+  final Object? document;
+  try {
+    document = jsonDecode(await readBoundedTextFile(results));
+  } on FormatException catch (error) {
+    throw ReleaseRefused([
+      'invalid qualification results JSON: ${error.message}',
+    ]);
+  }
   if (document is! Map<String, Object?>) {
     throw const ReleaseRefused(['qualification results must be a JSON object']);
   }
@@ -62,6 +74,7 @@ Future<List<String>> checkRelease({
     document,
     version: version ?? await previewVersion(),
     archives: digests,
+    apiInventoryCheck: apiInventoryCheck,
   );
   if (problems.isNotEmpty) throw ReleaseRefused(problems);
   return [for (final archive in digests) archive.name];
@@ -74,6 +87,16 @@ Future<String> repositoryRoot() async {
   );
   return p.normalize(p.join(library!.toFilePath(), '..', '..', '..'));
 }
+
+/// The pinned public Dart API inventory, `test/conformance/public_api_inventory.json`.
+Future<File> publicApiInventoryFile() async => File(
+  p.join(
+    await repositoryRoot(),
+    'test',
+    'conformance',
+    'public_api_inventory.json',
+  ),
+);
 
 /// The pin table, `toolchain/versions.json`.
 Future<File> pinTable() async =>
@@ -112,8 +135,17 @@ List<String> releaseProblems(
   Map<String, Object?> results, {
   required String version,
   required List<({String name, String sha256})> archives,
+  ({PublicApiInventory inventory, Pins pins})? apiInventoryCheck,
 }) {
   final problems = <String>[];
+  if (apiInventoryCheck != null) {
+    problems.addAll(
+      apiInventoryCheck.inventory.validateAgainstPin(
+        expectedDartVersion: apiInventoryCheck.pins.dartVersion,
+        expectedDartRevision: apiInventoryCheck.pins.dartRevision,
+      ),
+    );
+  }
   if (results['version'] != version) {
     problems.add(
       'qualification results are for ${results['version']}, not $version',
@@ -235,7 +267,11 @@ bool _isQualified(
   'pass' => true,
   {'result': 'not_applicable', 'reason': final String reason} =>
     environment == QualificationEnvironment.azaharAot &&
-        const {'runtime loader', 'jit-only'}.contains(feature) &&
+        const {
+          'runtime loader',
+          'ffi callbacks',
+          'jit-only',
+        }.contains(feature) &&
         reason.trim().isNotEmpty,
   _ => false,
 };

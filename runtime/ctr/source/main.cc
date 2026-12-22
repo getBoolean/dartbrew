@@ -1,9 +1,13 @@
 #include <3ds.h>
 #include <arpa/inet.h>
+#include <malloc.h>
 #include <atomic>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <string>
+#include <type_traits>
 #include <unistd.h>
 #include <vector>
 #include "bin/dart_io_api.h"
@@ -12,6 +16,7 @@
 #include "keyboard.h"
 #include "link.h"
 #include "loader.h"
+#include "resource_limits.h"
 #include "ctr/thread_priorities.h"
 #include "stdin_source.h"
 #include "storage.h"
@@ -22,7 +27,11 @@
 // with that layer until this launcher has joined the runner and cleaned the VM.
 extern const ctr::Program ctr_program;
 // Reserve real main-stack space for VM initialization; measure it on the device.
-extern "C" { u32 __stacksize__ = 512 * 1024; }
+extern "C" {
+u32 __stacksize__ = 512 * 1024;
+extern char* fake_heap_start;
+extern char* fake_heap_end;
+}
 
 namespace {
 // dart:io's Directory.systemTemp: a folder on the SD card cleared at start.
@@ -78,6 +87,20 @@ void SendKeepalives(void* parameter) {
 }
 bool Entropy(uint8_t* buffer, intptr_t length) {
   return dart::OS::GetEntropy(buffer, length);
+}
+std::optional<size_t> QueryAvailableCHeapBytes() {
+  const uintptr_t heap_start = reinterpret_cast<uintptr_t>(fake_heap_start);
+  const uintptr_t heap_end = reinterpret_cast<uintptr_t>(fake_heap_end);
+  if (heap_end <= heap_start) return std::nullopt;
+  const size_t total_heap = static_cast<size_t>(heap_end - heap_start);
+  const struct mallinfo mi = mallinfo();
+  size_t used_heap = 0;
+  if constexpr (std::is_signed_v<decltype(mi.uordblks)>) {
+    if (mi.uordblks > 0) used_heap = static_cast<size_t>(mi.uordblks);
+  } else {
+    used_heap = static_cast<size_t>(mi.uordblks);
+  }
+  return total_heap > used_heap ? total_heap - used_heap : 0u;
 }
 }
 int main(int argc, char** argv) {
@@ -164,14 +187,20 @@ int main(int argc, char** argv) {
     const bool precompiled = Dart_IsPrecompiledRuntime();
     bool mode = !strcmp(ctr_program.build.mode, precompiled ? "aot" : "jit");
     const bool start = mode && input_ready && romfs_ready;
-    // Match the SDK launcher: AOT sets --precompilation, and both modes forward
-    // --enable_asserts when the build enabled assertions.
-    const char* vm_flags[2];
+    // Match the SDK launcher: AOT sets --precompilation, both modes forward
+    // --enable_asserts when enabled, and both enforce bounded CTR heap limits
+    // derived from available C heap so exhaustion throws OutOfMemoryError.
+    const ctr::HeapBudget heap_budget =
+        ctr::ComputeHeapBudget(QueryAvailableCHeapBytes(), precompiled);
+    const ctr::HeapFlagStrings heap_flags = ctr::FormatHeapFlags(heap_budget);
+    const char* vm_flags[4];
     int vm_flag_count = 0;
     if (precompiled) vm_flags[vm_flag_count++] = "--precompilation";
     if ((ctr_program.flags & ctr::kProgramEnableAsserts) != 0) {
       vm_flags[vm_flag_count++] = "--enable_asserts";
     }
+    vm_flags[vm_flag_count++] = heap_flags.old_gen;
+    vm_flags[vm_flag_count++] = heap_flags.new_gen;
     char* error =
         start ? Dart_SetVMFlags(vm_flag_count, vm_flag_count ? vm_flags : nullptr)
               : nullptr;

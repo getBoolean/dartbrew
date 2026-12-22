@@ -106,18 +106,33 @@ The launcher registers `initialize_isolate`, `cleanup_isolate`, and
 `create_group` callbacks on `Dart_InitializeParams` backed by a shared
 `ctr::IsolateGroupContext` that outlives `Dart_Cleanup()`. Same-group isolates
 (`Isolate.spawn`, `Isolate.run`, `Isolate.exit`) share the embedder's `Report`
-sink and are capped at 32 concurrent live children; `Isolate.spawnUri` returns
-a catchable `IsolateSpawnException`. During shutdown, the launcher marks the
-isolate group shutting down and calls `Dart_Cleanup()` to terminate and join
-child isolates before stopping the keepalive thread and `dart:io` event
-handler.
+sink and are capped at 32 concurrent live children (`ctr::kMaxLiveChildIsolates`
+in `runtime/ctr/source/resource_limits.h`); `Isolate.spawnUri` returns a
+catchable `IsolateSpawnException`. Before `Dart_Initialize`, the launcher also
+computes `--old_gen_heap_size` and `--new_gen_semi_max_size` from the available
+newlib C heap (`fake_heap_end - fake_heap_start - mallinfo().uordblks`,
+accounting for CTR's 2× `VirtualMemory::AllocateAligned` backing overhead and
+native headroom) so Dart heap exhaustion throws a catchable `OutOfMemoryError`
+instead of exhausting C heap. During shutdown, the launcher marks the isolate
+group shutting down, calls `Dart_Cleanup()` to terminate and join child
+isolates, stops and joins the keepalive thread, unloads dynamic libraries
+(`DynamicLibraryLoader::UnloadAll`), and shuts down the `dart:io` event handler.
+
+Native interop is wired through `0034-ctr-ffi-dynamic-library.patch`,
+`runtime/ctr/source/loader.{h,cc}`, and `Dart_InitializeNativeAssetsResolver`
+in `embedder.cc`: statically linked C/C++ and `package:hooks` code assets
+resolve against the per-app sorted `exports.S` table, while loadable ARMv6K
+hard-float `.so` libraries resolve via `DynamicLibraryLoader` on Luma3DS
+hardware (and fail catchably on Azahar).
 
 Upstream Dart SDK conformance suites can be executed via
 `packages/release_tools/bin/run_conformance.dart` against
 `test/conformance/ctr.status`. The runner batches tests into a single `.3dsx`
 using one child isolate per test, emits `CTR_CONFORMANCE` JSON events, isolates
 compile errors via binary bisection, and continues in O(1) after mid-batch
-crashes.
+crashes. The pinned public SDK library inventory lives in
+`test/conformance/public_api_inventory.json` and is checked against
+`toolchain/versions.json` by `release_tools` tests and `check_release`.
 
 See the [supported features](ctr-supported-features.md) for the current extent
 of file I/O, timers and other platform services.
