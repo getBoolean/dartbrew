@@ -22,7 +22,7 @@ class DoctorCommand extends Command<int> {
     if (args.rest.isNotEmpty) {
       throw UsageException('doctor takes no arguments.', usage);
     }
-    final sdk = await NativeSdk.load(sdkDirectory(args));
+    final sdk = await NativeSdk.load(sdkDirectory(args, globalResults));
     sdk.verifyAllAssets();
     final install = await DevkitPro.discover();
     stdout.writeln('devkitPro at ${install.root}');

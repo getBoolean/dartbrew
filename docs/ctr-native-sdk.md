@@ -86,9 +86,15 @@ the host verdict parser accepts those two schema versions.
 ## Runtime and result handling
 
 The launcher initializes the SDK's CTR I/O layer before running Dart.
-It starts the event handler and mounts app storage. With a host link, stdin
-flows from the host to the running program and stdout and stderr flow back.
-Long output lines travel in continuation records.
+It starts the event handler and mounts app storage (and RomFS when bit 0 of
+`ctr::Program::flags` is set). When bit 1 of `ctr::Program::flags` is set, the
+launcher passes `--enable_asserts` to `Dart_SetVMFlags` in both JIT and AOT
+builds. With a host link, stdin flows from the host to the running program and
+stdout and stderr flow back. Output records from fd 2 include
+`"stream":"stderr"` (omitted for stdout/print), and invalid UTF-8 byte sequences
+are replaced with U+FFFD (`\xEF\xBF\xBD`) before JSON encoding so every
+`CTR_RUNTIME` line stays valid UTF-8. Long output lines travel in continuation
+records with matching stream identity.
 The host reassembles each line and validates the begin, cleanup and terminal
 records against the run identity. `dartbrew run --verdict` writes run metadata
 for the built artifact; a missing terminal record yields an incomplete run.

@@ -52,8 +52,8 @@ final List<UnsupportedArea> unsupportedAreas = [
   UnsupportedArea(
     'processes',
     RegExp(
-      r'\b(Process_Start|Process_Wait|Process_KillPid|_ProcessImpl|'
-      r'ProcessInfo_\w+)\b|\bProcess is not supported on CTR',
+      r'\b(Process_Start|Process_Wait|Process_KillPid|_ProcessImpl)\b|'
+      r'\bProcess is not supported on CTR',
     ),
   ),
   // The SD card and romfs have no links.

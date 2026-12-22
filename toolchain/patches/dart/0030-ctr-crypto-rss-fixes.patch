@@ -1,0 +1,188 @@
+diff --git a/runtime/bin/crypto_ctr.cc b/runtime/bin/crypto_ctr.cc
+index 11111111111..22222222222 100644
+--- a/runtime/bin/crypto_ctr.cc
++++ b/runtime/bin/crypto_ctr.cc
+@@ -5,14 +5,28 @@
+ #include "platform/globals.h"
+ #if defined(DART_HOST_OS_CTR)
+ 
++#include <errno.h>  // NOLINT
++
+ #include "bin/crypto.h"
+-#include "bin/unsupported_ctr.h"
++
++// Implemented in runtime/vm/os_ctr.cc with a single process-wide mutex around
++// psInit()/PS_GenerateRandomBytes()/psExit() so OS::GetEntropy and
++// Crypto::GetRandomBytes cannot race on libctru's psRefCount.
++extern "C" bool DartCtrGetEntropy(uint8_t* buffer, intptr_t length);
+ 
+ namespace dart {
+ namespace bin {
+ 
+ bool Crypto::GetRandomBytes(intptr_t count, uint8_t* buffer) {
+-  SetCtrUnsupported(CtrArea::kCrypto);
+-  return false;
++  if (count < 0 || (count > 0 && buffer == nullptr)) {
++    errno = EINVAL;
++    return false;
++  }
++  if (count == 0) return true;
++  if (!DartCtrGetEntropy(buffer, count)) {
++    errno = EIO;
++    return false;
++  }
++  return true;
+ }
+ 
+ }  // namespace bin
+diff --git a/runtime/bin/directory_ctr.cc b/runtime/bin/directory_ctr.cc
+index 11111111111..22222222222 100644
+--- a/runtime/bin/directory_ctr.cc
++++ b/runtime/bin/directory_ctr.cc
+@@ -271,7 +271,9 @@ char* Directory::CreateTemp(Namespace* namespc, const char* prefix) {
+   }
+   intptr_t prefix_length = path.length();
+   while (true) {
+-    Crypto::GetRandomBytes(6, random_bytes);
++    if (!Crypto::GetRandomBytes(6, random_bytes)) {
++      return nullptr;
++    }
+     for (intptr_t i = 0; i < 6; i++) {
+       random_bytes[i] = (random_bytes[i] % numchars) + firstchar;
+     }
+diff --git a/runtime/bin/platform_ctr.cc b/runtime/bin/platform_ctr.cc
+index 11111111111..22222222222 100644
+--- a/runtime/bin/platform_ctr.cc
++++ b/runtime/bin/platform_ctr.cc
+@@ -66,8 +66,8 @@ const char* Platform::LibraryExtension() {
+ // The system language from the CFG service, as a locale name.
+ const char* Platform::LocaleName() {
+   static const char* const kLocales[] = {
+-      "ja", "en", "fr", "de", "it", "es", "zh_CN", "ko", "nl", "pt", "ru",
+-      "zh_TW",
++      "ja_JP", "en_US", "fr_FR", "de_DE", "it_IT", "es_ES", "zh_CN", "ko_KR",
++      "nl_NL", "pt_PT", "ru_RU", "zh_TW",
+   };
+   u8 language = 0;
+   Result result = cfguInit();
+diff --git a/runtime/bin/process_ctr.cc b/runtime/bin/process_ctr.cc
+index 11111111111..22222222222 100644
+--- a/runtime/bin/process_ctr.cc
++++ b/runtime/bin/process_ctr.cc
+@@ -8,6 +8,7 @@
+ #include "bin/process.h"
+ 
+ #include <3ds.h>
++#include <atomic>
+ #include <errno.h>  // NOLINT
+ 
+ #include "bin/dartutils.h"
+@@ -24,6 +25,19 @@ int Process::global_exit_code_ = 0;
+ Mutex* Process::global_exit_code_mutex_ = nullptr;
+ Process::ExitHook Process::exit_hook_ = nullptr;
+ 
++namespace {
++std::atomic<int64_t> g_max_rss{0};
++
++int64_t UpdateMaxRss(int64_t current) {
++  int64_t observed = g_max_rss.load(std::memory_order_relaxed);
++  while (current > observed &&
++         !g_max_rss.compare_exchange_weak(observed, current,
++                                          std::memory_order_relaxed)) {
++  }
++  return current > observed ? current : observed;
++}
++}  // namespace
++
+ static const char* const kProcessUnsupported =
+     "Process is not supported on CTR (dart:io)";
+ 
+@@ -81,13 +95,20 @@ intptr_t Process::CurrentProcessId() {
+ }
+ 
+ int64_t Process::CurrentRSS() {
+-  SetCtrUnsupported(CtrArea::kProcess);
+-  return -1;
++  s64 used = 0;
++  Result result = svcGetProcessInfo(&used, CUR_PROCESS_HANDLE, 0x1);
++  if (R_FAILED(result) || used < 0) {
++    errno = EIO;
++    return -1;
++  }
++  UpdateMaxRss(used);
++  return used;
+ }
+ 
+ int64_t Process::MaxRSS() {
+-  SetCtrUnsupported(CtrArea::kProcess);
+-  return -1;
++  int64_t current = CurrentRSS();
++  if (current < 0) return -1;
++  return UpdateMaxRss(current);
+ }
+ 
+ SignalInfo::~SignalInfo() {}
+diff --git a/runtime/bin/unsupported_ctr.h b/runtime/bin/unsupported_ctr.h
+index 11111111111..22222222222 100644
+--- a/runtime/bin/unsupported_ctr.h
++++ b/runtime/bin/unsupported_ctr.h
+@@ -16,7 +16,6 @@ namespace bin {
+ 
+ // dart:io areas that are not yet ported to CTR.
+ enum class CtrArea {
+-  kCrypto,
+   kFile,
+   kFileSystemWatcher,
+   kInternetAddress,
+diff --git a/runtime/bin/utils_ctr.cc b/runtime/bin/utils_ctr.cc
+index 11111111111..22222222222 100644
+--- a/runtime/bin/utils_ctr.cc
++++ b/runtime/bin/utils_ctr.cc
+@@ -18,7 +18,6 @@ namespace dart {
+ namespace bin {
+ 
+ static const char* const kAreaNames[] = {
+-    "Crypto",
+     "File",
+     "FileSystemWatcher",
+     "InternetAddress",
+diff --git a/runtime/vm/os_ctr.cc b/runtime/vm/os_ctr.cc
+index 11111111111..22222222222 100644
+--- a/runtime/vm/os_ctr.cc
++++ b/runtime/vm/os_ctr.cc
+@@ -68,24 +68,28 @@ int64_t OS::GetCurrentMonotonicMicrosForTimeline() {
+   return -1;
+ #endif
+ }
+-bool OS::GetEntropy(uint8_t* buffer, intptr_t length) {
+-  RELEASE_ASSERT(length >= 0);
++extern "C" bool DartCtrGetEntropy(uint8_t* buffer, intptr_t length) {
++  if (length < 0 || (length > 0 && buffer == nullptr)) return false;
+   if (length == 0) return true;
+-  static Mutex mutex;
+-  mutex.Lock();
++  static dart::Mutex mutex;
++  mutex.Lock();
+   Result result = psInit();
+   if (R_SUCCEEDED(result)) {
+     result = PS_GenerateRandomBytes(buffer, length);
+     psExit();
+   }
+   mutex.Unlock();
+   if (R_FAILED(result)) {
+     memset(buffer, 0, length);
+-    PrintErr("CTR entropy service failed: 0x%08x\n",
+-             static_cast<unsigned int>(result));
++    dart::OS::PrintErr("CTR entropy service failed: 0x%08x\n",
++                       static_cast<unsigned int>(result));
+     return false;
+   }
+   return true;
+ }
++bool OS::GetEntropy(uint8_t* buffer, intptr_t length) {
++  RELEASE_ASSERT(length >= 0);
++  return DartCtrGetEntropy(buffer, length);
++}
+ intptr_t OS::ActivationFrameAlignment() {
+   return 8;
+ }

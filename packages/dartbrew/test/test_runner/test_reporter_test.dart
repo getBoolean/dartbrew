@@ -371,4 +371,106 @@ void main() {
     expect(r.out, contains('hello from the test\n'));
     expect(r.code, 0);
   });
+
+  group('expanded, failures-only, silent, and color reporters', () {
+    List<String> mixedStream() {
+      final stream = RecordedStream();
+      final suite = stream.suite('test/a_test.dart');
+      stream.plan(suite, ['passes', 'fails']);
+      final passId = stream.start(suite, 'passes');
+      stream
+        ..printed(passId, 'passing log')
+        ..testDone(passId, 'success');
+      final skipId = stream.start(suite, 'skipped');
+      stream.testDone(skipId, 'success', skipped: true);
+      final failId = stream.start(suite, 'fails');
+      stream
+        ..printed(failId, 'failing log')
+        ..error(failId, 'boom', isFailure: true)
+        ..testDone(failId, 'failure');
+      stream.done();
+      return stream.lines;
+    }
+
+    test('ExpandedRenderer emits skip [S] and error [E] markers', () {
+      final out = StringBuffer();
+      final session = TestSession(
+        ExpandedRenderer(out),
+        elapsed: () => Duration.zero,
+      )..begin(1);
+      session.addOutput(mixedStream().join('\n'));
+      expect(session.finish(), 1);
+      final report = '$out';
+      expect(report, contains('test/a_test.dart: passes'));
+      expect(report, contains('test/a_test.dart: skipped [S]'));
+      expect(report, contains('test/a_test.dart: fails [E]'));
+      expect(report, contains('failing log'));
+    });
+
+    test(
+      'FailuresOnlyRenderer hides passing tests and prints failing ones',
+      () {
+        final out = StringBuffer();
+        final session = TestSession(
+          FailuresOnlyRenderer(out),
+          elapsed: () => Duration.zero,
+        )..begin(1);
+        session.addOutput(mixedStream().join('\n'));
+        expect(session.finish(), 1);
+        final report = '$out';
+        expect(report, isNot(contains('passes')));
+        expect(report, isNot(contains('passing log')));
+        expect(report, isNot(contains('skipped')));
+        expect(report, contains('failing log'));
+        expect(report, contains('test/a_test.dart: fails [E]'));
+        expect(report, endsWith('+1 ~1 -1: Some tests failed.\n'));
+      },
+    );
+
+    test('SilentRenderer emits nothing while keeping accurate exit code', () {
+      final session = TestSession(
+        const SilentRenderer(),
+        elapsed: () => Duration.zero,
+      )..begin(1);
+      session.addOutput(mixedStream().join('\n'));
+      expect(session.finish(), 1);
+    });
+
+    test('color: true emits ANSI color escapes on counts and markers', () {
+      final out = StringBuffer();
+      final session = TestSession(
+        CompactRenderer(out, color: true),
+        elapsed: () => Duration.zero,
+      )..begin(1);
+      session.addOutput(mixedStream().join('\n'));
+      session.finish();
+      final report = '$out';
+      expect(report, contains('\x1B[32m+1\x1B[0m'));
+      expect(report, contains('\x1B[31m[E]\x1B[0m'));
+    });
+
+    test('malformed DARTBREW_TEST marker payloads do not crash renderers and '
+        'TestSession clears pending buffers on testDone', () {
+      for (final renderer in [
+        CompactRenderer(StringBuffer()),
+        ExpandedRenderer(StringBuffer()),
+        FailuresOnlyRenderer(StringBuffer()),
+        const SilentRenderer(),
+        JsonRenderer(StringBuffer(), StringBuffer(), pid: 1),
+      ]) {
+        final session = TestSession(renderer, elapsed: () => Duration.zero)
+          ..begin(1);
+        session.addOutput(
+          'DARTBREW_TEST {"type":"testStart"}\n'
+          'DARTBREW_TEST {"type":"print","suite":"not-a-map","group":1,"test":true}\n',
+        );
+        session.addOutput(mixedStream().join('\n'));
+        expect(session.finish(), 1);
+        for (final record in session.tests.values) {
+          expect(record.pendingErrors, isEmpty);
+          expect(record.pendingPrints, isEmpty);
+        }
+      }
+    });
+  });
 }

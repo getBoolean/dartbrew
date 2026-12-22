@@ -105,6 +105,7 @@ Future<RunResult> runOnDevice({
   required ServerSocket listener,
   RunDeadlines deadlines = const RunDeadlines(),
   void Function(String text)? onOutput,
+  void Function(String text)? onError,
   Stream<List<int>> Function()? input,
   Future<void>? cancelled,
 }) => _DeviceSession(
@@ -113,6 +114,7 @@ Future<RunResult> runOnDevice({
   listener: listener,
   deadlines: deadlines,
   onOutput: onOutput,
+  onError: onError,
   input: input,
 ).run(app, cancelled: cancelled);
 
@@ -136,6 +138,7 @@ final class _DeviceSession {
   final ServerSocket listener;
   final RunDeadlines deadlines;
   final void Function(String text)? onOutput;
+  final void Function(String text)? onError;
   final Stream<List<int>> Function()? input;
 
   final VerdictAccumulator _accumulator;
@@ -158,6 +161,7 @@ final class _DeviceSession {
     required this.listener,
     required this.deadlines,
     this.onOutput,
+    this.onError,
     this.input,
   }) : _accumulator = VerdictAccumulator(identity);
 
@@ -189,8 +193,13 @@ final class _DeviceSession {
 
   void _feed(List<RuntimeLine> lines) {
     for (final line in lines) {
-      final text = _accumulator.add(line);
-      if (text != null) onOutput?.call(text);
+      final record = _accumulator.addRecord(line);
+      if (record == null) continue;
+      if (record.stream == OutputStream.stderr && onError != null) {
+        onError!(record.text);
+      } else {
+        onOutput?.call(record.text);
+      }
     }
   }
 

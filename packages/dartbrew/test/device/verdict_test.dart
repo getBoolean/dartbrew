@@ -275,4 +275,72 @@ void main() {
       expect(exitFor(verdict, StreamEnd.closed).message, 'lost connection');
     });
   });
+
+  group('output streams', () {
+    final identity = vectors.first.identity;
+
+    test(
+      'addRecord separates stdout and stderr while keeping verdict output',
+      () {
+        final accumulator = VerdictAccumulator(runIdentityFrom(identity));
+        final parser = RuntimeLineParser();
+        final lines = [
+          vectors.first.lines.first,
+          line({...record(identity, 'output'), 'text': 'hello out'}),
+          line({
+            ...record(identity, 'output'),
+            'text': 'hello err',
+            'stream': 'stderr',
+          }),
+          line({
+            ...record(identity, 'assert'),
+            'name': 'cleanup',
+            'status': 'pass',
+          }),
+          line({
+            ...record(identity, 'terminal'),
+            'outcome': 'pass',
+            'assertions': 1,
+          }),
+        ];
+        final records = <OutputRecord>[];
+        for (final parsed in parser.feed(
+          utf8.encode('${lines.join('\n')}\n'),
+        )) {
+          final rec = accumulator.addRecord(parsed);
+          if (rec != null) records.add(rec);
+        }
+        expect(records, [
+          (text: 'hello out', stream: OutputStream.stdout),
+          (text: 'hello err', stream: OutputStream.stderr),
+        ]);
+        final verdict = accumulator.finish();
+        expect(verdict.outcome, Outcome.pass);
+        expect(verdict.output, ['hello out', 'hello err']);
+      },
+    );
+
+    test('rejects unknown or non-string stream values', () {
+      for (final bad in ['stdout', 'other', 2]) {
+        final verdict = verdictOf(identity, [
+          journalBytes([
+            vectors.first.lines.first,
+            line({...record(identity, 'output'), 'text': 'bad', 'stream': bad}),
+            line({
+              ...record(identity, 'assert'),
+              'name': 'cleanup',
+              'status': 'pass',
+            }),
+            line({
+              ...record(identity, 'terminal'),
+              'outcome': 'pass',
+              'assertions': 1,
+            }),
+          ]),
+        ]);
+        expect(verdict.outcome, Outcome.incomplete, reason: 'stream=$bad');
+        expect(verdict.reason, 'invalid output stream');
+      }
+    });
+  });
 }

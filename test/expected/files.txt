@@ -18,4 +18,6 @@ random:A1234M6789Z
 sdmc:same:true:/3ds/dartbrew_files_fixture.txt
 uri-base:true
 concurrent:40:true
+create-temp:true
+compression:true:true
 cleanup:false

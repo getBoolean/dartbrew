@@ -121,6 +121,10 @@
     {
       "path": "patches/dart/0029-ctr-platform-stdio.patch",
       "sha256": "9cb83a3f9dfe713b86d5d1f842e251b0ef369fd63bcf12613aa01cdb8d768c17"
+    },
+    {
+      "path": "patches/dart/0030-ctr-crypto-rss-fixes.patch",
+      "sha256": "d6b462ca44ff3ed78896c9ab03fa2daf94b20993cc47ae10f3481576f521e155"
     }
   ],
   "dependencies": {

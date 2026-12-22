@@ -36,13 +36,43 @@ List<Command<int>> passthroughCommands({
 
 String _defaultSdkDirectory() => p.dirname(Platform.resolvedExecutable);
 
-/// Rewrites `help <passthrough command>` to `<command> --help`, so the host
-/// `dart` prints its own help. Returns [arguments] otherwise.
+int _skipLeadingGlobalOptions(List<String> arguments) {
+  var i = 0;
+  while (i < arguments.length) {
+    final arg = arguments[i];
+    if (arg == '--sdk' && i + 1 < arguments.length) {
+      i += 2;
+      continue;
+    }
+    if (arg.startsWith('--sdk=')) {
+      i += 1;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+/// Rewrites `help <passthrough command> [<subcommand...>]` (optionally after
+/// leading root options like `--sdk`) to `<command> [<subcommand...>] --help`,
+/// and `help compile exe` to `help compile`, so help matches official `dart`.
+/// Returns [arguments] otherwise.
 List<String> forwardHelpArguments(List<String> arguments) {
-  if (arguments.length == 2 &&
-      arguments.first == 'help' &&
-      passthroughNames.contains(arguments.last)) {
-    return [arguments.last, '--help'];
+  final start = _skipLeadingGlobalOptions(arguments);
+  if (start + 1 < arguments.length && arguments[start] == 'help') {
+    final target = arguments[start + 1];
+    if (passthroughNames.contains(target)) {
+      return [
+        ...arguments.sublist(0, start),
+        ...arguments.sublist(start + 1),
+        '--help',
+      ];
+    }
+    if (target == 'compile' &&
+        start + 2 == arguments.length - 1 &&
+        arguments[start + 2] == 'exe') {
+      return [...arguments.sublist(0, start), 'help', 'compile'];
+    }
   }
   return arguments;
 }
@@ -50,8 +80,11 @@ List<String> forwardHelpArguments(List<String> arguments) {
 /// A usage message for an invocation no command can handle, such as running
 /// a `.dart` file directly, or null when [arguments] are not such a call.
 String? unsupportedInvocationMessage(List<String> arguments) {
-  if (arguments.isEmpty || arguments.first.startsWith('-')) return null;
-  final file = arguments.first;
+  final start = _skipLeadingGlobalOptions(arguments);
+  if (start >= arguments.length || arguments[start].startsWith('-')) {
+    return null;
+  }
+  final file = arguments[start];
   if (!file.endsWith('.dart')) return null;
   return 'Running "$file" directly is not supported. '
       'Use "dartbrew run $file" instead.';
@@ -73,7 +106,10 @@ class _PassthroughCommand extends Command<int> {
 
   @override
   Future<int> run() async {
-    final sdk = await NativeSdk.load(_sdkDir(), quick: true);
+    final sdk = await NativeSdk.load(
+      globalSdkOption(globalResults) ?? _sdkDir(),
+      quick: true,
+    );
     final process = await _start(sdk.tool('dart'), [
       name,
       ...argResults!.arguments,

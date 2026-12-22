@@ -89,6 +89,25 @@ void main() {
       hasRomfs: true,
     );
     expect(withAssets, contains('.word 1\n.size ctr_program, 36'));
+    final withAsserts = programAssembly(
+      'aot',
+      'app',
+      'a' * 64,
+      'b' * 64,
+      0,
+      enableAsserts: true,
+    );
+    expect(withAsserts, contains('.word 2\n.size ctr_program, 36'));
+    final withBoth = programAssembly(
+      'aot',
+      'app',
+      'a' * 64,
+      'b' * 64,
+      0,
+      hasRomfs: true,
+      enableAsserts: true,
+    );
+    expect(withBoth, contains('.word 3\n.size ctr_program, 36'));
   });
 
   test(
@@ -947,6 +966,204 @@ void main() {
       );
       final long = 'a' * 80;
       expect(fixtureFor(project.root, '$long.dart'), 'a' * 64);
+    });
+  });
+
+  group('Phase 1 CLI parity options', () {
+    test('compile exe builds identically to compile', () async {
+      final sdk = ctrBuildSdk();
+      final project = _project();
+      final out = await _compile(sdk, [
+        'exe',
+        '-o',
+        project.output,
+        project.entry,
+      ]);
+      expect(out, contains('Built '));
+      expect(_stages(project.output), contains('snapshot'));
+    });
+
+    test('--enable-asserts forwards flags to kernel/snapshot, sets program '
+        'flag bit 1, and changes build_id', () async {
+      final sdk = ctrBuildSdk();
+      final project = _project();
+      final outNoAsserts = p.join(project.owner.path, 'out-no-asserts');
+      final outAsserts = p.join(project.owner.path, 'out-asserts');
+      await _compile(sdk, ['-o', outNoAsserts, project.entry]);
+      await _compile(sdk, [
+        '--enable-asserts',
+        '-o',
+        outAsserts,
+        project.entry,
+      ]);
+      expect(sdk.calls('kernel').first, isNot(contains('--enable-asserts')));
+      expect(sdk.calls('kernel').last, contains('--enable-asserts'));
+      expect(sdk.calls('snapshot').first, isNot(contains('--enable_asserts')));
+      expect(sdk.calls('snapshot').last, contains('--enable_asserts'));
+      expect(
+        File(p.join(outAsserts, 'work', 'program.S')).readAsStringSync(),
+        contains('.word 2\n.size ctr_program, 36'),
+      );
+      expect(
+        _json(p.join(outAsserts, 'artifact.json'))['build_id'],
+        isNot(_json(p.join(outNoAsserts, 'artifact.json'))['build_id']),
+      );
+    });
+
+    test(
+      '-p/--packages skips dart pub get and passes explicit file to kernel',
+      () async {
+        final sdk = ctrBuildSdk();
+        final project = _project(pubspec: 'name: app\n');
+        final customPkg = File(p.join(project.owner.path, 'custom_pkg.json'))
+          ..writeAsStringSync('{"configVersion":2,"packages":[]}');
+        await _compile(sdk, [
+          '-p',
+          customPkg.path,
+          '--verbosity',
+          'error',
+          '-o',
+          project.output,
+          project.entry,
+        ]);
+        expect(_stages(project.output), isNot(contains('packages')));
+        final kernelArgs = sdk.calls('kernel').single;
+        expect(
+          kernelArgs,
+          contains('--packages=${customPkg.resolveSymbolicLinksSync()}'),
+        );
+        expect(kernelArgs, contains('--verbosity=error'));
+      },
+    );
+
+    test('--packages rejects missing or symlinked files', () async {
+      final sdk = ctrBuildSdk();
+      final project = _project();
+      final missing = p.join(project.owner.path, 'nope.json');
+      final runner = CommandRunner<int>('dartbrew', '')
+        ..addCommand(
+          CompileCommand(environment: sdk.environment, start: startBuildStub),
+        );
+      await expectLater(
+        runner.run([
+          'compile',
+          '--sdk',
+          sdk.root.path,
+          '--packages',
+          missing,
+          '-o',
+          project.output,
+          project.entry,
+        ]),
+        throwsA(isA<UsageException>()),
+      );
+    });
+
+    test('--force overwrites an existing dartbrew compile output but refuses '
+        'unrelated non-empty directories', () async {
+      final sdk = ctrBuildSdk();
+      final project = _project();
+      await _compile(sdk, ['-o', project.output, project.entry]);
+      await _compile(sdk, ['--force', '-o', project.output, project.entry]);
+      expect(
+        File(p.join(project.output, 'artifact.json')).existsSync(),
+        isTrue,
+      );
+
+      final unrelated = Directory(p.join(project.owner.path, 'unrelated'))
+        ..createSync();
+      File(p.join(unrelated.path, 'important.txt')).writeAsStringSync('keep');
+      final runner = CommandRunner<int>('dartbrew', '')
+        ..addCommand(
+          CompileCommand(environment: sdk.environment, start: startBuildStub),
+        );
+      await expectLater(
+        runner.run([
+          'compile',
+          '--sdk',
+          sdk.root.path,
+          '--force',
+          '-o',
+          unrelated.path,
+          project.entry,
+        ]),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(
+        File(p.join(unrelated.path, 'important.txt')).readAsStringSync(),
+        'keep',
+      );
+
+      // A directory containing only a generic work/ (no commands.json) or an
+      // extra sibling file next to artifact.json is refused.
+      final genericWork = Directory(p.join(project.owner.path, 'generic-work'))
+        ..createSync();
+      Directory(p.join(genericWork.path, 'work')).createSync();
+      await expectLater(
+        runner.run([
+          'compile',
+          '--sdk',
+          sdk.root.path,
+          '--force',
+          '-o',
+          genericWork.path,
+          project.entry,
+        ]),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(Directory(p.join(genericWork.path, 'work')).existsSync(), isTrue);
+
+      File(p.join(project.output, 'extra.txt')).writeAsStringSync('keep');
+      await expectLater(
+        runner.run([
+          'compile',
+          '--sdk',
+          sdk.root.path,
+          '--force',
+          '-o',
+          project.output,
+          project.entry,
+        ]),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(File(p.join(project.output, 'extra.txt')).existsSync(), isTrue);
+      File(p.join(project.output, 'extra.txt')).deleteSync();
+
+      // Invalid --fixture must fail BEFORE deleting the existing output.
+      await expectLater(
+        runner.run([
+          'compile',
+          '--sdk',
+          sdk.root.path,
+          '--force',
+          '--fixture',
+          'bad fixture!',
+          '-o',
+          project.output,
+          project.entry,
+        ]),
+        throwsA(isA<FormatException>()),
+      );
+      expect(
+        File(p.join(project.output, 'artifact.json')).existsSync(),
+        isTrue,
+      );
+
+      // Refuses an ancestor directory containing the SDK.
+      final sdkParent = Directory(p.dirname(sdk.root.path));
+      await expectLater(
+        runner.run([
+          'compile',
+          '--sdk',
+          sdk.root.path,
+          '--force',
+          '-o',
+          sdkParent.path,
+          project.entry,
+        ]),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(sdk.root.existsSync(), isTrue);
     });
   });
 }

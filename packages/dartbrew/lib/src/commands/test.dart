@@ -16,6 +16,8 @@ import '../targets/ctr/pipeline.dart';
 import '../targets/ctr/project_pubspec.dart';
 import '../targets/ctr/test_entrypoint.dart';
 import '../test_runner/reporter.dart';
+import '../test_runner/selection.dart';
+import 'test_config.dart';
 
 /// The exit code of a `test --reporter json` run the user interrupted:
 /// 128 + SIGINT, as shells report a process stopped with Ctrl-C.
@@ -83,7 +85,11 @@ class _TestCommand extends Command<int> {
     this._out,
     this._err,
   ) {
-    addDeviceRunOptions(argParser);
+    addDeviceRunOptions(
+      argParser,
+      defaultEnableAsserts: true,
+      runTimeoutOption: 'run-timeout',
+    );
     argParser
       ..addMultiOption(
         'name',
@@ -101,13 +107,60 @@ class _TestCommand extends Command<int> {
             'than once, a test must contain all of them.',
         splitCommas: false,
       )
+      ..addMultiOption(
+        'tags',
+        abbr: 't',
+        help: 'Run only tests associated with the specified tags.',
+        splitCommas: false,
+      )
+      ..addMultiOption(
+        'exclude-tags',
+        abbr: 'x',
+        help: 'Do not run tests associated with the specified tags.',
+        splitCommas: false,
+      )
+      ..addOption(
+        'timeout',
+        help: 'The default test timeout. For example: 15s, 2x, none.',
+        valueHelp: 'duration',
+      )
+      ..addFlag(
+        'fail-fast',
+        negatable: false,
+        help: 'Stop running tests after the first failure.',
+      )
+      ..addFlag(
+        'run-skipped',
+        negatable: false,
+        help: 'Run skipped tests instead of skipping them.',
+      )
+      ..addFlag(
+        'chain-stack-traces',
+        defaultsTo: true,
+        help: 'Use chained stack traces to provide greater exception details.',
+      )
+      ..addFlag(
+        'color',
+        defaultsTo: null,
+        help: 'Whether to use terminal colors in the test output.',
+      )
+      ..addOption(
+        'test-randomize-ordering-seed',
+        help:
+            'Use the specified seed to randomize the execution order of test '
+            'cases. Pass "random" to pick a random seed.',
+        valueHelp: 'seed',
+      )
       ..addOption(
         'reporter',
         abbr: 'r',
         help: 'How results are shown.',
-        allowed: ['compact', 'json'],
+        allowed: allowedTestReporters,
         allowedHelp: {
           'compact': 'A single line per test, with a summary.',
+          'expanded': 'A separate line for each update.',
+          'failures-only': 'A separate line for failing tests only.',
+          'silent': 'No output; exit code still reflects the test results.',
           'json': 'The machine-readable JSON reporter protocol of dart test.',
         },
         defaultsTo: 'compact',
@@ -126,23 +179,31 @@ class _TestCommand extends Command<int> {
   @override
   Future<int> run() async {
     final args = argResults!;
-    final settings = DeviceRunSettings.parse(args, usage);
-    final names = args.multiOption('name');
-    for (final name in names) {
-      try {
-        RegExp(name);
-      } on FormatException catch (error) {
-        throw UsageException(
-          'Invalid --name pattern "$name": ${error.message}',
-          usage,
-        );
-      }
-    }
+    final settings = DeviceRunSettings.parse(
+      args,
+      usage,
+      globalResults: globalResults,
+      runTimeoutOption: 'run-timeout',
+    );
     final project = settings.project;
-    final files = _selectTests(project, args.rest);
-    if (files.isEmpty) {
+    final yamlConfig = loadDartTestConfig(project);
+    final plan = mergeTestConfiguration(
+      args,
+      yamlConfig,
+      usage,
+      defaultColor:
+          identical(_out, stdout) &&
+          stdout.hasTerminal &&
+          stdout.supportsAnsiEscapes,
+    );
+    for (final notice in plan.notices) {
+      _err.writeln(notice);
+    }
+
+    final suites = selectTestSuites(project, plan.requestedPaths, usage);
+    if (suites.isEmpty) {
       _err.writeln(
-        args.rest.isEmpty
+        plan.requestedPaths.isEmpty
             ? 'No test files were found in ${p.join(project, 'test')}.'
             : 'No test files were found at the given paths.',
       );
@@ -153,10 +214,15 @@ class _TestCommand extends Command<int> {
       _err.writeln(warning);
     }
 
-    final json = args.option('reporter') == 'json';
-    final session = TestSession(
-      json ? JsonRenderer(_out, _err, pid: pid) : CompactRenderer(_out),
-    )..begin(files.length);
+    final json = plan.reporter == 'json';
+    final renderer = switch (plan.reporter) {
+      'json' => JsonRenderer(_out, _err, pid: pid),
+      'expanded' => ExpandedRenderer(_out, color: plan.color),
+      'failures-only' => FailuresOnlyRenderer(_out, color: plan.color),
+      'silent' => const SilentRenderer(),
+      _ => CompactRenderer(_out, color: plan.color),
+    };
+    final session = TestSession(renderer)..begin(suites.length);
     final buildProcesses = json && _interrupts != null
         ? BuildProcesses(_start)
         : null;
@@ -174,9 +240,8 @@ class _TestCommand extends Command<int> {
       return await _runTests(
         settings,
         session,
-        files,
-        names: names,
-        plainNames: args.multiOption('plain-name'),
+        suites,
+        baseConfig: plan.entrypointConfig,
         buildProcesses: buildProcesses,
       );
     } finally {
@@ -186,28 +251,37 @@ class _TestCommand extends Command<int> {
     }
   }
 
-  /// Builds and runs [files] on the device, reporting to [session], and
-  /// returns the exit code. A file that fails to compile on its own is
+  /// Builds and runs [selected] suites on the device, reporting to [session],
+  /// and returns the exit code. A file that fails to compile on its own is
   /// reported as a load error and the rest run without it.
   Future<int> _runTests(
     DeviceRunSettings settings,
     TestSession session,
-    List<String> selected, {
-    required List<String> names,
-    required List<String> plainNames,
+    List<SelectedTestSuite> selected, {
+    required TestEntrypointConfig baseConfig,
     required BuildProcesses? buildProcesses,
   }) async {
     final project = settings.project;
-    var files = selected;
+    var suites = selected;
     DeviceRun run;
     var checked = false;
     while (true) {
       final entry = writeTestEntrypoint(
         project: project,
-        testFiles: files,
-        names: names,
-        plainNames: plainNames,
-        firstId: session.nextId,
+        testFiles: [for (final suite in suites) suite.file],
+        config: TestEntrypointConfig(
+          names: baseConfig.names,
+          plainNames: baseConfig.plainNames,
+          tags: baseConfig.tags,
+          excludeTags: baseConfig.excludeTags,
+          timeout: baseConfig.timeout,
+          failFast: baseConfig.failFast,
+          runSkipped: baseConfig.runSkipped,
+          chainStackTraces: baseConfig.chainStackTraces,
+          randomizeOrderingSeed: baseConfig.randomizeOrderingSeed,
+          suiteFilters: [for (final suite in suites) suite.filter],
+          firstId: session.nextId,
+        ),
       );
       try {
         run = await _runner(
@@ -215,6 +289,7 @@ class _TestCommand extends Command<int> {
           entry: entry.path,
           fixture: _fixture(project, entry.path),
           onOutput: session.addOutput,
+          onError: session.addOutput,
           err: _err,
           buildDirectory: 'test',
           buildProcesses: buildProcesses,
@@ -226,9 +301,10 @@ class _TestCommand extends Command<int> {
       } on StageFailure catch (error) {
         if (checked || error.stage != 'kernel') rethrow;
         checked = true;
+        final uniqueFiles = {for (final suite in suites) suite.file}.toList();
         final failures = await BuildProcesses.scoped(
           _start,
-          (scope) => _findLoadErrors(settings, files, scope.start),
+          (scope) => _findLoadErrors(settings, uniqueFiles, scope.start),
           parent: buildProcesses,
         );
         if (failures.isEmpty) rethrow;
@@ -236,11 +312,11 @@ class _TestCommand extends Command<int> {
           (file, message) =>
               session.loadError(_suitePath(project, file), message),
         );
-        files = [
-          for (final file in files)
-            if (!failures.containsKey(file)) file,
+        suites = [
+          for (final suite in suites)
+            if (!failures.containsKey(suite.file)) suite,
         ];
-        if (files.isEmpty) return session.finish();
+        if (suites.isEmpty) return session.finish();
       }
     }
     final result = run.result;
@@ -254,80 +330,6 @@ class _TestCommand extends Command<int> {
     );
     // A program that ended with exit(n), n != 0, makes the command exit n.
     return code != 0 && exited != null && exited != 0 ? result.exit.code : code;
-  }
-
-  /// The test files to run: `*_test.dart` under `test/` or under each
-  /// directory in [paths], and each file in [paths] as given. Relative
-  /// paths are resolved against [project]; every file must be inside it and
-  /// symbolic links are rejected.
-  List<String> _selectTests(String project, List<String> paths) {
-    final selected = <String>{};
-    void verifyNoSymlinkPrefix(String full) {
-      if (p.equals(project, full)) return;
-      final segments = p.split(p.relative(full, from: project));
-      var current = project;
-      for (final segment in segments) {
-        current = p.join(current, segment);
-        if (FileSystemEntity.typeSync(current, followLinks: false) ==
-            FileSystemEntityType.link) {
-          throw UsageException(
-            'Test paths must not contain symbolic links: $current',
-            usage,
-          );
-        }
-      }
-    }
-
-    void addDirectory(Directory directory) {
-      for (final entity in directory.listSync(followLinks: false)) {
-        final type = FileSystemEntity.typeSync(entity.path, followLinks: false);
-        if (entity is Link || type == FileSystemEntityType.link) {
-          throw UsageException(
-            'Test paths must not contain symbolic links: ${entity.path}',
-            usage,
-          );
-        }
-        if (type == FileSystemEntityType.directory) {
-          addDirectory(Directory(entity.path));
-        } else if (type == FileSystemEntityType.file &&
-            entity.path.endsWith('_test.dart')) {
-          selected.add(p.normalize(entity.absolute.path));
-        }
-      }
-    }
-
-    if (paths.isEmpty) {
-      final testRoot = p.join(project, 'test');
-      final rootType = FileSystemEntity.typeSync(testRoot, followLinks: false);
-      if (rootType == FileSystemEntityType.link) {
-        throw UsageException(
-          'Test paths must not contain symbolic links: $testRoot',
-          usage,
-        );
-      }
-      if (rootType == FileSystemEntityType.directory) {
-        addDirectory(Directory(testRoot));
-      }
-    }
-    for (final path in paths) {
-      final full = p.normalize(p.absolute(project, path));
-      if (!p.isWithin(project, full) && !p.equals(project, full)) {
-        throw UsageException(
-          'Test paths must be inside the project directory: $path',
-          usage,
-        );
-      }
-      verifyNoSymlinkPrefix(full);
-      final type = FileSystemEntity.typeSync(full, followLinks: false);
-      if (type == FileSystemEntityType.directory) {
-        addDirectory(Directory(full));
-      } else if (type == FileSystemEntityType.file) {
-        selected.add(full);
-      } else {
-        throw UsageException('No file or directory at $path.', usage);
-      }
-    }
-    return selected.toList()..sort();
   }
 
   /// Compiles each of [files] to kernel on its own with the target's kernel
@@ -352,11 +354,13 @@ class _TestCommand extends Command<int> {
     final work = Directory(workPath);
     if (work.existsSync()) work.deleteSync(recursive: true);
     work.createSync(recursive: true);
+    final explicitPackages = settings.buildOptions.packagesPath;
     final packages = File(
-      ensureSafeProjectPath(settings.project, const [
-        '.dart_tool',
-        'package_config.json',
-      ], expectFile: true),
+      explicitPackages ??
+          ensureSafeProjectPath(settings.project, const [
+            '.dart_tool',
+            'package_config.json',
+          ], expectFile: true),
     );
     final runner = SdkStageRunner(sdk, work, start: start);
     final failures = <String, String>{};
@@ -371,7 +375,9 @@ class _TestCommand extends Command<int> {
             packageConfig: packages,
             output: p.join(work.path, '$stage.dill'),
             entry: files[i],
-            defines: settings.defines,
+            defines: settings.buildOptions.defines,
+            enableAsserts: settings.buildOptions.enableAsserts,
+            verbosity: settings.buildOptions.verbosity,
           ),
           stage,
         );

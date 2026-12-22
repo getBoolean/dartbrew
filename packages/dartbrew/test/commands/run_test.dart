@@ -610,4 +610,180 @@ void main() {
     expect(r.err, contains('Encoded program arguments'));
     expect(Directory(r.output).existsSync(), isFalse);
   });
+
+  test(
+    'routes stderr output records to err while stdout stays on out',
+    () async {
+      final console = await _console((app) async {
+        app
+          ..begin()
+          ..output('stdout line')
+          ..output('stderr line', stream: 'stderr')
+          ..cleanup('pass')
+          ..terminal('pass');
+        await app.close();
+      });
+      final r = await _run(_loopbackClient(port: console.port), [
+        '-d',
+        '127.0.0.1',
+      ]);
+      expect(r.code, 0, reason: r.err);
+      expect(r.out, 'stdout line\n');
+      expect(r.err, contains('stderr line\n'));
+    },
+  );
+
+  test(
+    'default target prefers bin/<pubspec_name>.dart over bin/main.dart',
+    () async {
+      final console = await _console(_passing);
+      final root = _project();
+      final named = File(p.join(root, 'bin', 'hello.dart'))
+        ..writeAsStringSync('void main() => print("named");');
+      final r = await _run(_loopbackClient(port: console.port), [
+        '-d',
+        '127.0.0.1',
+      ], project: root);
+      expect(r.code, 0, reason: r.err);
+      final commands =
+          jsonDecode(
+                File(p.join(r.output, 'work/commands.json')).readAsStringSync(),
+              )
+              as List;
+      final kernel =
+          commands.singleWhere((c) => (c as Map)['stage'] == 'kernel') as Map;
+      expect(kernel['arguments'], contains(named.resolveSymbolicLinksSync()));
+    },
+  );
+
+  test(
+    ':<executable> and <package>:<executable> targets resolve cleanly',
+    () async {
+      final root = _project();
+      final tool = File(p.join(root, 'bin', 'tool.dart'))
+        ..writeAsStringSync('void main() {}');
+      final depRoot = Directory.systemTemp.createTempSync('dartbrew-dep-');
+      addTearDown(() => depRoot.deleteSync(recursive: true));
+      final depBin = File(p.join(depRoot.path, 'bin', 'helper.dart'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('void main() {}');
+      final pkgConfig = File(p.join(depRoot.path, 'custom_package_config.json'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync(
+          jsonEncode({
+            'configVersion': 2,
+            'packages': [
+              {
+                'name': 'my_dep',
+                'rootUri': depRoot.uri.toString(),
+                'packageUri': 'lib/',
+              },
+            ],
+          }),
+        );
+
+      final console1 = await _console(_passing);
+      final r1 = await _run(_loopbackClient(port: console1.port), [
+        '-d',
+        '127.0.0.1',
+        ':tool',
+        'arg1',
+      ], project: root);
+      expect(r1.code, 0, reason: r1.err);
+      final commands1 =
+          jsonDecode(
+                File(
+                  p.join(r1.output, 'work/commands.json'),
+                ).readAsStringSync(),
+              )
+              as List;
+      final kernel1 =
+          commands1.singleWhere((c) => (c as Map)['stage'] == 'kernel') as Map;
+      expect(kernel1['arguments'], contains(tool.resolveSymbolicLinksSync()));
+
+      final console2 = await _console(_passing);
+      final r2 = await _run(_loopbackClient(port: console2.port), [
+        '-d',
+        '127.0.0.1',
+        '-p',
+        pkgConfig.path,
+        '--enable-asserts',
+        '--verbosity',
+        'warning',
+        'my_dep:helper',
+      ], project: root);
+      expect(r2.code, 0, reason: r2.err);
+      final commands2 =
+          jsonDecode(
+                File(
+                  p.join(r2.output, 'work/commands.json'),
+                ).readAsStringSync(),
+              )
+              as List;
+      final kernel2 =
+          commands2.singleWhere((c) => (c as Map)['stage'] == 'kernel') as Map;
+      expect(kernel2['arguments'], contains(depBin.resolveSymbolicLinksSync()));
+      expect(kernel2['arguments'], contains('--enable-asserts'));
+      expect(kernel2['arguments'], contains('--verbosity=warning'));
+
+      // Missing executable throws UsageException (not FileSystemException).
+      final console3 = await _console(_passing);
+      await expectLater(
+        _run(_loopbackClient(port: console3.port), [
+          '-d',
+          '127.0.0.1',
+          '-p',
+          pkgConfig.path,
+          'my_dep:missing_exec',
+        ], project: root),
+        throwsA(isA<UsageException>()),
+      );
+
+      // Unsafe rootUri (UNC/remote host, scheme-relative, query/fragment) is
+      // rejected with FormatException before touching the filesystem.
+      for (final badUri in [
+        'file://attacker.example/share/pkg',
+        '//attacker.example/share/pkg',
+        'file:///tmp/pkg?x=1',
+        'file:///tmp/pkg#frag',
+        'https://attacker.example/pkg',
+      ]) {
+        final badConfig = File(p.join(depRoot.path, 'bad_config.json'))
+          ..writeAsStringSync(
+            jsonEncode({
+              'configVersion': 2,
+              'packages': [
+                {'name': 'evil', 'rootUri': badUri, 'packageUri': 'lib/'},
+              ],
+            }),
+          );
+        final consoleBad = await _console(_passing);
+        await expectLater(
+          _run(_loopbackClient(port: consoleBad.port), [
+            '-d',
+            '127.0.0.1',
+            '-p',
+            badConfig.path,
+            'evil:run',
+          ], project: root),
+          throwsA(isA<FormatException>()),
+          reason: 'badUri=$badUri',
+        );
+      }
+    },
+  );
+
+  test(
+    'relative file target resolves inside explicit --project-directory',
+    () async {
+      final console = await _console(_passing);
+      final root = _project();
+      final r = await _run(_loopbackClient(port: console.port), [
+        '-d',
+        '127.0.0.1',
+        'bin/main.dart',
+      ], project: root);
+      expect(r.code, 0, reason: r.err);
+    },
+  );
 }

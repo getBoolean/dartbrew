@@ -4,6 +4,12 @@ import 'stream.dart';
 /// What the app reported about a run.
 enum Outcome { pass, fail, incomplete }
 
+/// Which standard output stream produced an `output` record.
+enum OutputStream { stdout, stderr }
+
+/// An accepted output record from a running app.
+typedef OutputRecord = ({String text, OutputStream stream});
+
 /// What the host saw of the app besides its records.
 enum Observation { crash, timeout }
 
@@ -63,7 +69,11 @@ final class VerdictAccumulator {
 
   /// Feeds one record and returns its text if it is an accepted output
   /// record, so the caller can print it at once.
-  String? add(RuntimeLine line) {
+  String? add(RuntimeLine line) => addRecord(line)?.text;
+
+  /// Feeds one record and returns its text and stream if it is an accepted
+  /// output record.
+  OutputRecord? addRecord(RuntimeLine line) {
     if (_error != null) return null;
     try {
       return _add(line);
@@ -73,7 +83,7 @@ final class VerdictAccumulator {
     }
   }
 
-  String? _add(RuntimeLine line) {
+  OutputRecord? _add(RuntimeLine line) {
     if (line is! RuntimeRecord) {
       if (_active) throw const _Violation('malformed current-run record');
       return null;
@@ -96,9 +106,14 @@ final class VerdictAccumulator {
     } else if (!_active) {
       throw const _Violation('record before begin');
     } else if (event == 'output' && record['text'] is String) {
+      final stream = switch (record['stream']) {
+        null => OutputStream.stdout,
+        'stderr' => OutputStream.stderr,
+        _ => throw const _Violation('invalid output stream'),
+      };
       final text = record['text'] as String;
       _output.add(text);
-      return text;
+      return (text: text, stream: stream);
     } else if (event == 'assert') {
       final status = record['status'];
       if (_cleanup != null ||

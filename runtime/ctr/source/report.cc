@@ -5,10 +5,36 @@ namespace ctr {
 static std::string Quote(std::string_view text) {
   std::string out = "\"";
   const char* hex = "0123456789abcdef";
-  for (unsigned char c : text) {
-    if (c == '"' || c == '\\') { out += '\\'; out += c; }
-    else if (c < 32) { out += "\\u00"; out += hex[c >> 4]; out += hex[c & 15]; }
-    else out += c;
+  size_t i = 0;
+  while (i < text.size()) {
+    unsigned char c = static_cast<unsigned char>(text[i]);
+    if (c < 0x80) {
+      if (c == '"' || c == '\\') { out += '\\'; out += static_cast<char>(c); }
+      else if (c < 32) { out += "\\u00"; out += hex[c >> 4]; out += hex[c & 15]; }
+      else out += static_cast<char>(c);
+      ++i;
+      continue;
+    }
+    size_t len = 0;
+    uint32_t cp = 0;
+    uint32_t min_cp = 0;
+    if ((c & 0xE0) == 0xC0) { len = 2; cp = c & 0x1F; min_cp = 0x80; }
+    else if ((c & 0xF0) == 0xE0) { len = 3; cp = c & 0x0F; min_cp = 0x800; }
+    else if ((c & 0xF8) == 0xF0) { len = 4; cp = c & 0x07; min_cp = 0x10000; }
+    bool valid = len > 0 && i + len <= text.size();
+    for (size_t j = 1; valid && j < len; ++j) {
+      unsigned char b = static_cast<unsigned char>(text[i + j]);
+      if ((b & 0xC0) != 0x80) valid = false;
+      else cp = (cp << 6) | (b & 0x3F);
+    }
+    if (valid && cp >= min_cp && cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF)) {
+      out.append(text.data() + i, len);
+      i += len;
+    } else {
+      // Replace invalid UTF-8 byte with U+FFFD so JSON stays valid UTF-8.
+      out.append("\xEF\xBF\xBD", 3);
+      ++i;
+    }
   }
   return out + '"';
 }
@@ -380,9 +406,13 @@ static size_t WholeCharacters(std::string_view text) {
   }
   return text.size();
 }
-void Report::OutputRecordLocked(std::string_view text, bool continues) {
-  EmitLocked("{\"event\":\"output\",\"run_id\":" + Quote(run_) + ",\"text\":" + Quote(text) +
-             (continues ? ",\"continues\":true}" : "}"));
+void Report::OutputRecordLocked(std::string_view text, bool continues,
+                                bool is_stderr) {
+  std::string record =
+      "{\"event\":\"output\",\"run_id\":" + Quote(run_) + ",\"text\":" + Quote(text);
+  if (is_stderr) record += ",\"stream\":\"stderr\"";
+  record += continues ? ",\"continues\":true}" : "}";
+  EmitLocked(record);
 }
 void Report::OutputLocked(std::string_view text) {
   while (text.size() > kOutputChunk) {
@@ -399,7 +429,7 @@ void Report::ContinueLocked(int stream) {
   EndContinuationLocked(stream);
   std::string& line = stdio_[stream];
   const size_t cut = WholeCharacters(line);
-  OutputRecordLocked(std::string_view(line).substr(0, cut), true);
+  OutputRecordLocked(std::string_view(line).substr(0, cut), true, stream == 1);
   line.erase(0, cut);
   continued_ = stream;
 }
@@ -407,16 +437,18 @@ void Report::ContinueLocked(int stream) {
 // other record comes between a continued record and its continuation.
 void Report::EndContinuationLocked(int stream) {
   if (continued_ < 0 || continued_ == stream) return;
-  std::string& line = stdio_[continued_];
+  const int open = continued_;
+  std::string& line = stdio_[open];
   continued_ = -1;
-  OutputRecordLocked(line, false);
+  OutputRecordLocked(line, false, open == 1);
   line.clear();
 }
 void Report::FlushStdioLocked() {
   EndContinuationLocked(-1);
-  for (std::string& line : stdio_) {
+  for (int stream = 0; stream < 2; ++stream) {
+    std::string& line = stdio_[stream];
     if (line.empty()) continue;
-    OutputRecordLocked(line, false);
+    OutputRecordLocked(line, false, stream == 1);
     line.clear();
   }
 }
@@ -447,7 +479,7 @@ void Report::Stdio(int fd, const char* data, size_t size) {
     }
     if (!newline) break;
     EndContinuationLocked(stream);
-    OutputRecordLocked(line, false);
+    OutputRecordLocked(line, false, stream == 1);
     line.clear();
     continued_ = -1;
     ++data;

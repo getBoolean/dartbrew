@@ -43,13 +43,18 @@ const begin = <String, Object?>{
 String line(Map<String, Object?> record) =>
     '${RuntimeLineParser.prefix}${jsonEncode(record)}';
 
-String output(String text, {String run = runId, bool continues = false}) =>
-    line({
-      'event': 'output',
-      'run_id': run,
-      'text': text,
-      if (continues) 'continues': true,
-    });
+String output(
+  String text, {
+  String run = runId,
+  bool continues = false,
+  String? stream,
+}) => line({
+  'event': 'output',
+  'run_id': run,
+  'text': text,
+  if (continues) 'continues': true,
+  'stream': ?stream,
+});
 
 List<RuntimeLine> parse(List<String> lines) {
   final parser = RuntimeLineParser();
@@ -177,6 +182,29 @@ void main() {
         // Foreign continuation was never buffered, so the final chunk is not
         // concatenated with the dropped fragment.
         expect(texts(lines), ['b' * 1024]);
+      },
+    );
+
+    test(
+      'stderr continuations preserve stream and never merge with stdout',
+      () {
+        final joined = parse([
+          output('err-', continues: true, stream: 'stderr'),
+          output('tail', stream: 'stderr'),
+        ]);
+        expect(joined, hasLength(1));
+        final record = joined.single as RuntimeRecord;
+        expect(record.fields['text'], 'err-tail');
+        expect(record.fields['stream'], 'stderr');
+
+        final mismatched = parse([
+          output('lost-out', continues: true),
+          output('kept-err', stream: 'stderr'),
+        ]);
+        expect(mismatched, hasLength(1));
+        final kept = mismatched.single as RuntimeRecord;
+        expect(kept.fields['text'], 'kept-err');
+        expect(kept.fields['stream'], 'stderr');
       },
     );
   });

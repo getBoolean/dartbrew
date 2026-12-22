@@ -80,5 +80,11 @@ void main() {
       isNull,
     );
     expect(classifyUnsupported('#0      _ProcessUtils._exit'), isNull);
+    expect(
+      classifyUnsupported(
+        'OSError: EIO\n#0      ProcessInfo_CurrentRSS (dart:io)',
+      ),
+      isNull,
+    );
   });
 }

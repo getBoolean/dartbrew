@@ -56,7 +56,8 @@ final class FakeLauncher {
       key: upload.identity(key),
   });
 
-  void output(String text) => record({'event': 'output', 'text': text});
+  void output(String text, {String? stream}) =>
+      record({'event': 'output', 'text': text, 'stream': ?stream});
 
   void cleanup(String status) =>
       record({'event': 'assert', 'name': 'cleanup', 'status': status});

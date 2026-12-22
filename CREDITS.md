@@ -26,10 +26,12 @@ toolchain, patch and dependency pins are in `toolchain/versions.json`.
   dependency synchronization, build generation and host compiler tools used by
   the SDK build. Their own source/distribution notices remain applicable.
 - **Dart package contributors:** the `dartbrew` executable includes `args`
-  (argument parsing), `path` (host paths), `crypto` (hashing), `ffi` (host
-  system calls), `image` (decoding and scaling app icons), `yaml` (reading
-  `pubspec.yaml`) and the packages these depend on: `archive`, `posix`, `meta`,
-  `collection`, `source_span`, `string_scanner`, `term_glyph` and `typed_data`.
+  (argument parsing), `boolean_selector` (test tag selector parsing), `path`
+  (host paths), `crypto` (hashing), `ffi` (host system calls), `image`
+  (decoding and scaling app icons), `yaml` (reading `pubspec.yaml` and
+  `dart_test.yaml`) and the packages these depend on: `archive`, `posix`,
+  `meta`, `collection`, `source_span`, `string_scanner`, `term_glyph` and
+  `typed_data`.
   Versions are locked in `packages/dartbrew/pubspec.lock`, and each package's
   notice is bundled under `release/licenses/`. `test` and `lints` are
   development dependencies. Host-side FFI reserves output directories

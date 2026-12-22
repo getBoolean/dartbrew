@@ -11,6 +11,7 @@ import '../../process/process.dart';
 import '../../process/stage_runner.dart';
 import '../../sdk/devkitpro.dart';
 import '../../sdk/sdk.dart';
+import 'build_options.dart';
 import 'link_template.dart';
 import 'native_build.dart';
 import 'native_elf.dart';
@@ -41,7 +42,7 @@ String fixtureFor(String project, String entry) {
 
 /// The kernel compiler arguments that compile [entry] to [output] for
 /// [mode], resolving packages with [packageConfig] when it exists and
-/// forwarding compile-time [defines].
+/// forwarding compile-time [defines], [enableAsserts], and [verbosity].
 List<String> kernelArguments(
   NativeSdk sdk, {
   required BuildMode mode,
@@ -49,8 +50,12 @@ List<String> kernelArguments(
   required String output,
   required String entry,
   Map<String, String> defines = const {},
+  bool enableAsserts = false,
+  String? verbosity,
 }) => [
   if (mode == BuildMode.aot) '--aot',
+  if (enableAsserts) '--enable-asserts',
+  if (verbosity != null) '--verbosity=$verbosity',
   '--platform=${sdk.asset(sdk.manifest.runtime.platform)}',
   if (packageConfig.existsSync()) '--packages=${packageConfig.path}',
   for (final MapEntry(:key, :value) in defines.entries) '-D$key=$value',
@@ -68,7 +73,7 @@ final class CtrBuildRequest {
   final Directory work;
   final File application;
   final bool offline;
-  final Map<String, String> defines;
+  final BuildOptions buildOptions;
   final ProcessStarter start;
   final StringSink? warnings;
   final Map<String, String>? environment;
@@ -83,7 +88,7 @@ final class CtrBuildRequest {
     required this.work,
     required this.application,
     this.offline = false,
-    this.defines = const {},
+    this.buildOptions = const BuildOptions(),
     this.start = startProcess,
     this.warnings,
     this.environment,
@@ -140,10 +145,12 @@ String programAssembly(
   String buildId,
   int kernelSize, {
   bool hasRomfs = false,
+  bool enableAsserts = false,
 }) {
   final payload = mode == 'aot'
       ? '_kDartSnapshotData, _kDartSnapshotText, 0, 0'
       : '0, 0, ctr_kernel, $kernelSize';
+  final flags = (hasRomfs ? 1 : 0) | (enableAsserts ? 2 : 0);
   final values = {
     'ctr_fixture': fixture,
     'ctr_mode': mode,
@@ -157,7 +164,7 @@ String programAssembly(
 ctr_program:
 .word $payload
 .word ctr_fixture, ctr_mode, ctr_compatibility, ctr_build_id
-.word ${hasRomfs ? 1 : 0}
+.word $flags
 .size ctr_program, 36
 ${values.entries.map((e) => '${e.key}:\n.asciz ${jsonEncode(e.value)}').join('\n')}
 .section .note.GNU-stack,"",%progbits
@@ -194,9 +201,13 @@ Future<CtrBuild> buildCtrApplication(
   final romfs = assets == null ? null : encodeRomfs(assets);
   final romfsHash = romfs == null ? null : sha256.convert(romfs).toString();
 
-  validateSafePubProject(project);
+  final buildOptions = request.buildOptions;
+  final explicitPackages = buildOptions.packagesPath;
+  if (explicitPackages == null) {
+    validateSafePubProject(project);
+  }
   final packageConfig = File(
-    p.join(project, '.dart_tool', 'package_config.json'),
+    explicitPackages ?? p.join(project, '.dart_tool', 'package_config.json'),
   );
 
   final run = SdkStageRunner(sdk, work, start: processes.start);
@@ -207,11 +218,12 @@ Future<CtrBuild> buildCtrApplication(
   final advice = devkitPro.mismatchAdvice(sdk.manifest.runtime.devkitPro);
   final aot = mode == BuildMode.aot;
 
-  if (FileSystemEntity.typeSync(
-        p.join(project, 'pubspec.yaml'),
-        followLinks: false,
-      ) ==
-      FileSystemEntityType.file) {
+  if (explicitPackages == null &&
+      FileSystemEntity.typeSync(
+            p.join(project, 'pubspec.yaml'),
+            followLinks: false,
+          ) ==
+          FileSystemEntityType.file) {
     await run(
       'dart',
       ['pub', 'get', if (request.offline) '--offline'],
@@ -228,7 +240,9 @@ Future<CtrBuild> buildCtrApplication(
       packageConfig: packageConfig,
       output: kernel,
       entry: entry,
-      defines: request.defines,
+      defines: buildOptions.defines,
+      enableAsserts: buildOptions.enableAsserts,
+      verbosity: buildOptions.verbosity,
     ),
     'kernel',
   );
@@ -236,6 +250,7 @@ Future<CtrBuild> buildCtrApplication(
   if (aot) {
     await run('snapshot', [
       '--snapshot_kind=app-aot-assembly',
+      if (buildOptions.enableAsserts) '--enable_asserts',
       '--assembly=${assembly.path}',
       kernel,
     ], 'snapshot');
@@ -256,7 +271,14 @@ Future<CtrBuild> buildCtrApplication(
   final buildId = sha256
       .convert(
         utf8.encode(
-          jsonEncode([sdkHash, mode.name, fixture, payloadHash, ?romfsHash]),
+          jsonEncode([
+            sdkHash,
+            mode.name,
+            fixture,
+            payloadHash,
+            ?romfsHash,
+            if (buildOptions.enableAsserts) 'asserts',
+          ]),
         ),
       )
       .toString();
@@ -269,6 +291,7 @@ Future<CtrBuild> buildCtrApplication(
         buildId,
         File(kernel).lengthSync(),
         hasRomfs: romfs != null,
+        enableAsserts: buildOptions.enableAsserts,
       ),
     );
   for (final source in [assembly, program]) {
