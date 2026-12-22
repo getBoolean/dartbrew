@@ -4,7 +4,6 @@ import 'dart:io';
 
 import 'package:args/args.dart';
 import 'package:args/command_runner.dart';
-import 'package:path/path.dart' as p;
 
 import '../device/device.dart';
 import '../device/device_runner.dart';
@@ -13,6 +12,7 @@ import '../errors.dart';
 import '../process/process.dart';
 import '../targets/ctr/azahar.dart';
 import '../targets/ctr/netloader.dart';
+import 'run_target.dart';
 
 export '../device/device_runner.dart'
     show
@@ -25,8 +25,9 @@ export '../device/device_runner.dart'
 /// The `run` command, ready for `CommandRunner.addCommand`.
 ///
 /// See [DeviceRunner] for [start], [transport], [listenAddress],
-/// [deadlines], [settle], [azaharHost] and [input]. Program output and the
-/// `--verdict` JSON go to [out]; prompts and messages go to [err].
+/// [deadlines], [settle], [azaharHost] and [input]. Program stdout and the
+/// `--verdict` JSON go to [out]; program stderr, prompts and messages go to
+/// [err].
 Command<int> runCommand({
   Map<String, String>? environment,
   ProcessStarter start = startProcess,
@@ -80,36 +81,38 @@ class _RunCommand extends Command<int> {
 
   @override
   String get invocation =>
-      'dartbrew run [arguments] [<entry.dart> [<program-args...>]]';
+      'dartbrew run [arguments] [<entry.dart> | <package>[:<executable>] [<program-args...>]]';
 
   @override
   Future<int> run() async {
     final args = argResults!;
-    final settings = DeviceRunSettings.parse(args, usage);
-    final path = args.rest.isEmpty
-        ? p.join(settings.project, 'bin', 'main.dart')
-        : args.rest.first;
-    final appArguments = args.rest.length > 1
-        ? args.rest.sublist(1)
-        : const <String>[];
-    if (!File(path).existsSync()) {
-      throw UsageException('No entrypoint at $path.', usage);
-    }
-    final entry = File(path).resolveSymbolicLinksSync();
-    if (!p.isWithin(settings.project, entry)) {
-      throw UsageException(
-        'The entrypoint must be inside the project directory.',
-        usage,
-      );
-    }
+    final parsedSettings = DeviceRunSettings.parse(
+      args,
+      usage,
+      globalResults: globalResults,
+    );
+    final (:target, :appArguments) = parseRunTarget(args.rest, usage);
+    final resolved = await resolveRunTarget(
+      target: target,
+      project: parsedSettings.project,
+      explicitProjectDirectory: args.option('project-directory') != null,
+      explicitPackagesPath: parsedSettings.buildOptions.packagesPath,
+      offline: parsedSettings.offline,
+      sdkPath: parsedSettings.sdkPath,
+      start: _runner.start,
+      usage: usage,
+    );
+    final settings = parsedSettings.withProject(resolved.project);
 
     final DeviceRun run;
     try {
       run = await _runner(
         settings,
-        entry: entry,
+        entry: resolved.entry,
+        fixture: resolved.fixture,
         appArguments: appArguments,
         onOutput: _out.writeln,
+        onError: _err.writeln,
         err: _err,
       );
     } on DartbrewException catch (error) {

@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:dartbrew/src/targets/ctr/test_entrypoint.dart';
 import 'package:dartbrew/src/test_runner/reporter.dart';
+import 'package:dartbrew/src/test_runner/selection.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
@@ -64,9 +65,11 @@ void main() {
         p.join(project, 'test', 'a_test.dart'),
         p.join(project, 'test', 'nested', 'b_test.dart'),
       ],
-      names: ['parse'],
-      plainNames: [r'a $b'],
-      firstId: 3,
+      config: const TestEntrypointConfig(
+        names: ['parse'],
+        plainNames: [r'a $b'],
+        firstId: 3,
+      ),
     );
 
     expect(
@@ -235,8 +238,10 @@ void main() {
       writeTestEntrypoint(
         project: project,
         testFiles: files(),
-        names: ['parse'],
-        plainNames: ['an int'],
+        config: const TestEntrypointConfig(
+          names: ['parse'],
+          plainNames: ['an int'],
+        ),
       );
       final r = await runOnHost();
 
@@ -245,6 +250,135 @@ void main() {
       expect(r.report, isNot(contains('adds')));
       expect(r.report, isNot(contains('fails')));
       expect(r.report, endsWith('+1: All tests passed!\n'));
+    });
+
+    test('tags, fail-fast (with tearDownAll), run-skipped, timeout, seed, '
+        'and per-suite filters execute and analyze cleanly', () async {
+      if (project.isEmpty) return markTestSkipped(_noCache);
+      _write(project, 'test/parity_test.dart', '''
+import 'package:test/test.dart';
+
+void main() {
+  group('lifecycle', () {
+    tearDownAll(() {
+      print('TEARDOWN_ALL_RAN');
+    });
+    test('first fails', () {
+      expect(1, 2);
+    }, tags: ['fast', 'fail']);
+    test('second skipped on fail-fast', () {
+      print('SECOND_SHOULD_NOT_RUN');
+    }, tags: ['fast']);
+  });
+  test('unit pass', () {
+    expect(2 + 2, 4);
+  }, tags: ['unit']);
+  test('slow unit', () async {
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+  }, tags: ['unit', 'slow']);
+  test('was skipped', () {
+    print('SKIPPED_TEST_EXECUTED');
+  }, skip: 'skipped by default', tags: ['skipped_tag']);
+}
+''');
+      final parityFile = p.join(project, 'test', 'parity_test.dart');
+
+      // 1. Tags & exclude-tags: select unit && !slow.
+      final entry1 = writeTestEntrypoint(
+        project: project,
+        testFiles: [parityFile],
+        config: const TestEntrypointConfig(
+          tags: ['unit'],
+          excludeTags: ['slow'],
+        ),
+      );
+      final analyze1 = await Process.run(dart, [
+        'analyze',
+        '--fatal-infos',
+        entry1.path,
+      ], workingDirectory: project);
+      expect(
+        analyze1.exitCode,
+        0,
+        reason: '${analyze1.stdout}\n${analyze1.stderr}',
+      );
+      final r1 = await runOnHost();
+      expect(r1.code, 0, reason: r1.report);
+      expect(r1.report, contains('unit pass'));
+      expect(r1.report, isNot(contains('slow unit')));
+
+      // 2. --fail-fast stops after first failure and STILL runs tearDownAll.
+      writeTestEntrypoint(
+        project: project,
+        testFiles: [parityFile],
+        config: const TestEntrypointConfig(tags: ['fast'], failFast: true),
+      );
+      final r2 = await runOnHost();
+      expect(r2.code, 1, reason: r2.report);
+      expect(r2.report, contains('TEARDOWN_ALL_RAN'));
+      expect(r2.report, isNot(contains('SECOND_SHOULD_NOT_RUN')));
+
+      // 3. --run-skipped executes skipped tests.
+      writeTestEntrypoint(
+        project: project,
+        testFiles: [parityFile],
+        config: const TestEntrypointConfig(
+          tags: ['skipped_tag'],
+          runSkipped: true,
+        ),
+      );
+      final r3 = await runOnHost();
+      expect(r3.code, 0, reason: r3.report);
+      expect(r3.report, contains('SKIPPED_TEST_EXECUTED'));
+      expect(r3.report, endsWith('+1: All tests passed!\n'));
+
+      // 4. --timeout 50ms times out slow unit; --no-chain-stack-traces analyzes cleanly.
+      final entry4 = writeTestEntrypoint(
+        project: project,
+        testFiles: [parityFile],
+        config: const TestEntrypointConfig(
+          tags: ['slow'],
+          timeout: '50ms',
+          chainStackTraces: false,
+          randomizeOrderingSeed: 42,
+        ),
+      );
+      final analyze4 = await Process.run(dart, [
+        'analyze',
+        '--fatal-infos',
+        entry4.path,
+      ], workingDirectory: project);
+      expect(
+        analyze4.exitCode,
+        0,
+        reason: '${analyze4.stdout}\n${analyze4.stderr}',
+      );
+      final r4 = await runOnHost();
+      expect(r4.code, 1, reason: r4.report);
+      expect(r4.report, contains('Test timed out'));
+
+      // 5. Per-suite ?full-name= filter selects exact test.
+      final entry5 = writeTestEntrypoint(
+        project: project,
+        testFiles: [parityFile],
+        config: const TestEntrypointConfig(
+          suiteFilters: [TestSuiteFilter(fullName: 'unit pass')],
+        ),
+      );
+      final analyze5 = await Process.run(dart, [
+        'analyze',
+        '--fatal-infos',
+        entry5.path,
+      ], workingDirectory: project);
+      expect(
+        analyze5.exitCode,
+        0,
+        reason: '${analyze5.stdout}\n${analyze5.stderr}',
+      );
+      final r5 = await runOnHost();
+      expect(r5.code, 0, reason: r5.report);
+      expect(r5.report, contains('unit pass'));
+      expect(r5.report, endsWith('+1: All tests passed!\n'));
     });
   }, timeout: const Timeout(Duration(minutes: 3)));
 }

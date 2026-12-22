@@ -142,7 +142,7 @@ int main(int argc, char** argv) {
     }
     bool romfs_mounted = false;
     bool romfs_ready = true;
-    if (ctr_program.has_romfs) {
+    if ((ctr_program.flags & ctr::kProgramHasRomfs) != 0) {
       Result mounted = romfsMountSelf("romfs");
       if (R_FAILED(mounted)) {
         romfs_ready = false;
@@ -158,10 +158,17 @@ int main(int argc, char** argv) {
     const bool precompiled = Dart_IsPrecompiledRuntime();
     bool mode = !strcmp(ctr_program.build.mode, precompiled ? "aot" : "jit");
     const bool start = mode && input_ready && romfs_ready;
-    // Match the SDK AOT launcher: stack walking and native linking use this mode.
-    const char* aot_flags[] = {"--precompilation"};
-    char* error = start ? Dart_SetVMFlags(precompiled ? 1 : 0,
-                                          precompiled ? aot_flags : nullptr) : nullptr;
+    // Match the SDK launcher: AOT sets --precompilation, and both modes forward
+    // --enable_asserts when the build enabled assertions.
+    const char* vm_flags[2];
+    int vm_flag_count = 0;
+    if (precompiled) vm_flags[vm_flag_count++] = "--precompilation";
+    if ((ctr_program.flags & ctr::kProgramEnableAsserts) != 0) {
+      vm_flags[vm_flag_count++] = "--enable_asserts";
+    }
+    char* error =
+        start ? Dart_SetVMFlags(vm_flag_count, vm_flag_count ? vm_flags : nullptr)
+              : nullptr;
     if (!mode) run.report.Output("artifact mode differs from linked runtime");
     if (error) { run.report.Output(error); free(error); }
     else if (start) {

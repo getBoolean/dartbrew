@@ -17,6 +17,9 @@ Future<void> main() async {
   print('executable:${executable.isEmpty || executable.endsWith('.3dsx')}');
   print('script:${Platform.script.isScheme('file')}');
   print('pid:${pid > 0}');
+  final currentRss = ProcessInfo.currentRss;
+  final maxRss = ProcessInfo.maxRss;
+  print('rss:${currentRss > 0}:${maxRss >= currentRss}');
   print('separator:${Platform.pathSeparator}');
 
   // stdout and stderr arrive in order with print.

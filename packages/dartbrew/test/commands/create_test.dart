@@ -160,6 +160,51 @@ void main() {
   });
 
   test(
+    '-t console and --offline forward cleanly; unknown template fails',
+    () async {
+      final r = await create(['-t', 'console', '--offline']);
+      expect(r.code, 0);
+      expect(r.sdk.calls('dart'), [
+        ['pub', 'get', '--offline'],
+      ]);
+      await expectLater(
+        create(['-t', 'server-shelf', '--no-pub']),
+        throwsA(isA<UsageException>()),
+      );
+    },
+  );
+
+  test('--force refuses symlinked directory or template target', () async {
+    final outside = Directory.systemTemp.createTempSync('dartbrew-outside-');
+    addTearDown(() => outside.deleteSync(recursive: true));
+    final secret = File(p.join(outside.path, 'secret.txt'))
+      ..writeAsStringSync('keep');
+    await expectLater(
+      create(
+        ['--no-pub', '--force'],
+        prepare: (d) {
+          final target = p.join(d.path, 'bin');
+          if (Platform.isWindows) {
+            final res = Process.runSync('cmd', [
+              '/c',
+              'mklink',
+              '/J',
+              target,
+              outside.path,
+            ]);
+            expect(res.exitCode, 0, reason: '${res.stderr}');
+          } else {
+            Link(target).createSync(outside.path);
+          }
+        },
+      ),
+      throwsA(isA<FileSystemException>()),
+    );
+    expect(secret.readAsStringSync(), 'keep');
+    expect(File(p.join(outside.path, 'main.dart')).existsSync(), isFalse);
+  });
+
+  test(
     'the generated test imports only package:test and the library',
     () async {
       final r = await create(['--no-pub']);

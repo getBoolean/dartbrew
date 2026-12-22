@@ -59,10 +59,26 @@ void main() {
     }
     expect(help.stdout, isNot(contains('  install')));
     expect(help.stdout, isNot(contains('3DS')));
+    expect(help.stdout, contains('--version'));
+    expect(help.stdout, contains('--sdk'));
     expect(help.stderr, isEmpty);
     final doctorHelp = await invoke(['help', 'doctor']);
     expect(doctorHelp.exitCode, 0);
     expect(doctorHelp.stdout, isNot(contains('3DS')));
+    final compileExeHelp = await invoke(['help', 'compile', 'exe']);
+    expect(compileExeHelp.exitCode, 0);
+    expect(compileExeHelp.stdout, contains('dartbrew compile [exe]'));
+  });
+
+  test('root --sdk works before subcommands', () async {
+    final sdk = ctrBuildSdk();
+    final result = await invoke([
+      '--sdk',
+      sdk.root.path,
+      'doctor',
+    ], environment: sdk.environment);
+    expect(result.exitCode, 0, reason: '${result.stderr}');
+    expect(result.stdout, contains('Verified native SDK for '));
   });
 
   test('--version prints development without a define', () async {

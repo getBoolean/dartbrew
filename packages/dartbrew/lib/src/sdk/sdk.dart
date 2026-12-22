@@ -15,9 +15,19 @@ void addSdkOption(ArgParser parser) {
   );
 }
 
-/// The SDK directory chosen by an option added with [addSdkOption].
-String sdkDirectory(ArgResults results) =>
-    results.option('sdk') ?? p.dirname(Platform.resolvedExecutable);
+/// The root `--sdk` option value from [globalResults], or null when `--sdk`
+/// was not registered on the runner or not supplied.
+String? globalSdkOption(ArgResults? globalResults) =>
+    globalResults != null && globalResults.options.contains('sdk')
+    ? globalResults.option('sdk')
+    : null;
+
+/// The SDK directory chosen by an option added with [addSdkOption], falling
+/// back to [globalResults] when `--sdk` was passed before the subcommand.
+String sdkDirectory(ArgResults results, [ArgResults? globalResults]) =>
+    results.option('sdk') ??
+    globalSdkOption(globalResults) ??
+    p.dirname(Platform.resolvedExecutable);
 
 /// The SDK host name of this machine, such as `windows-x64`.
 ///

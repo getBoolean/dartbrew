@@ -248,9 +248,9 @@ void ApplicationArgs() {
                arg_token.c_str(), arg_token.c_str()}, host, &run) == ctr::ArgIdentity::invalid);
   assert(Args({"--ctr-args=W10"}, host, &run) == ctr::ArgIdentity::invalid);
 }
-std::string OutputRecord(const std::string& text) {
+std::string OutputRecord(const std::string& text, bool is_stderr = false) {
   return "CTR_RUNTIME {\"event\":\"output\",\"run_id\":\"" + run_id + "\",\"text\":\"" + text +
-      "\"}\n";
+      (is_stderr ? "\",\"stream\":\"stderr\"}\n" : "\"}\n");
 }
 
 // stdout and stderr bytes become one output record per line, in order with
@@ -270,11 +270,26 @@ void StandardStreams() {
   report.Stdio(2, "tail", 4);
   assert(report.End({ctr::Outcome::pass, 0}, true) == ctr::Outcome::pass);
   const std::string records = Contents(journal).substr(begin.size());
-  const std::string expected = OutputRecord("one") + OutputRecord("two") + OutputRecord("err") +
-      OutputRecord("partial") + OutputRecord("print") + OutputRecord("tail");
+  const std::string expected = OutputRecord("one") + OutputRecord("two") +
+      OutputRecord("err", true) + OutputRecord("partial") + OutputRecord("print") +
+      OutputRecord("tail", true);
   assert(records.compare(0, expected.size(), expected) == 0);
   // exit(0) carries its code on the terminal record.
   assert(records.find("\"outcome\":\"pass\",\"assertions\":1,\"exit_code\":0}") != std::string::npos);
+  fclose(journal);
+}
+
+void InvalidUtf8Sanitized() {
+  ctr::RunConfig run;
+  assert(Read(Identity("2"), &run));
+  FILE* journal = tmpfile();
+  ctr::Report report;
+  assert(report.Begin(run, journal, build));
+  const char raw[] = {'a', '\xFF', '\x80', 'b', '\n'};
+  report.Stdio(1, raw, sizeof(raw));
+  assert(report.End(passed, true) == ctr::Outcome::pass);
+  assert(Contents(journal).find(OutputRecord("a\xEF\xBF\xBD\xEF\xBF\xBD" "b")) !=
+         std::string::npos);
   fclose(journal);
 }
 
@@ -516,7 +531,7 @@ void ContinuationsStayAdjacent() {
   assert(report.End(passed, true) == ctr::Outcome::pass);
   const std::vector<std::string> records = Records(journal);
   const std::vector<std::string> expected = {
-      Continued(chunk), OutputRecord("tail"), OutputRecord("err"), OutputRecord("next"),
+      Continued(chunk), OutputRecord("tail"), OutputRecord("err", true), OutputRecord("next"),
       Continued(std::string(ctr::kOutputChunk, 'p')),
       Continued(std::string(ctr::kOutputChunk, 'p')), OutputRecord("p")};
   assert(records.size() == expected.size() + 2);
@@ -535,6 +550,7 @@ int main(int argc, char** argv) {
   QuotedChunkFits();
   ContinuationsStayAdjacent();
   StandardStreams();
+  InvalidUtf8Sanitized();
   PromptFlush();
   ExitCodes();
   SchemaOneBegin();

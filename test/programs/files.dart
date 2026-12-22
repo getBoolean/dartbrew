@@ -119,7 +119,34 @@ Future<void> main() async {
   ]);
   print('concurrent:${reads.length}:${reads.every((r) => r.length == 1000)}');
 
+  // Directory.createTemp creates unique directories with hardware entropy.
+  final tempA = temp.createTempSync('ctr_fix_');
+  final tempB = await temp.createTemp('ctr_fix_');
+  final tempOk =
+      tempA.existsSync() &&
+      tempB.existsSync() &&
+      tempA.path != tempB.path &&
+      tempA.parent.path == temp.path &&
+      tempB.parent.path == temp.path;
+  tempA.deleteSync();
+  tempB.deleteSync();
+  print('create-temp:$tempOk');
+
+  // GZipCodec and ZLibCodec round-trip cleanly via linked third_party/zlib.
+  final sample = List<int>.generate(256, (i) => i);
+  final gzipOk = _bytesEqual(gzip.decode(gzip.encode(sample)), sample);
+  final zlibOk = _bytesEqual(zlib.decode(zlib.encode(sample)), sample);
+  print('compression:$gzipOk:$zlibOk');
+
   root.deleteSync(recursive: true);
   print('cleanup:${root.existsSync()}');
   File('${temp.path}/left_by_files_fixture.txt').writeAsStringSync('x');
+}
+
+bool _bytesEqual(List<int> a, List<int> b) {
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
 }

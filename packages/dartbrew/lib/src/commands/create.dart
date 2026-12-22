@@ -5,6 +5,7 @@ import 'package:path/path.dart' as p;
 
 import '../process/process.dart';
 import '../sdk/sdk.dart';
+import '../targets/ctr/project_pubspec.dart';
 import '../targets/ctr/templates.dart';
 import 'target_option.dart';
 
@@ -113,10 +114,23 @@ class CreateCommand extends Command<int> {
        _sdkDir = sdkDir {
     addTargetOption(argParser);
     argParser
+      ..addOption(
+        'template',
+        abbr: 't',
+        help: 'The project template to use.',
+        allowed: ['console'],
+        allowedHelp: {'console': 'A command-line application.'},
+        defaultsTo: 'console',
+      )
       ..addFlag(
         'pub',
         defaultsTo: true,
         help: 'Run "pub get" after creating the project.',
+      )
+      ..addFlag(
+        'offline',
+        negatable: false,
+        help: 'Resolve packages using only the local pub cache.',
       )
       ..addFlag(
         'force',
@@ -141,30 +155,55 @@ class CreateCommand extends Command<int> {
         usage,
       );
     }
-    if (directory.existsSync() &&
-        directory.listSync().isNotEmpty &&
+    final existingType = FileSystemEntity.typeSync(
+      directory.path,
+      followLinks: false,
+    );
+    if (existingType == FileSystemEntityType.link) {
+      throw FileSystemException(
+        'Refusing to write into a symbolic link directory',
+        directory.path,
+      );
+    }
+    if (existingType != FileSystemEntityType.notFound &&
+        existingType != FileSystemEntityType.directory) {
+      throw FileSystemException(
+        'Target path exists and is not a directory',
+        directory.path,
+      );
+    }
+    if (existingType == FileSystemEntityType.directory &&
+        directory.listSync(followLinks: false).isNotEmpty &&
         !args.flag('force')) {
       throw FileSystemException(
         'Directory is not empty; use --force to write into it',
         directory.path,
       );
     }
-    for (final MapEntry(key: path, value: contents) in ctrTemplate(
-      name,
-    ).entries) {
-      final file = File(p.joinAll([directory.path, ...path.split('/')]));
+    final files = ctrTemplate(name);
+    for (final path in files.keys) {
+      ensureSafeProjectPath(directory.path, path.split('/'), expectFile: true);
+    }
+    for (final MapEntry(key: path, value: contents) in files.entries) {
+      final targetPath = ensureSafeProjectPath(
+        directory.path,
+        path.split('/'),
+        expectFile: true,
+      );
+      final file = File(targetPath);
       file.parent.createSync(recursive: true);
       file.writeAsStringSync(contents);
     }
     stdout.writeln('Created $name in ${directory.path}');
     if (!args.flag('pub')) return 0;
+    validateSafePubProject(directory.path);
     final sdk = await NativeSdk.load(
-      _sdkDir?.call() ?? sdkDirectory(args),
+      _sdkDir?.call() ?? sdkDirectory(args, globalResults),
       quick: true,
     );
     final process = await _start(
       sdk.tool('dart'),
-      ['pub', 'get'],
+      ['pub', 'get', if (args.flag('offline')) '--offline'],
       workingDirectory: directory.path,
       mode: ProcessStartMode.inheritStdio,
     );

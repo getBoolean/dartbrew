@@ -745,8 +745,343 @@ void main() {
       ).readAsStringSync();
       expect(checks, contains('--platform='));
       expect(checks, contains('--packages='));
+      expect(checks, contains('--enable-asserts'));
       expect(checks, contains('check-0'));
       expect(checks, contains('check-1'));
     },
   );
+
+  group('Phase 1 test CLI parity', () {
+    test('enables asserts by default and honors --no-enable-asserts', () async {
+      final project = _project({'test/a_test.dart': _testFile});
+      final console1 = await _console(RecordedStream.passing(1));
+      final r1 = await _test(project, [], console: console1);
+      expect(r1.code, 0, reason: r1.err);
+      final work = p.join(
+        project,
+        '.dart_tool',
+        'dartbrew',
+        'test',
+        'ctr',
+        'jit',
+        'work',
+        'commands.json',
+      );
+      expect(File(work).readAsStringSync(), contains('--enable-asserts'));
+
+      final console2 = await _console(RecordedStream.passing(1));
+      final r2 = await _test(project, [
+        '--no-enable-asserts',
+      ], console: console2);
+      expect(r2.code, 0, reason: r2.err);
+      expect(
+        File(work).readAsStringSync(),
+        isNot(contains('--enable-asserts')),
+      );
+    });
+
+    test('validates --tags, --exclude-tags, --timeout, and seed; supports '
+        'per-suite query params and rejects ?line=/?col=', () async {
+      final project = _project({'test/a_test.dart': _testFile});
+      await expectLater(
+        _test(project, ['-t', 'bad &&']),
+        throwsA(isA<UsageException>()),
+      );
+      await expectLater(
+        _test(project, ['-x', '(unclosed']),
+        throwsA(isA<UsageException>()),
+      );
+      await expectLater(
+        _test(project, ['--timeout', 'notaduration']),
+        throwsA(isA<UsageException>()),
+      );
+      await expectLater(
+        _test(project, ['--timeout', '30S']),
+        throwsA(isA<UsageException>()),
+      );
+      await expectLater(
+        _test(project, ['--test-randomize-ordering-seed', '-1']),
+        throwsA(isA<UsageException>()),
+      );
+      await expectLater(
+        _test(project, ['test/a_test.dart?line=10']),
+        throwsA(isA<UsageException>()),
+      );
+      await expectLater(
+        _test(project, ['test/a_test.dart?col=3']),
+        throwsA(isA<UsageException>()),
+      );
+
+      final console = await _console(RecordedStream.passing(1));
+      final r = await _test(project, [
+        '-t',
+        'unit && !slow',
+        '-x',
+        'flaky',
+        '--timeout',
+        '2x',
+        '--run-timeout',
+        '30',
+        '--fail-fast',
+        '--run-skipped',
+        '--no-chain-stack-traces',
+        '--test-randomize-ordering-seed',
+        '123',
+        '-r',
+        'silent',
+        '--no-color',
+        'test/a_test.dart?name=foo&plain-name=bar',
+      ], console: console);
+      expect(r.code, 0, reason: r.err);
+      expect(r.out, isEmpty);
+      final generated = File(
+        p.join(project, '.dart_tool', 'dartbrew', 'test', 'dartbrew_test.dart'),
+      ).readAsStringSync();
+      expect(generated, contains('BooleanSelector.parse("unit && !slow")'));
+      expect(generated, contains('BooleanSelector.parse("flaky")'));
+      expect(generated, contains('Timeout.parse("2x")'));
+      expect(generated, contains('const bool _failFast = true;'));
+      expect(generated, contains('const bool _runSkipped = true;'));
+      expect(generated, contains('chainStackTraces: false'));
+      expect(generated, contains('math.Random(123)'));
+      expect(generated, contains('RegExp("foo")'));
+      expect(generated, contains('"bar"'));
+    });
+
+    test(
+      'loads dart_test.yaml, warns on unsupported keys including tags maps, '
+      'supports 1m30s timeouts, and lets CLI flags override scalar options',
+      () async {
+        final project = _project({
+          'test/a_test.dart': _testFile,
+          'dart_test.yaml': '''
+timeout: 1m30s
+include_tags: fast
+exclude_tags: flaky
+fail_fast: true
+reporter: failures-only
+tags:
+  slow:
+    timeout: 2x
+presets:
+  ci:
+    reporter: expanded
+''',
+        });
+        final console = await _console(RecordedStream.passing(1));
+        final r = await _test(project, ['-r', 'expanded'], console: console);
+        expect(r.code, 0, reason: r.err);
+        expect(
+          r.err,
+          contains('Warning: unsupported dart_test.yaml option "tags"'),
+        );
+        expect(
+          r.err,
+          contains('Warning: unsupported dart_test.yaml option "presets"'),
+        );
+        final generated = File(
+          p.join(
+            project,
+            '.dart_tool',
+            'dartbrew',
+            'test',
+            'dartbrew_test.dart',
+          ),
+        ).readAsStringSync();
+        expect(generated, contains('Timeout.parse("1m30s")'));
+        expect(generated, contains('BooleanSelector.parse("fast")'));
+        expect(generated, contains('BooleanSelector.parse("flaky")'));
+        expect(generated, contains('const bool _failFast = true;'));
+        expect(r.out, contains('All tests passed!'));
+
+        // Invalid dart_test.yaml timeout throws FormatException (not UsageException).
+        final badYamlProject = _project({
+          'test/a_test.dart': _testFile,
+          'dart_test.yaml': 'timeout: 30S\n',
+        });
+        await expectLater(
+          _test(badYamlProject, []),
+          throwsA(isA<FormatException>()),
+        );
+
+        // Non-string top-level keys and YAML alias amplification bombs are rejected.
+        final complexKeyProject = _project({
+          'test/a_test.dart': _testFile,
+          'dart_test.yaml': '? [a, b]\n: 1\n',
+        });
+        await expectLater(
+          _test(complexKeyProject, []),
+          throwsA(isA<FormatException>()),
+        );
+
+        final chunk = 'a' * 4096;
+        final aliases = List.filled(300, '*s').join(', ');
+        final aliasBombProject = _project({
+          'test/a_test.dart': _testFile,
+          'dart_test.yaml': '_s: &s "$chunk"\nplain_names: [$aliases]\n',
+        });
+        await expectLater(
+          _test(aliasBombProject, []),
+          throwsA(isA<FormatException>()),
+        );
+
+        // Exponential YAML alias DAG in a mapping key is rejected BEFORE loadYaml.
+        final dagLines = <String>['a0: &a0 [1, 1]'];
+        for (var i = 1; i <= 35; i++) {
+          dagLines.add('a$i: &a$i [*a${i - 1}, *a${i - 1}]');
+        }
+        dagLines.add('? *a35');
+        dagLines.add(': 1');
+        final dagProject = _project({
+          'test/a_test.dart': _testFile,
+          'dart_test.yaml': '${dagLines.join('\n')}\n',
+        });
+        await expectLater(
+          _test(dagProject, []),
+          throwsA(isA<FormatException>()),
+        );
+
+        // Regression tests for YAML anchor/alias scanner bypasses and deep
+        // collection nesting stack-overflow bombs.
+        for (final bypassYaml in [
+          'x: a"\na0: &a0 [1, 1]\n',
+          "x: a'\na0: &a0 [1, 1]\n",
+          'x:\n- k: |\n  a0: &a0 [1, 1]\n',
+          'x: |\n  "\na0: &a0 [1, 1]\n',
+          'x: foo\n  "\na0: &a0 [1, 1]\n',
+          '[foo\n" , &a0 [1, 1]] # "\n',
+          '[!" ", &a0 [1, 1]] # "\n',
+          '{# ["\na0: &a0 [1, 1]}\n',
+          '["k"#["\n, &a0 [1, 1]]\n',
+          '%X ["\n---\na0: &a0 [1, 1]\n',
+          '{"a"\n:&a [1, 1]}\n',
+          '\uFEFF a0: &a0 [1, 1]\n',
+          'a0: !<tag:yaml.org,2002:seq> &a0 [1, 1]\n',
+          'a0: !<tag:yaml.org,2002:seq>&a0 [1, 1]\n',
+          '{"a":! &a0 [1, 1]}\n',
+          '--- &a0 [1, 1]\n',
+          '{"a":#\n&a [1, 1]}\n',
+          'x: foo\n  [bar\n? &a\n  - 1\n: 1\n',
+          'a:\n  foo\n  \'bar\'\nx: &a 1\n',
+          'a:#: &a [1, 1]\n',
+          'a:": &a [1, 1] # "\n',
+          "a:': &a [1, 1] # '\n",
+          'a: [x:": &a [1, 1], y: x"]\n',
+          '-]#: &a [1, 1]\n',
+          '-,": &a [1, 1] # "\n',
+          '{"a":&a [1, 1]}\n',
+          '{"a" :&a [1, 1]}\n',
+          '{[1]:&a [1, 1]}\n',
+          "\uFEFF--- 'a: &a [1, 1] #'\n",
+          "foo\n'a: [&a [1, 1]] #'\n",
+          "foo\n\n  'b: [&a [1, 1]] #'\n",
+          "foo\n  -\n  'b: [&a [1, 1]] #'\n",
+          '${'[ # ]\n' * 200}\n',
+          '${': ' * 40}1\n',
+          '${': '}${'- ' * 40}1\n',
+          '${'- ' * 16}|\n${'\t' * 130}- 1\n',
+          '${'[' * 140}${']' * 140}\n',
+          '${'- ' * 40}1\n',
+        ]) {
+          final bypassProject = _project({
+            'test/a_test.dart': _testFile,
+            'dart_test.yaml': bypassYaml,
+          });
+          await expectLater(
+            _test(bypassProject, []),
+            throwsA(isA<FormatException>()),
+            reason: 'bypassYaml=${jsonEncode(bypassYaml)}',
+          );
+        }
+
+        // Deeply nested/chained BooleanSelector expressions are rejected
+        // before BooleanSelector.parse can overflow the stack.
+        for (final deepSelector in [
+          '${'(' * 80}a${')' * 80}',
+          '${'!' * 80}a',
+          '${'/*' * 80}a',
+          'a' * 1025,
+        ]) {
+          final deepProject = _project({
+            'test/a_test.dart': _testFile,
+            'dart_test.yaml': 'include_tags: "$deepSelector"\n',
+          });
+          await expectLater(
+            _test(deepProject, []),
+            throwsA(isA<FormatException>()),
+            reason: 'deepSelector.length=${deepSelector.length}',
+          );
+        }
+
+        // Sibling pubspec.yaml YAML nesting/alias bombs are also rejected.
+        final badPubspecProject = _project({
+          'pubspec.yaml': '${'[ # ]\n' * 200}\n',
+          'test/a_test.dart': _testFile,
+        });
+        await expectLater(
+          _test(badPubspecProject, []),
+          throwsA(isA<FormatException>()),
+        );
+
+        // Unquoted && in include_tags and quoted &/* remain accepted.
+        final validAmpProject = _project({
+          'test/a_test.dart': _testFile,
+          'dart_test.yaml':
+              'include_tags: unit && !slow\nplain_names: ["*star", "&amp"]\n',
+        });
+        final consoleAmp = await _console(RecordedStream.passing(1));
+        final rAmp = await _test(validAmpProject, [], console: consoleAmp);
+        expect(rAmp.code, 0, reason: rAmp.err);
+
+        // Repeated identical filtered directory paths are deduplicated and
+        // directory scanning is cached.
+        final dedupProject = _project({
+          'test/a_test.dart': _testFile,
+          'test/b_test.dart': _testFile,
+        });
+        final consoleDedup = await _console(RecordedStream.passing(1));
+        final rDedup = await _test(dedupProject, [
+          'test?plain-name=foo',
+          'test?plain-name=foo',
+        ], console: consoleDedup);
+        expect(rDedup.code, 0, reason: rDedup.err);
+        final dedupSource = File(
+          p.join(
+            dedupProject,
+            '.dart_tool',
+            'dartbrew',
+            'test',
+            'dartbrew_test.dart',
+          ),
+        ).readAsStringSync();
+        expect(
+          RegExp(
+            r'import "\.\./\.\./\.\./test/a_test\.dart"',
+          ).allMatches(dedupSource),
+          hasLength(1),
+        );
+      },
+    );
+
+    test('forwards stderr lines from test process to session', () async {
+      final project = _project({'test/a_test.dart': _testFile});
+      final stream = RecordedStream.passing(1);
+      final console = await FakeConsole.start(
+        script: (app) async {
+          app
+            ..begin()
+            ..output('from stderr', stream: 'stderr');
+          stream.lines.forEach(app.output);
+          app
+            ..cleanup('pass')
+            ..terminal('pass');
+          await app.close();
+        },
+      );
+      addTearDown(console.close);
+      final r = await _test(project, [], console: console);
+      expect(r.code, 0, reason: r.err);
+      expect(r.out, contains('from stderr'));
+    });
+  });
 }

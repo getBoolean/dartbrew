@@ -8,6 +8,7 @@ version:true
 executable:true
 script:true
 pid:true
+rss:true:true
 separator:/
 stdout line
 print line

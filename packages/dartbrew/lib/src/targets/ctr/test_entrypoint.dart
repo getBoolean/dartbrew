@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 
 import '../../test_runner/events.dart';
+import '../../test_runner/selection.dart';
 import 'project_pubspec.dart';
 
 /// [path] relative to [from], with `/` separators on every host.
@@ -63,16 +64,43 @@ String? resolvedTestApiVersion(String project) {
   return null;
 }
 
+/// Configuration baked into the generated `dartbrew_test.dart` entrypoint.
+final class TestEntrypointConfig {
+  final List<String> names;
+  final List<String> plainNames;
+  final List<String> tags;
+  final List<String> excludeTags;
+  final String? timeout;
+  final bool failFast;
+  final bool runSkipped;
+  final bool chainStackTraces;
+  final int? randomizeOrderingSeed;
+  final List<TestSuiteFilter> suiteFilters;
+  final int firstId;
+
+  const TestEntrypointConfig({
+    this.names = const [],
+    this.plainNames = const [],
+    this.tags = const [],
+    this.excludeTags = const [],
+    this.timeout,
+    this.failFast = false,
+    this.runSkipped = false,
+    this.chainStackTraces = true,
+    this.randomizeOrderingSeed,
+    this.suiteFilters = const [],
+    this.firstId = 0,
+  });
+}
+
 /// Writes the entrypoint for [testFiles] (absolute paths inside [project])
 /// to `.dart_tool/dartbrew/test/dartbrew_test.dart` and returns its path.
 ///
-/// See [testEntrypointSource] for the other parameters.
+/// See [testEntrypointSource] for the configuration semantics.
 File writeTestEntrypoint({
   required String project,
   required List<String> testFiles,
-  List<String> names = const [],
-  List<String> plainNames = const [],
-  int firstId = 0,
+  TestEntrypointConfig config = const TestEntrypointConfig(),
 }) {
   final targetPath = ensureSafeProjectPath(project, const [
     '.dart_tool',
@@ -89,13 +117,14 @@ File writeTestEntrypoint({
           posixRelative(test, from: file.parent.path),
       ],
       paths: [for (final test in testFiles) posixRelative(test, from: project)],
-      names: names,
-      plainNames: plainNames,
-      firstId: firstId,
+      config: config,
     ),
   );
   return file;
 }
+
+/// Maximum number of test suites generated into one entrypoint.
+const maxTestEntrypointSuites = 4096;
 
 /// The source of a program that runs the `package:test` files at [imports]
 /// (URIs relative to the program) and prints their results as test events.
@@ -107,28 +136,96 @@ File writeTestEntrypoint({
 /// `group`, `testStart`, `print`, `error` and `testDone` in the shape of the
 /// public JSON reporter protocol, plus a `dartbrew.plan` event per suite
 /// before any test runs and a final `done`. [paths] are the suite paths the
-/// events report. A test runs only when its full name matches every pattern
-/// in [names] and contains every string in [plainNames]. Event IDs start at
-/// [firstId].
+/// events report.
 ///
 /// The program imports no `dart:io`, and uses only Dart 2.12 syntax, since
 /// it takes the project's language version.
 String testEntrypointSource({
   required List<String> imports,
   required List<String> paths,
-  List<String> names = const [],
-  List<String> plainNames = const [],
-  int firstId = 0,
+  TestEntrypointConfig config = const TestEntrypointConfig(),
 }) {
+  if (imports.length > maxTestEntrypointSuites ||
+      paths.length > maxTestEntrypointSuites) {
+    throw FormatException(
+      'Too many test suites for one entrypoint '
+      '(maximum $maxTestEntrypointSuites).',
+    );
+  }
   String literal(String value) => jsonEncode(value).replaceAll(r'$', r'\$');
   String list(Iterable<String> values) =>
       values.isEmpty ? '' : '\n${values.map((v) => '  $v,\n').join()}';
+
+  final filters = [
+    for (var i = 0; i < imports.length; i++)
+      i < config.suiteFilters.length
+          ? config.suiteFilters[i]
+          : const TestSuiteFilter(),
+  ];
+  final hasTags = config.tags.isNotEmpty || config.excludeTags.isNotEmpty;
+  final hasTimeout = config.timeout != null;
+  final hasSeed = config.randomizeOrderingSeed != null;
+  final hasSuiteFilters = filters.any((f) => !f.isEmpty);
+
+  final optionalImports = <String>[
+    if (hasSeed) "import 'dart:math' as math;",
+    if (hasTags)
+      "import 'package:boolean_selector/boolean_selector.dart' show BooleanSelector;",
+    if (hasTimeout) "import 'package:test_api/scaffolding.dart' show Timeout;",
+  ].join('\n');
+
+  final tagDecls = hasTags
+      ? '''
+final List<BooleanSelector> _tags = <BooleanSelector>[${list(config.tags.map((t) => 'BooleanSelector.parse(${literal(t)})'))}];
+final List<BooleanSelector> _excludeTags = <BooleanSelector>[${list(config.excludeTags.map((t) => 'BooleanSelector.parse(${literal(t)})'))}];
+'''
+      : '';
+
+  final suiteFilterDecls = hasSuiteFilters
+      ? '''
+final List<List<RegExp>> _suiteNames = <List<RegExp>>[${list(filters.map((f) => '<RegExp>[${f.names.map((n) => 'RegExp(${literal(n)})').join(', ')}]'))}];
+const List<List<String>> _suitePlainNames = <List<String>>[${list(filters.map((f) => '<String>[${f.plainNames.map(literal).join(', ')}]'))}];
+const List<String?> _suiteFullNames = <String?>[${list(filters.map((f) => f.fullName == null ? 'null' : literal(f.fullName!)))}];
+'''
+      : '';
+
+  final seedDecl = hasSeed
+      ? 'final math.Random _rng = math.Random(${config.randomizeOrderingSeed});\n'
+      : '';
+
+  final metadataExpr = hasTimeout
+      ? 'Metadata(timeout: Timeout.parse(${literal(config.timeout!)}), chainStackTraces: ${config.chainStackTraces})'
+      : 'Metadata(chainStackTraces: ${config.chainStackTraces})';
+
+  final declarerExpr = hasSuiteFilters
+      ? 'Declarer(metadata: $metadataExpr, fullTestName: _suiteFullNames[i])'
+      : 'Declarer(metadata: $metadataExpr)';
+
+  final selectedChecks = <String>[
+    '_names.every((name) => name.hasMatch(test.name))',
+    '_plainNames.every((name) => test.name.contains(name))',
+    if (hasSuiteFilters)
+      '_suiteNames[suiteIndex].every((name) => name.hasMatch(test.name))',
+    if (hasSuiteFilters)
+      '_suitePlainNames[suiteIndex].every((name) => test.name.contains(name))',
+    if (hasTags)
+      '_tags.every((selector) => selector.evaluate(test.metadata.tags.contains))',
+    if (hasTags)
+      '!_excludeTags.any((selector) => selector.evaluate(test.metadata.tags.contains))',
+  ].join(' &&\n    ');
+
+  final shuffleSuites = hasSeed ? '  suites.shuffle(_rng);\n' : '';
+  final groupEntriesExpr = hasSeed
+      ? 'final entries = List<GroupEntry>.of(group.entries)..shuffle(_rng);'
+      : 'final entries = group.entries;';
+
   return '''
 // Generated by `dartbrew test`. Do not edit.
 // ignore_for_file: directives_ordering, implementation_imports, depend_on_referenced_packages
 
 import 'dart:async';
 import 'dart:convert';
+$optionalImports
 
 import 'package:test_api/backend.dart';
 import 'package:test_api/hooks.dart' show TestFailure;
@@ -136,10 +233,13 @@ ${[for (var i = 0; i < imports.length; i++) "import ${literal(imports[i])} as t$
 
 const List<String> _paths = <String>[${list(paths.map(literal))}];
 final List<Function> _mains = <Function>[${list([for (var i = 0; i < imports.length; i++) 't$i.main'])}];
-final List<RegExp> _names = <RegExp>[${list(names.map((n) => 'RegExp(${literal(n)})'))}];
-const List<String> _plainNames = <String>[${list(plainNames.map(literal))}];
-
-int _nextId = $firstId;
+final List<RegExp> _names = <RegExp>[${list(config.names.map((n) => 'RegExp(${literal(n)})'))}];
+const List<String> _plainNames = <String>[${list(config.plainNames.map(literal))}];
+const bool _failFast = ${config.failFast};
+const bool _runSkipped = ${config.runSkipped};
+$tagDecls$suiteFilterDecls$seedDecl
+int _nextId = ${config.firstId};
+bool _failed = false;
 final Stopwatch _clock = Stopwatch()..start();
 
 void _emit(String type, Map<String, Object?> fields) {
@@ -157,9 +257,8 @@ String _trace(StackTrace trace) {
   }
 }
 
-bool _selected(Test test) =>
-    _names.every((name) => name.hasMatch(test.name)) &&
-    _plainNames.every((name) => test.name.contains(name));
+bool _selected(int suiteIndex, Test test) =>
+    $selectedChecks;
 
 Map<String, Object?> _metadata(Metadata metadata) =>
     <String, Object?>{'skip': metadata.skip, 'skipReason': metadata.skipReason};
@@ -178,6 +277,7 @@ class _Suite {
 }
 
 void _loadError(int suiteId, String path, Object error, StackTrace stack) {
+  _failed = true;
   final id = _nextId++;
   _emit('testStart', <String, Object?>{
     'test': <String, Object?>{
@@ -207,11 +307,11 @@ void _loadError(int suiteId, String path, Object error, StackTrace stack) {
 
 List<String> _planned(Group group) {
   final names = <String>[];
-  if (group.metadata.skip) return names;
+  if (!_runSkipped && group.metadata.skip) return names;
   for (final entry in group.entries) {
     if (entry is Group) {
       names.addAll(_planned(entry));
-    } else if (entry is Test && !entry.metadata.skip) {
+    } else if (entry is Test && (_runSkipped || !entry.metadata.skip)) {
       names.add(entry.name);
     }
   }
@@ -258,7 +358,7 @@ Future<bool> _run(_Suite suite, Test test, List<Group> groups,
       ..._location(test.location),
     },
   });
-  if (test.metadata.skip) {
+  if (test.metadata.skip && !_runSkipped) {
     final reason = test.metadata.skipReason;
     if (reason != null) {
       _emit('print', <String, Object?>{
@@ -309,6 +409,7 @@ Future<bool> _run(_Suite suite, Test test, List<Group> groups,
   // Result is not exported by package:test_api/backend.dart; use its name.
   final result = live.state.result.name;
   final passed = result == 'success' || result == 'skipped';
+  if (!passed) _failed = true;
   _emit('testDone', <String, Object?>{
     'testID': id,
     'result': result == 'skipped' ? 'success' : result,
@@ -319,9 +420,11 @@ Future<bool> _run(_Suite suite, Test test, List<Group> groups,
 }
 
 Future<void> _runGroup(_Suite suite, Group group, List<Group> parents) async {
+  if (_failFast && _failed) return;
   final groups = <Group>[...parents, group];
-  if (group.metadata.skip) {
+  if (!_runSkipped && group.metadata.skip) {
     for (final entry in group.entries) {
+      if (_failFast && _failed) break;
       if (entry is Group) {
         await _runGroup(suite, entry, groups);
       } else if (entry is Test) {
@@ -334,7 +437,9 @@ Future<void> _runGroup(_Suite suite, Group group, List<Group> parents) async {
   if (setUpAll != null && !await _run(suite, setUpAll, groups, hidden: true)) {
     return;
   }
-  for (final entry in group.entries) {
+  $groupEntriesExpr
+  for (final entry in entries) {
+    if (_failFast && _failed) break;
     if (entry is Group) {
       await _runGroup(suite, entry, groups);
     } else if (entry is Test) {
@@ -359,25 +464,26 @@ Future<void> main() async {
           StackTrace.current);
       continue;
     }
-    final declarer = Declarer();
+    final declarer = $declarerExpr;
     try {
       await runZoned(() => declarer.declare(() async {
             await (body as dynamic)();
           }), zoneValues: <Symbol, Object?>{#test.declarer: declarer});
       final suite = Suite(declarer.build(), platform, path: _paths[i])
-          .filter(_selected);
+          .filter((test) => _selected(i, test));
       suites.add(_Suite(id, suite));
     } catch (error, stack) {
       _loadError(id, _paths[i], error, stack);
     }
   }
-  for (final suite in suites) {
+$shuffleSuites  for (final suite in suites) {
     _emit(${literal(planEventType)}, <String, Object?>{
       'suiteID': suite.id,
       'tests': _planned(suite.suite.group),
     });
   }
   for (final suite in suites) {
+    if (_failFast && _failed) break;
     await _runGroup(suite, suite.suite.group, <Group>[]);
   }
   _emit('done', <String, Object?>{});

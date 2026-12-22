@@ -3,6 +3,8 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'package:yaml/yaml.dart';
 
+import 'safe_yaml.dart';
+
 /// Maximum byte size accepted for a project's `pubspec.yaml`.
 const maxPubspecBytes = 1024 * 1024;
 
@@ -37,6 +39,7 @@ String? _readSafePubspec(File file, {required bool rejectUnsafe}) {
 ) {
   final file = File(p.join(project, 'pubspec.yaml'));
   final source = _readSafePubspec(file, rejectUnsafe: true);
+  if (source != null) validateSafeYamlSource(source, file.path);
   final pubspec = source != null ? loadYaml(source, sourceUrl: file.uri) : null;
   final root = pubspec is YamlMap ? pubspec : YamlMap();
   final overrides = root['dartbrew'] ?? YamlMap();
@@ -55,11 +58,12 @@ String? readPubspecName(String project) {
   final source = _readSafePubspec(pubspec, rejectUnsafe: false);
   if (source == null) return null;
   try {
+    validateSafeYamlSource(source, pubspec.path);
     return switch (loadYaml(source)) {
       {'name': final String name} => name,
       _ => null,
     };
-  } on YamlException {
+  } on FormatException {
     return null;
   }
 }
@@ -292,6 +296,7 @@ void validateSafePubProject(String project) {
 YamlMap _readSafeYamlMap(File file) {
   final source = _readSafePubspec(file, rejectUnsafe: true);
   if (source == null) return YamlMap();
+  validateSafeYamlSource(source, file.path);
   final parsed = loadYaml(source, sourceUrl: file.uri);
   if (parsed == null) return YamlMap();
   if (parsed is! YamlMap) {

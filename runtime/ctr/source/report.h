@@ -72,7 +72,8 @@ class Report {
  private:
   void Emit(const std::string& record);
   void EmitLocked(const std::string& record);
-  void OutputRecordLocked(std::string_view text, bool continues);
+  void OutputRecordLocked(std::string_view text, bool continues,
+                          bool is_stderr = false);
   void OutputLocked(std::string_view text);
   void ContinueLocked(int stream);
   void EndContinuationLocked(int stream);

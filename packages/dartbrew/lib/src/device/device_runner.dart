@@ -5,7 +5,7 @@ import 'package:args/args.dart';
 import 'package:args/command_runner.dart';
 import 'package:path/path.dart' as p;
 
-import '../commands/define_option.dart';
+import '../commands/build_options.dart';
 import '../commands/target_option.dart';
 import '../errors.dart';
 import '../process/process.dart';
@@ -27,8 +27,13 @@ const defaultHostPort = 17491;
 
 /// Adds the options shared by commands that build and run on a device
 /// (`run`, `test`): target, mode (JIT on a console, AOT in Azahar), device,
-/// wait, timeout, host port, Azahar path, project directory, offline and SDK.
-void addDeviceRunOptions(ArgParser parser) {
+/// wait, run timeout, host port, Azahar path, project directory, offline,
+/// build options (`-D`, `--[no-]enable-asserts`, `-p`, `--verbosity`), and SDK.
+void addDeviceRunOptions(
+  ArgParser parser, {
+  bool defaultEnableAsserts = false,
+  String runTimeoutOption = 'timeout',
+}) {
   addTargetOption(parser);
   parser
     ..addOption(
@@ -58,7 +63,7 @@ void addDeviceRunOptions(ArgParser parser) {
       defaultsTo: '30',
     )
     ..addOption(
-      'timeout',
+      runTimeoutOption,
       help: 'Seconds the program may run before the run is stopped.',
       valueHelp: 's',
     )
@@ -84,7 +89,7 @@ void addDeviceRunOptions(ArgParser parser) {
       negatable: false,
       help: 'Resolve packages using only the local pub cache.',
     );
-  addDefineOption(parser);
+  addBuildOptions(parser, defaultEnableAsserts: defaultEnableAsserts);
   addSdkOption(parser);
 }
 
@@ -101,7 +106,7 @@ final class DeviceRunSettings {
   /// The resolved project root.
   final String project;
   final bool offline;
-  final Map<String, String> defines;
+  final BuildOptions buildOptions;
   final String sdkPath;
 
   const DeviceRunSettings({
@@ -112,13 +117,31 @@ final class DeviceRunSettings {
     required this.hostPort,
     required this.project,
     required this.offline,
-    this.defines = const {},
+    this.buildOptions = const BuildOptions(),
     required this.sdkPath,
   });
 
+  /// Returns a copy with [project] replaced.
+  DeviceRunSettings withProject(String project) => DeviceRunSettings(
+    mode: mode,
+    device: device,
+    wait: wait,
+    timeout: timeout,
+    hostPort: hostPort,
+    project: project,
+    offline: offline,
+    buildOptions: buildOptions,
+    sdkPath: sdkPath,
+  );
+
   /// Reads and checks [args]; throws a [UsageException] with [usage] when an
   /// option is invalid.
-  factory DeviceRunSettings.parse(ArgResults args, String usage) {
+  factory DeviceRunSettings.parse(
+    ArgResults args,
+    String usage, {
+    ArgResults? globalResults,
+    String runTimeoutOption = 'timeout',
+  }) {
     Duration? seconds(String option, {bool allowZero = false}) {
       final text = args.option(option);
       if (text == null) return null;
@@ -168,14 +191,14 @@ final class DeviceRunSettings {
       mode: mode,
       device: device,
       wait: seconds('wait', allowZero: true)!,
-      timeout: seconds('timeout'),
+      timeout: seconds(runTimeoutOption),
       hostPort: hostPort,
       project: Directory(
         args.option('project-directory') ?? Directory.current.path,
       ).resolveSymbolicLinksSync(),
       offline: args.flag('offline'),
-      defines: parseDefineOption(args, usage),
-      sdkPath: sdkDirectory(args),
+      buildOptions: parseBuildOptions(args, usage),
+      sdkPath: sdkDirectory(args, globalResults),
     );
   }
 }
@@ -267,6 +290,7 @@ final class DeviceRunner {
     String? fixture,
     List<String> appArguments = const [],
     required void Function(String text) onOutput,
+    void Function(String text)? onError,
     required StringSink err,
     String buildDirectory = 'run',
     BuildProcesses? buildProcesses,
@@ -309,7 +333,7 @@ final class DeviceRunner {
           p.join(output.path, 'dartbrew-$name-${mode.name}.3dsx'),
         ),
         offline: settings.offline,
-        defines: settings.defines,
+        buildOptions: settings.buildOptions,
         start: start,
         warnings: err,
         environment: environment,
@@ -367,6 +391,7 @@ final class DeviceRunner {
               timeout: settings.timeout,
             ),
             onOutput: onOutput,
+            onError: onError,
             input: input,
             cancelled: buildProcesses?.cancelled,
           );

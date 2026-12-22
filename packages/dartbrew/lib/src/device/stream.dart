@@ -50,9 +50,10 @@ final class RuntimeLineParser {
 
   final _pending = <int>[];
 
-  /// The open continuation's `run_id` and accumulated text, if any.
+  /// The open continuation's `run_id`, `stream`, and accumulated text, if any.
   var _hasContinued = false;
   Object? _continuedRunId;
+  Object? _continuedStream;
   StringBuffer? _continuedText;
 
   /// Whether the current line went over [maxLineLength] and is skipped up
@@ -92,6 +93,7 @@ final class RuntimeLineParser {
   void _clearContinued() {
     _hasContinued = false;
     _continuedRunId = null;
+    _continuedStream = null;
     _continuedText = null;
   }
 
@@ -137,19 +139,24 @@ final class RuntimeLineParser {
   RuntimeLine? _join(RuntimeLine line) {
     final hadContinued = _hasContinued;
     final continuedRunId = _continuedRunId;
+    final continuedStream = _continuedStream;
     final continuedText = _continuedText;
     _clearContinued();
 
     if (line is! RuntimeRecord || !_isOutput(line)) return line;
 
     final lineRunId = line.fields['run_id'];
+    final lineStream = line.fields['stream'];
     final text = line.fields['text'] as String;
     final continues = line.fields['continues'] == true;
     if (expectedRunId != null && lineRunId != expectedRunId) {
       return continues ? null : line;
     }
 
-    if (hadContinued && continuedText != null && lineRunId == continuedRunId) {
+    if (hadContinued &&
+        continuedText != null &&
+        lineRunId == continuedRunId &&
+        lineStream == continuedStream) {
       if (continuedText.length + text.length > maxContinuedLength) {
         return const MalformedRecord();
       }
@@ -157,6 +164,7 @@ final class RuntimeLineParser {
       if (continues) {
         _hasContinued = true;
         _continuedRunId = continuedRunId;
+        _continuedStream = continuedStream;
         _continuedText = continuedText;
         return null;
       }
@@ -167,6 +175,7 @@ final class RuntimeLineParser {
       if (text.length > maxContinuedLength) return const MalformedRecord();
       _hasContinued = true;
       _continuedRunId = lineRunId;
+      _continuedStream = lineStream;
       _continuedText = StringBuffer(text);
       return null;
     }

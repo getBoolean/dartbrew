@@ -3,6 +3,11 @@
 #include "dart_api.h"
 #include "report.h"
 namespace ctr {
+// Per-application flag bits in Program::flags (offset 32, preserving the
+// 36-byte ABI checked by toolchain/native_layout_check.cc).
+constexpr uint32_t kProgramHasRomfs = 1u << 0;
+constexpr uint32_t kProgramEnableAsserts = 1u << 1;
+
 // Packaging supplies immutable linked images (AOT) or a retained kernel (JIT).
 // All buffers outlive Dart_Cleanup; the embedder does not load dynamic ELF files.
 struct Program {
@@ -11,7 +16,7 @@ struct Program {
   const uint8_t* kernel;
   intptr_t kernel_size;
   BuildIdentity build;
-  uint32_t has_romfs = 0;
+  uint32_t flags = 0;
 };
 class Embedder final : public Application {
  public:

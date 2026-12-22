@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:args/command_runner.dart';
 import 'package:dartbrew/src/commands/passthrough.dart';
 import 'package:dartbrew/src/process/process.dart';
+import 'package:dartbrew/src/sdk/sdk.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
@@ -79,17 +80,35 @@ void main() {
     expect(r.code, 3);
   });
 
-  test('--help and help <command> are forwarded to the host dart', () async {
-    for (final args in [
-      ['format', '--help'],
-      ['help', 'format'],
-    ]) {
-      final r = await run(args);
-      expect(r.sdk.calls('dart'), [
-        ['format', '--help'],
+  test(
+    '--help and help <command> [subcommand] are forwarded to the host dart',
+    () async {
+      for (final (args, expected) in [
+        (['format', '--help'], ['format', '--help']),
+        (['help', 'format'], ['format', '--help']),
+        (['help', 'pub', 'add'], ['pub', 'add', '--help']),
+        (['--sdk', '/ignored', 'help', 'pub', 'get'], ['pub', 'get', '--help']),
+      ]) {
+        final normalized = forwardHelpArguments(args);
+        if (args.first == '--sdk') {
+          expect(normalized, ['--sdk', '/ignored', ...expected]);
+        } else {
+          final r = await run(args);
+          expect(r.sdk.calls('dart'), [expected]);
+        }
+      }
+      expect(forwardHelpArguments(['help', 'compile', 'exe']), [
+        'help',
+        'compile',
       ]);
-    }
-  });
+      expect(forwardHelpArguments(['--sdk', '/x', 'help', 'compile', 'exe']), [
+        '--sdk',
+        '/x',
+        'help',
+        'compile',
+      ]);
+    },
+  );
 
   test('flags, -- and short options are not interpreted', () async {
     final r = await run(['fix', '--apply', '-x', '--', 'a']);
@@ -122,6 +141,10 @@ void main() {
   test('a .dart file suggests dartbrew run', () {
     final message = unsupportedInvocationMessage(['hello.dart']);
     expect(message, contains('dartbrew run hello.dart'));
+    expect(
+      unsupportedInvocationMessage(['--sdk', '/x', 'hello.dart']),
+      contains('dartbrew run hello.dart'),
+    );
     expect(unsupportedInvocationMessage(['format', 'hello.dart']), isNull);
     expect(unsupportedInvocationMessage(['--version']), isNull);
     expect(unsupportedInvocationMessage([]), isNull);
@@ -132,6 +155,30 @@ void main() {
     expect(r.code, 0);
     expect(r.sdk.calls('dart'), [
       ['info'],
+    ]);
+  });
+
+  test('root --sdk overrides default SDK directory for passthrough', () async {
+    final sdk = fakeSdk(tools: {'dart': 0});
+    final runner = CommandRunner<int>('dartbrew', 'test');
+    addSdkOption(runner.argParser);
+    for (final command in passthroughCommands(
+      sdkDir: () => throw StateError('default sdkDir should not be called'),
+      start:
+          (
+            exe,
+            args, {
+            workingDirectory,
+            environment,
+            mode = ProcessStartMode.normal,
+          }) => startStub(exe, args),
+    )) {
+      runner.addCommand(command);
+    }
+    final code = await runner.run(['--sdk', sdk.root.path, 'pub', 'get']);
+    expect(code, 0);
+    expect(sdk.calls('dart'), [
+      ['pub', 'get'],
     ]);
   });
 

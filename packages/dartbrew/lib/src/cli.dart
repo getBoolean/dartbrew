@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:args/args.dart';
 import 'package:args/command_runner.dart';
 
 import 'commands/compile.dart';
@@ -10,6 +11,7 @@ import 'commands/passthrough.dart';
 import 'commands/run.dart';
 import 'commands/test.dart';
 import 'errors.dart';
+import 'sdk/sdk.dart';
 
 /// The version injected at compile time with `-DDARTBREW_VERSION=<version>`.
 const version = String.fromEnvironment(
@@ -17,27 +19,50 @@ const version = String.fromEnvironment(
   defaultValue: 'development',
 );
 
-CommandRunner<int> createRunner() {
-  final runner =
-      CommandRunner<int>(
-          'dartbrew',
-          'A command-line utility for building, running and testing Dart '
-              'programs on homebrew targets.',
-        )
-        ..addCommand(createCommand())
-        ..addCommand(compileCommand())
-        // The terminal's stdin becomes the app's stdin (R3). It is opened
-        // only when an app connects.
-        ..addCommand(runCommand(input: () => stdin))
-        ..addCommand(
-          testCommand(
-            input: () => stdin,
-            // Ctrl-C still ends the report with its done event.
-            interrupts: ProcessSignal.sigint.watch,
-          ),
-        )
-        ..addCommand(devicesCommand())
-        ..addCommand(DoctorCommand());
+final class _DartbrewCommandRunner extends CommandRunner<int> {
+  final StringSink _out;
+
+  _DartbrewCommandRunner({StringSink? out})
+    : _out = out ?? stdout,
+      super(
+        'dartbrew',
+        'A command-line utility for building, running and testing Dart '
+            'programs on homebrew targets.',
+      ) {
+    argParser.addFlag(
+      'version',
+      negatable: false,
+      help: 'Print the dartbrew version.',
+    );
+    addSdkOption(argParser);
+  }
+
+  @override
+  Future<int?> runCommand(ArgResults topLevelResults) async {
+    if (topLevelResults.flag('version') && topLevelResults.command == null) {
+      _out.writeln(version);
+      return 0;
+    }
+    return super.runCommand(topLevelResults);
+  }
+}
+
+CommandRunner<int> createRunner({StringSink? out}) {
+  final runner = _DartbrewCommandRunner(out: out)
+    ..addCommand(createCommand())
+    ..addCommand(compileCommand())
+    // The terminal's stdin becomes the app's stdin (R3). It is opened
+    // only when an app connects.
+    ..addCommand(runCommand(input: () => stdin))
+    ..addCommand(
+      testCommand(
+        input: () => stdin,
+        // Ctrl-C still ends the report with its done event.
+        interrupts: ProcessSignal.sigint.watch,
+      ),
+    )
+    ..addCommand(devicesCommand())
+    ..addCommand(DoctorCommand());
   passthroughCommands().forEach(runner.addCommand);
   return runner;
 }
@@ -48,10 +73,6 @@ CommandRunner<int> createRunner() {
 /// [DartbrewException] with its own code, and a failed child process with
 /// its own code (70 when it has none).
 Future<int> runCli(List<String> arguments) async {
-  if (arguments.length == 1 && arguments.single == '--version') {
-    stdout.writeln(version);
-    return 0;
-  }
   final unsupported = unsupportedInvocationMessage(arguments);
   if (unsupported != null) {
     stderr.writeln(unsupported);

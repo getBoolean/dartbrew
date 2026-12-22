@@ -21,8 +21,12 @@ final class TestRecord {
   String? result;
 
   /// Errors that arrived before the test finished, kept until it does so a
-  /// compact report can print them with the final counts.
+  /// line reporter can print them with the final counts.
   final pendingErrors = <Map<String, Object?>>[];
+
+  /// Print messages that arrived before the test finished, kept so
+  /// [FailuresOnlyRenderer] can print them only if the test fails.
+  final pendingPrints = <String>[];
 
   TestRecord(this.id, this.name, this.suiteId);
 }
@@ -58,7 +62,7 @@ final class TestSession {
   final TestRenderer renderer;
 
   /// The time since the run started, used for event `time` fields and the
-  /// compact report's clock.
+  /// line report's clock.
   final Duration Function() elapsed;
 
   final suites = <int, String>{};
@@ -254,7 +258,11 @@ final class TestSession {
           );
         }
       case 'print':
-        if (event['message'] case final String message) _lastText = message;
+        if (event['message'] case final String message) {
+          _lastText = message;
+          final test = tests[event['testID']];
+          if (test != null && !test.done) test.pendingPrints.add(message);
+        }
       case 'error':
         final error = '${event['error']}';
         _lastText = error;
@@ -281,16 +289,23 @@ final class TestSession {
         }
     }
     renderer.event(this, event);
+    if (event['type'] == 'testDone') {
+      final test = tests[event['testID']];
+      if (test != null) {
+        test.pendingErrors.clear();
+        test.pendingPrints.clear();
+      }
+    }
   }
 
   void _noteIds(Map<String, Object?> event) {
-    for (final value in [
-      (event['suite'] as Map?)?['id'],
-      (event['group'] as Map?)?['id'],
-      (event['test'] as Map?)?['id'],
-      event['testID'],
-    ]) {
-      if (value is int) _nextId = math.max(_nextId, value + 1);
+    for (final container in [event['suite'], event['group'], event['test']]) {
+      if (container case {'id': final int id}) {
+        _nextId = math.max(_nextId, id + 1);
+      }
+    }
+    if (event['testID'] case final int id) {
+      _nextId = math.max(_nextId, id + 1);
     }
   }
 
@@ -322,13 +337,16 @@ final class TestSession {
   };
 }
 
-/// A `dart test`-style compact report for output that is not a terminal:
-/// one progress line per test, errors indented under their test, and a
-/// summary line.
-final class CompactRenderer implements TestRenderer {
+/// Shared line-oriented formatting for `compact`, `expanded`, and
+/// `failures-only` reporters.
+abstract base class _LineRenderer implements TestRenderer {
   final StringSink out;
+  final bool color;
 
-  CompactRenderer(this.out);
+  _LineRenderer(this.out, {this.color = false});
+
+  /// Whether a skipped test emits an explicit `[S]` line when it finishes.
+  bool get showSkipMarker => false;
 
   @override
   void start(TestSession session, int suiteCount) {}
@@ -337,20 +355,25 @@ final class CompactRenderer implements TestRenderer {
   void event(TestSession session, Map<String, Object?> event) {
     switch (event['type']) {
       case 'testStart':
-        final test = session.tests[(event['test'] as Map)['id']];
-        if (test != null) _line(session, _describe(session, test));
+        if (event['test'] case {'id': final int id}) {
+          final test = session.tests[id];
+          if (test != null) writeLine(session, describe(session, test));
+        }
       case 'print':
         out.writeln(event['message']);
       case 'error':
         final test = session.tests[event['testID']];
-        if (test != null && test.done) _error(session, test, event);
+        if (test != null && test.done) writeError(session, test, event);
       case 'testDone':
         final test = session.tests[event['testID']];
         if (test == null) break;
-        for (final error in test.pendingErrors) {
-          _error(session, test, error);
+        if (showSkipMarker && test.skipped && test.pendingErrors.isEmpty) {
+          final marker = color ? '\x1B[33m[S]\x1B[0m' : '[S]';
+          writeLine(session, '${describe(session, test)} $marker');
         }
-        test.pendingErrors.clear();
+        for (final error in test.pendingErrors) {
+          writeError(session, test, error);
+        }
     }
   }
 
@@ -369,43 +392,126 @@ final class CompactRenderer implements TestRenderer {
       0 => 'All tests passed!',
       _ => 'Some tests failed.',
     };
-    _line(session, message);
+    writeLine(session, message);
   }
 
   /// The command has already said why the run stopped.
   @override
   void stopped(TestSession session) {}
 
-  void _error(
+  void writeError(
     TestSession session,
     TestRecord test,
     Map<String, Object?> error,
   ) {
-    _line(session, '${_describe(session, test)} [E]');
+    final marker = color ? '\x1B[31m[E]\x1B[0m' : '[E]';
+    writeLine(session, '${describe(session, test)} $marker');
     out.writeln(_indent('${error['error']}'));
     final stack = '${error['stackTrace']}'.trimRight();
     if (stack.isNotEmpty) out.writeln(_indent(stack));
   }
 
-  String _describe(TestSession session, TestRecord test) {
+  String describe(TestSession session, TestRecord test) {
     final path = session.suites[test.suiteId];
     if (path == null || test.name == 'loading $path') return test.name;
     return '$path: ${test.name}';
   }
 
-  void _line(TestSession session, String message) {
+  void writeLine(TestSession session, String message) {
     final time = session.elapsed();
     final clock =
         '${time.inMinutes.toString().padLeft(2, '0')}:'
         '${(time.inSeconds % 60).toString().padLeft(2, '0')}';
-    final counts = StringBuffer('+${session.passed}');
-    if (session.skipped > 0) counts.write(' ~${session.skipped}');
-    if (session.failed > 0) counts.write(' -${session.failed}');
+    final passedText = color
+        ? '\x1B[32m+${session.passed}\x1B[0m'
+        : '+${session.passed}';
+    final counts = StringBuffer(passedText);
+    if (session.skipped > 0) {
+      counts.write(
+        color ? ' \x1B[33m~${session.skipped}\x1B[0m' : ' ~${session.skipped}',
+      );
+    }
+    if (session.failed > 0) {
+      counts.write(
+        color ? ' \x1B[31m-${session.failed}\x1B[0m' : ' -${session.failed}',
+      );
+    }
     out.writeln('$clock $counts: $message');
   }
 
   static String _indent(String text) =>
       const LineSplitter().convert(text).map((line) => '  $line').join('\n');
+}
+
+/// A `dart test`-style compact report for output that is not a terminal:
+/// one progress line per test, errors indented under their test, and a
+/// summary line.
+final class CompactRenderer extends _LineRenderer {
+  CompactRenderer(super.out, {super.color});
+}
+
+/// A `dart test`-style expanded report: prints every test line and explicit
+/// skip/error markers without overwriting lines.
+final class ExpandedRenderer extends _LineRenderer {
+  ExpandedRenderer(super.out, {super.color});
+
+  @override
+  bool get showSkipMarker => true;
+}
+
+/// A `dart test`-style `failures-only` report: omits passing and skipped test
+/// lines, printing only failing tests (with their buffered output/errors),
+/// runner notes, and the final summary.
+final class FailuresOnlyRenderer extends _LineRenderer {
+  FailuresOnlyRenderer(super.out, {super.color});
+
+  @override
+  void event(TestSession session, Map<String, Object?> event) {
+    switch (event['type']) {
+      case 'error':
+        final test = session.tests[event['testID']];
+        if (test != null && test.done) writeError(session, test, event);
+      case 'testDone':
+        final test = session.tests[event['testID']];
+        if (test == null) break;
+        if (test.result != 'success') {
+          for (final message in test.pendingPrints) {
+            out.writeln(message);
+          }
+          for (final error in test.pendingErrors) {
+            writeError(session, test, error);
+          }
+          if (test.pendingErrors.isEmpty) {
+            final marker = color ? '\x1B[31m[E]\x1B[0m' : '[E]';
+            writeLine(session, '${describe(session, test)} $marker');
+          }
+        }
+    }
+  }
+}
+
+/// A `dart test`-style `silent` reporter: produces no output while still
+/// letting [TestSession] compute the exit code.
+final class SilentRenderer implements TestRenderer {
+  const SilentRenderer();
+
+  @override
+  void start(TestSession session, int suiteCount) {}
+
+  @override
+  void event(TestSession session, Map<String, Object?> event) {}
+
+  @override
+  void output(String text) {}
+
+  @override
+  void note(String text) {}
+
+  @override
+  void done(TestSession session, int exitCode) {}
+
+  @override
+  void stopped(TestSession session) {}
 }
 
 /// The public JSON reporter protocol: one event per line on [out], with the
