@@ -30,17 +30,18 @@ constexpr char kTempDart[] = "/dartbrew/tmp";
 struct Run {
   ctr::Runner runner;
   ctr::Report report;
+  ctr::IsolateGroupContext group;
   ctr::Completion completion;
   std::string script;
   std::vector<std::string> args;
   std::atomic<bool> done{false};
+  std::atomic<bool> keepalives_done{false};
   dart::ThreadJoinId join = dart::OSThread::kInvalidThreadJoinId;
 };
 void Execute(dart::uword parameter) {
   auto* run = reinterpret_cast<Run*>(parameter);
   run->join = dart::OSThread::GetCurrentThreadJoinId(dart::OSThread::Current());
-  ctr::Embedder application(ctr_program, run->runner, run->report,
-                            run->script.c_str(), run->args);
+  ctr::Embedder application(ctr_program, run->runner, run->group, run->args);
   run->completion = run->runner.Run(application, dart::bin::GetExitCode);
   run->done.store(true, std::memory_order_release);
 }
@@ -67,9 +68,11 @@ void Exited(int64_t code) { hooks.runner->Exit(code); }
 // kServicePriority preempts it.
 void SendKeepalives(void* parameter) {
   auto* run = static_cast<Run*>(parameter);
-  while (!run->done.load(std::memory_order_acquire)) {
+  while (!run->keepalives_done.load(std::memory_order_acquire)) {
     svcSleepThread(2000000000LL);
-    if (!run->done.load(std::memory_order_acquire)) run->report.Keepalive();
+    if (!run->keepalives_done.load(std::memory_order_acquire)) {
+      run->report.Keepalive();
+    }
   }
 }
 bool Entropy(uint8_t* buffer, intptr_t length) {
@@ -180,8 +183,13 @@ int main(int argc, char** argv) {
       dart::bin::SetExitHook(Exited);
       dart::bin::BootstrapDartIo();
       io = true;
+      run.group.report = &run.report;
+      run.group.script = run.script.c_str();
       Dart_InitializeParams params = {};
       params.version = DART_INITIALIZE_PARAMS_CURRENT_VERSION;
+      params.create_group = ctr::Embedder::CreateIsolateGroup;
+      params.initialize_isolate = ctr::Embedder::InitializeChildIsolate;
+      params.cleanup_isolate = ctr::Embedder::CleanupChildIsolate;
       params.entropy_source = Entropy;
       // No service/kernel isolate or executable-page probe.
       error = Dart_Initialize(&params);
@@ -189,13 +197,14 @@ int main(int argc, char** argv) {
       else initialized = true;
     }
     if (initialized) {
+      Thread keepalives = nullptr;
       if (dart::OSThread::TryStart("CTR application", Execute,
                                   reinterpret_cast<dart::uword>(&run)) != 0) {
         run.report.Output("application runner creation failed");
       } else {
         bool input_lost = false;
-        Thread keepalives = threadCreate(SendKeepalives, &run, 4 * 1024,
-                                         dart::ctr::kServicePriority, 0, false);
+        keepalives = threadCreate(SendKeepalives, &run, 4 * 1024,
+                                  dart::ctr::kServicePriority, 0, false);
         // Stopping also ends stdin, so a program blocked reading it returns.
         while (!run.done.load(std::memory_order_acquire)) {
           if (!aptMainLoop()) { run.runner.RequestStop(); standard_input.Stop(); }
@@ -213,21 +222,23 @@ int main(int argc, char** argv) {
           gspWaitForVBlank();
         }
         dart::OSThread::Join(run.join);
-        if (keepalives) {
-          threadJoin(keepalives, U64_MAX);
-          threadFree(keepalives);
-        }
         if (input_lost)
           run.report.Output("CTR input shared memory became unavailable");
       }
-      // The isolate is gone: release dart:io threads still waiting for stdin,
-      // then stop the event handler before the VM, so no late timer or socket
-      // event posts into a VM being torn down.
+      // Reject late child-isolate spawns, unblock any child waiting on stdin,
+      // then shut down the VM (killing and joining remaining child isolates
+      // while EventHandler, IOService, Report, and keepalives remain alive).
+      run.group.BeginShutdown();
       standard_input.Stop();
-      dart::bin::CleanupDartIo();
-      io = false;
       error = Dart_Cleanup();
       if (error) { cleanup = false; run.report.Output(error); free(error); }
+      run.keepalives_done.store(true, std::memory_order_release);
+      if (keepalives) {
+        threadJoin(keepalives, U64_MAX);
+        threadFree(keepalives);
+      }
+      dart::bin::CleanupDartIo();
+      io = false;
     }
     if (io) dart::bin::CleanupDartIo();
     if (romfs_mounted) {

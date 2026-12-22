@@ -59,5 +59,46 @@ int main() {
         std::chrono::milliseconds(10));
   CHECK(mutex.IsOwnedByCurrentThread());
   mutex.Unlock();
+  // Multi-waiter Notify / NotifyAll stress test with zero lost wakeups.
+  {
+    Mutex m;
+    ConditionVariable q;
+    constexpr int kWorkers = 8;
+    int slots = 2;
+    int completed = 0;
+    std::thread workers[kWorkers];
+    for (int i = 0; i < kWorkers; ++i) {
+      workers[i] = std::thread([&, i] {
+        for (int round = 0; round < 20; ++round) {
+          m.Lock();
+          while (slots == 0) {
+            if ((i & 1) == 0) {
+              q.Wait(&m);
+            } else {
+              q.Wait(&m, 5);
+            }
+          }
+          --slots;
+          m.Unlock();
+          std::this_thread::yield();
+          m.Lock();
+          ++slots;
+          q.Notify();
+          m.Unlock();
+        }
+        m.Lock();
+        ++completed;
+        q.NotifyAll();
+        m.Unlock();
+      });
+    }
+    m.Lock();
+    while (completed < kWorkers) {
+      q.Wait(&m);
+    }
+    m.Unlock();
+    for (auto &w : workers) w.join();
+    CHECK(slots == 2);
+  }
   puts("CTR synchronization adapter: signal, timeout units, ownership passed");
 }

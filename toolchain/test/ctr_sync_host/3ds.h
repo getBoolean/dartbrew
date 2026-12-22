@@ -9,10 +9,16 @@
 #include <mutex>
 using Handle = uint32_t;
 using Thread = void *;
+using s32 = int32_t;
 using u32 = uint32_t;
 using Result = int32_t;
 using s64 = int64_t;
 using u64 = uint64_t;
+enum ArbitrationType {
+  ARBITRATION_SIGNAL = 0,
+  ARBITRATION_WAIT_IF_LESS_THAN = 1,
+  ARBITRATION_WAIT_IF_LESS_THAN_TIMEOUT = 3,
+};
 constexpr u32 CUR_PROCESS_HANDLE = 1;
 constexpr int64_t SYSCLOCK_ARM11 = 268123480;
 constexpr u32 MEMPERM_READ = 1;
@@ -72,3 +78,40 @@ inline int CondVar_WaitTimeout(CondVar *cv, LightLock *mutex, int64_t ns) {
 }
 inline void CondVar_Signal(CondVar *cv) { cv->notify_one(); }
 inline void CondVar_Broadcast(CondVar *cv) { cv->notify_all(); }
+namespace ctr_sync_host_detail {
+inline std::mutex &ArbiterMutex() {
+  static std::mutex m;
+  return m;
+}
+inline std::condition_variable &ArbiterCv() {
+  static std::condition_variable cv;
+  return cv;
+}
+} // namespace ctr_sync_host_detail
+inline Result syncArbitrateAddress(s32 *addr, ArbitrationType type, s32 value) {
+  std::unique_lock<std::mutex> lock(ctr_sync_host_detail::ArbiterMutex());
+  if (type == ARBITRATION_SIGNAL) {
+    ctr_sync_host_detail::ArbiterCv().notify_all();
+    return 0;
+  }
+  if (type == ARBITRATION_WAIT_IF_LESS_THAN) {
+    while (__atomic_load_n(addr, __ATOMIC_ACQUIRE) < value) {
+      ctr_sync_host_detail::ArbiterCv().wait(lock);
+    }
+    return 0;
+  }
+  return -1;
+}
+inline Result syncArbitrateAddressWithTimeout(s32 *addr, ArbitrationType type,
+                                              s32 value, s64 timeout_ns) {
+  std::unique_lock<std::mutex> lock(ctr_sync_host_detail::ArbiterMutex());
+  if (type == ARBITRATION_WAIT_IF_LESS_THAN_TIMEOUT) {
+    if (__atomic_load_n(addr, __ATOMIC_ACQUIRE) < value) {
+      ctr_sync_host_detail::ArbiterCv().wait_for(
+          lock, std::chrono::nanoseconds(timeout_ns),
+          [&] { return __atomic_load_n(addr, __ATOMIC_ACQUIRE) >= value; });
+    }
+    return 0;
+  }
+  return -1;
+}

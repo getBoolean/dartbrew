@@ -1,6 +1,10 @@
 #ifndef CTR_EMBEDDER_H_
 #define CTR_EMBEDDER_H_
+#include <cstdint>
+#include <string>
+#include <vector>
 #include "dart_api.h"
+#include "isolate_context.h"
 #include "report.h"
 namespace ctr {
 // Per-application flag bits in Program::flags (offset 32, preserving the
@@ -18,35 +22,44 @@ struct Program {
   BuildIdentity build;
   uint32_t flags = 0;
 };
+
 class Embedder final : public Application {
  public:
-  // |script| is dart:io's Platform.script: the application file in the CTR
-  // path model ("/3ds/x.3dsx"), or empty when argv names none.
+  // |group| must outlive Dart_Cleanup(); its |script| is dart:io's
+  // Platform.script ("/3ds/x.3dsx" or empty when argv names none).
   Embedder(const Program& program,
            Runner& runner,
-           Report& report,
-           const char* script = nullptr,
+           IsolateGroupContext& group,
            std::vector<std::string> args = {})
       : program_(program),
         runner_(runner),
-        report_(report),
-        script_(script),
+        group_(group),
         args_(std::move(args)) {}
   bool Bootstrap() override;
   bool HasLivePorts() override;
   bool HandleMessage() override;
   void ShutdownIsolate() override;
 
+  // Dart_InitializeParams callbacks for public isolates.
+  static bool InitializeChildIsolate(void** child_callback_data, char** error);
+  static void CleanupChildIsolate(void* isolate_group_data, void* isolate_data);
+  static Dart_Isolate CreateIsolateGroup(const char* script_uri,
+                                         const char* main,
+                                         const char* package_root,
+                                         const char* package_config,
+                                         Dart_IsolateFlags* flags,
+                                         void* isolate_data,
+                                         char** error);
+
  private:
   bool Check(Dart_Handle result);
+  static Dart_Handle ConfigureIsolate(const char* script);
   static void Notify(Dart_Isolate isolate);
   static Dart_NativeFunction Resolve(Dart_Handle name, int argc, bool* scope);
   static void Print(Dart_NativeArguments args);
-  static Embedder* Current();
   const Program& program_;
   Runner& runner_;
-  Report& report_;
-  const char* script_;
+  IsolateGroupContext& group_;
   std::vector<std::string> args_;
   Dart_Isolate isolate_ = nullptr;
 };

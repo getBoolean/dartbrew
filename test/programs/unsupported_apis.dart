@@ -4,8 +4,6 @@ import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
 
-void _entry(Object? message) {}
-
 String _clip(Object error) {
   final text = error.toString().replaceAll(RegExp(r'\s+'), ' ');
   return text.length > 120 ? text.substring(0, 120) : text;
@@ -33,8 +31,12 @@ Future<void> main(List<String> args) async {
     socket.destroy();
   });
   await _area('process', () => Process.run('echo', ['probe']));
-  await _area('isolate', () async {
-    final isolate = await Isolate.spawn(_entry, null);
+  await _area('isolate_spawn_uri', () async {
+    final isolate = await Isolate.spawnUri(
+      Uri.parse('file:///missing.dart'),
+      [],
+      null,
+    );
     isolate.kill();
   });
   await _area('ffi', () => DynamicLibrary.open('libprobe_missing.so'));

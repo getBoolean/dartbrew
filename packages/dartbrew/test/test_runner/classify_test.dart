@@ -25,10 +25,13 @@ void main() {
     'FileSystemException: File system watching is not supported on this '
             'platform':
         'file system watching',
-    'IsolateSpawnException: Unable to spawn isolate: no isolate group':
-        'isolates',
-    // Observed on a New 3DS (AOT and JIT).
-    'Unsupported operation: Isolate.spawn': 'isolates',
+    'IsolateSpawnException: Unable to spawn isolate: '
+            'Isolate.spawnUri is not supported on CTR':
+        'Isolate.spawnUri',
+    "IsolateSpawnException: Unable to canonicalize uri "
+            "'file:///missing.dart': no library tag handler found.":
+        'Isolate.spawnUri',
+    'Unsupported operation: Isolate.spawnUri': 'Isolate.spawnUri',
     "Invalid argument(s): Failed to load dynamic library 'libx.so'": 'FFI',
     "Unsupported operation: Can't connect to the test runner.\n"
             'spawnHybridUri() is currently only supported within "dart test".':
@@ -83,6 +86,12 @@ void main() {
     expect(
       classifyUnsupported(
         'OSError: EIO\n#0      ProcessInfo_CurrentRSS (dart:io)',
+      ),
+      isNull,
+    );
+    expect(
+      classifyUnsupported(
+        'IsolateSpawnException: Unable to spawn isolate: Bad state: boom',
       ),
       isNull,
     );
