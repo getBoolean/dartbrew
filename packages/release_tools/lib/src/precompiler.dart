@@ -520,6 +520,7 @@ Future<Map<String, Object?>> buildPrecompiler(
     host.os == HostOs.windows
         ? ['/nologo', '/O2', '/W3', wrapperSource, '/Fe:$wrapperOutput']
         : [
+            if (host.os == HostOs.macos) '-mmacosx-version-min=14.0',
             if (macosSysroot != null && macosSysroot.isNotEmpty) ...[
               '-isysroot',
               macosSysroot,
