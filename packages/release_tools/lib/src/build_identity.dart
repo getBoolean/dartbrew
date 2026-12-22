@@ -2,7 +2,10 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:dartbrew/sdk_manifest.dart' show BuildMode;
 import 'package:path/path.dart' as p;
+
+export 'package:dartbrew/sdk_manifest.dart' show BuildMode;
 
 /// A separately configured part of the patched Dart SDK build.
 enum SdkComponent {
@@ -15,9 +18,6 @@ enum SdkComponent {
   /// The ARM runtime archives linked into CTR apps.
   target,
 }
-
-/// Which runtime graph a component is built for.
-enum BuildMode { aot, jit }
 
 /// The composed linker specs file a [TargetProfile] links with.
 final class LinkSpecs {

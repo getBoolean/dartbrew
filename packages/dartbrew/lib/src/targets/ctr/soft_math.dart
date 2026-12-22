@@ -1,8 +1,9 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:dartbrew/src/sdk.dart' show fileDigest;
 import 'package:path/path.dart' as p;
+
+import '../../sdk/sdk.dart' show fileDigest;
 
 const _exports = {
   'CtrLibmPow',

@@ -36,12 +36,24 @@ final class RuntimeLineParser {
   /// The longest line kept, in bytes, without its line ending.
   static const maxLineLength = 64 * 1024;
 
+  /// The longest continued output text kept across `"continues": true`
+  /// records, in UTF-16 code units.
+  static const maxContinuedLength = 2 * 1024 * 1024;
+
   static final _prefixBytes = utf8.encode(prefix);
+
+  /// When set, `"continues": true` records for any other `run_id` are dropped
+  /// without buffering.
+  final String? expectedRunId;
+
+  RuntimeLineParser({this.expectedRunId});
 
   final _pending = <int>[];
 
-  /// The output record whose text the next output record continues.
-  RuntimeRecord? _continued;
+  /// The open continuation's `run_id` and accumulated text, if any.
+  var _hasContinued = false;
+  Object? _continuedRunId;
+  StringBuffer? _continuedText;
 
   /// Whether the current line went over [maxLineLength] and is skipped up
   /// to its LF.
@@ -73,8 +85,14 @@ final class RuntimeLineParser {
     } else {
       _emit(lines);
     }
-    _continued = null;
+    _clearContinued();
     return lines;
+  }
+
+  void _clearContinued() {
+    _hasContinued = false;
+    _continuedRunId = null;
+    _continuedText = null;
   }
 
   void _append(List<int> chunk, int start, int end, List<RuntimeLine> lines) {
@@ -117,25 +135,42 @@ final class RuntimeLineParser {
   /// Joins [line] to the continued output record, if any; null while more of
   /// the text is to come.
   RuntimeLine? _join(RuntimeLine line) {
-    final continued = _continued;
-    _continued = null;
-    var joined = line;
-    if (continued != null &&
-        line is RuntimeRecord &&
-        _isOutput(line) &&
-        line.fields['run_id'] == continued.fields['run_id']) {
-      joined = RuntimeRecord({
-        ...line.fields,
-        'text': '${continued.fields['text']}${line.fields['text']}',
-      });
+    final hadContinued = _hasContinued;
+    final continuedRunId = _continuedRunId;
+    final continuedText = _continuedText;
+    _clearContinued();
+
+    if (line is! RuntimeRecord || !_isOutput(line)) return line;
+
+    final lineRunId = line.fields['run_id'];
+    final text = line.fields['text'] as String;
+    final continues = line.fields['continues'] == true;
+    if (expectedRunId != null && lineRunId != expectedRunId) {
+      return continues ? null : line;
     }
-    if (joined is RuntimeRecord &&
-        _isOutput(joined) &&
-        joined.fields['continues'] == true) {
-      _continued = joined;
+
+    if (hadContinued && continuedText != null && lineRunId == continuedRunId) {
+      if (continuedText.length + text.length > maxContinuedLength) {
+        return const MalformedRecord();
+      }
+      continuedText.write(text);
+      if (continues) {
+        _hasContinued = true;
+        _continuedRunId = continuedRunId;
+        _continuedText = continuedText;
+        return null;
+      }
+      return RuntimeRecord({...line.fields, 'text': continuedText.toString()});
+    }
+
+    if (continues) {
+      if (text.length > maxContinuedLength) return const MalformedRecord();
+      _hasContinued = true;
+      _continuedRunId = lineRunId;
+      _continuedText = StringBuffer(text);
       return null;
     }
-    return joined;
+    return line;
   }
 
   static bool _isOutput(RuntimeRecord record) =>

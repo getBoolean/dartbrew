@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 import 'package:yaml/yaml.dart';
 
 import 'default_icon.dart';
+import 'project_pubspec.dart';
 
 /// The title, description, author and icon Homebrew Launcher shows for an app.
 final class AppMetadata {
@@ -22,24 +23,15 @@ final class AppMetadata {
   });
 }
 
-/// The parsed root and `dartbrew:` map of [project]'s `pubspec.yaml`.
-///
-/// Absent pubspecs yield empty maps. Throws a [FormatException] when
-/// `dartbrew` is present and not a map, or when the file is not valid YAML.
-({File file, YamlMap root, YamlMap dartbrew}) readDartbrewPubspec(
-  String project,
-) {
-  final file = File(p.join(project, 'pubspec.yaml'));
-  final pubspec = file.existsSync()
-      ? loadYaml(file.readAsStringSync(), sourceUrl: file.uri)
-      : null;
-  final root = pubspec is YamlMap ? pubspec : YamlMap();
-  final overrides = root['dartbrew'] ?? YamlMap();
-  if (overrides is! YamlMap) {
-    throw FormatException('`dartbrew` in ${file.path} must be a map.');
-  }
-  return (file: file, root: root, dartbrew: overrides);
-}
+/// Maximum encoded PNG file size accepted for a project icon (8 MiB).
+const maxIconFileBytes = 8 * 1024 * 1024;
+
+/// Maximum width or height (in pixels) accepted for a project PNG icon.
+const maxIconDimension = 4096;
+
+/// Maximum decoded pixel count (`width * height`) accepted for a project PNG
+/// icon.
+const maxIconPixels = 16 * 1024 * 1024;
 
 /// Reads [AppMetadata] for the project in [project].
 ///
@@ -58,13 +50,64 @@ AppMetadata readAppMetadata(String project, {required String fallbackTitle}) {
   final iconPath = text(overrides, 'icon');
   Image? icon;
   if (iconPath != null) {
-    final path = p.join(project, iconPath);
-    final bytes = File(path).existsSync()
-        ? File(path).readAsBytesSync()
-        : throw FileSystemException('App icon not found', path);
-    icon =
-        decodePng(bytes) ??
-        (throw FormatException('App icon is not a PNG image: $path'));
+    final (:segments, :trailingSlash) = parseProjectRelativePath(
+      iconPath,
+      field: 'icon',
+      pubspecPath: file.path,
+    );
+    if (trailingSlash) {
+      throw FormatException(
+        'Declared icon "$iconPath" in ${file.path} must name a file, not a '
+        'directory.',
+      );
+    }
+    final projectRoot = p.normalize(p.absolute(project));
+    final (:resolvedPath, :type) = resolveSafeProjectEntry(
+      projectRoot,
+      segments,
+      declaration: iconPath,
+      field: 'icon',
+    );
+    if (type != FileSystemEntityType.file) {
+      throw FormatException(
+        'Declared icon "$iconPath" is not a regular file: $resolvedPath',
+      );
+    }
+    final iconFile = File(resolvedPath);
+    if (iconFile.lengthSync() > maxIconFileBytes) {
+      throw FormatException(
+        'App icon exceeds maximum size ($maxIconFileBytes bytes): '
+        '$resolvedPath',
+      );
+    }
+    final bytes = iconFile.readAsBytesSync();
+    final decoder = PngDecoder();
+    final DecodeInfo? info;
+    try {
+      info = decoder.startDecode(bytes);
+    } on ImageException {
+      throw FormatException('App icon is not a PNG image: $resolvedPath');
+    }
+    if (info == null) {
+      throw FormatException('App icon is not a PNG image: $resolvedPath');
+    }
+    if (info.width <= 0 ||
+        info.height <= 0 ||
+        info.width > maxIconDimension ||
+        info.height > maxIconDimension ||
+        info.width * info.height > maxIconPixels) {
+      throw FormatException(
+        'App icon dimensions (${info.width}x${info.height}) exceed safe '
+        'limits: $resolvedPath',
+      );
+    }
+    try {
+      icon =
+          decoder.decodeFrame(0) ??
+          (throw FormatException('App icon is not a PNG image: $resolvedPath'));
+    } on ImageException {
+      throw FormatException('App icon is not a PNG image: $resolvedPath');
+    }
   }
   return AppMetadata(
     title: text(overrides, 'title') ?? text(root, 'name') ?? fallbackTitle,

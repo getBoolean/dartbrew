@@ -2,8 +2,8 @@ import 'dart:io';
 
 import 'package:args/command_runner.dart';
 
-import '../devkitpro.dart';
-import '../sdk.dart';
+import '../sdk/devkitpro.dart';
+import '../sdk/sdk.dart';
 
 class DoctorCommand extends Command<int> {
   @override

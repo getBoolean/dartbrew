@@ -4,26 +4,22 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
-import 'package:yaml/yaml.dart';
 
-import '../../devkitpro.dart';
-import '../../process.dart';
-import '../../sdk.dart';
-import '../../stage_runner.dart';
+import '../../../sdk_manifest.dart' show BuildMode;
+import '../../device/run_identity.dart' show BuildRecord;
+import '../../process/process.dart';
+import '../../process/stage_runner.dart';
+import '../../sdk/devkitpro.dart';
+import '../../sdk/sdk.dart';
 import 'link_template.dart';
 import 'native_build.dart';
 import 'native_elf.dart';
+import 'project_assets.dart';
+import 'project_pubspec.dart';
 import 'romfs.dart';
 import 'smdh.dart';
 
-/// How the Dart program is carried in the application.
-enum BuildMode {
-  /// An AOT snapshot linked into the binary.
-  aot,
-
-  /// A kernel file run by the JIT VM.
-  jit,
-}
+export '../../../sdk_manifest.dart' show BuildMode;
 
 /// The longest fixture identity token the launcher's fixed fields hold.
 const fixtureMaxLength = 64;
@@ -35,28 +31,12 @@ final fixturePattern = RegExp('^[A-Za-z0-9_-]{1,$fixtureMaxLength}\$');
 /// or the entry file's base name when there is no pubspec name, reduced to
 /// [fixturePattern].
 String fixtureFor(String project, String entry) {
-  var token = (_pubspecName(project) ?? p.basenameWithoutExtension(entry))
+  var token = (readPubspecName(project) ?? p.basenameWithoutExtension(entry))
       .replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
   if (token.length > fixtureMaxLength) {
     token = token.substring(0, fixtureMaxLength);
   }
   return token.isEmpty ? 'app' : token;
-}
-
-/// The string `name` of [project]'s `pubspec.yaml`, or null when it has
-/// none. A pubspec that is not valid YAML also gives null; the build's
-/// `packages` stage reports it.
-String? _pubspecName(String project) {
-  final pubspec = File(p.join(project, 'pubspec.yaml'));
-  if (!pubspec.existsSync()) return null;
-  try {
-    return switch (loadYaml(pubspec.readAsStringSync())) {
-      {'name': final String name} => name,
-      _ => null,
-    };
-  } on YamlException {
-    return null;
-  }
 }
 
 /// The kernel compiler arguments that compile [entry] to [output] for
@@ -75,15 +55,51 @@ List<String> kernelArguments(
   entry,
 ];
 
+/// The inputs for building one CTR application via [buildCtrApplication].
+final class CtrBuildRequest {
+  final NativeSdk sdk;
+  final String project;
+  final String entry;
+  final BuildMode mode;
+  final String fixture;
+  final Directory work;
+  final File application;
+  final bool offline;
+  final ProcessStarter start;
+  final StringSink? warnings;
+  final Map<String, String>? environment;
+  final BuildProcesses? processes;
+
+  const CtrBuildRequest({
+    required this.sdk,
+    required this.project,
+    required this.entry,
+    required this.mode,
+    required this.fixture,
+    required this.work,
+    required this.application,
+    this.offline = false,
+    this.start = startProcess,
+    this.warnings,
+    this.environment,
+    this.processes,
+  });
+}
+
 /// The result of [buildCtrApplication].
-final class CtrBuild {
+final class CtrBuild implements BuildRecord {
   /// The written `.3dsx` file and its bytes.
   final File application;
   final Uint8List artifact;
+  @override
   final BuildMode mode;
+  @override
   final String fixture;
+  @override
   final String compatibility;
+  @override
   final String buildId;
+  @override
   final String artifactSha256;
   final String payloadSha256;
   final String elfSha256;
@@ -143,54 +159,57 @@ ${values.entries.map((e) => '${e.key}:\n.asciz ${jsonEncode(e.value)}').join('\n
 ''';
 }
 
-/// Compiles [entry] in [project] into the CTR binary [application].
+/// Compiles [request] into its CTR `.3dsx` binary.
 ///
 /// Runs the `packages` (only when the project has a `pubspec.yaml`),
 /// `kernel`, `snapshot` (AOT only), `assemble-payload`, `assemble-program`
 /// and `link` stages with the SDK's tools. Intermediate files, per-stage logs
-/// and `commands.json` go into [work], which must already exist. A failed
-/// stage throws a [StageFailure] and [application] is not written.
+/// and `commands.json` go into [CtrBuildRequest.work], which must already
+/// exist. A failed stage throws a [StageFailure] and the application file is
+/// not written.
 ///
-/// The application carries the project's title, description and icon (see
-/// [readAppMetadata]); these are read before any stage runs, and metadata
-/// warnings go to [warnings] (standard error by default).
-///
-/// [fixture] must match [fixturePattern]; see [fixtureFor].
-Future<CtrBuild> buildCtrApplication({
-  required NativeSdk sdk,
-  required String project,
-  required String entry,
-  required BuildMode mode,
-  required String fixture,
-  required Directory work,
-  required File application,
-  bool offline = false,
-  ProcessStarter start = startProcess,
-  StringSink? warnings,
-  Map<String, String>? environment,
-  BuildProcesses? processes,
-}) => BuildProcesses.scoped(start, (processes) async {
+/// Project metadata (SMDH) and declared `dartbrew.assets` (RomFS) are
+/// validated before any build stage runs.
+Future<CtrBuild> buildCtrApplication(
+  CtrBuildRequest request,
+) => BuildProcesses.scoped(request.start, (processes) async {
+  final sdk = request.sdk;
+  final project = request.project;
+  final entry = request.entry;
+  final mode = request.mode;
+  final fixture = request.fixture;
+  final work = request.work;
+
   final smdh = projectSmdh(
     project,
     fallbackTitle: p.basenameWithoutExtension(entry),
-    warnings: warnings ?? stderr,
+    warnings: request.warnings ?? stderr,
   );
   final assets = resolveProjectAssets(project);
   final romfs = assets == null ? null : encodeRomfs(assets);
   final romfsHash = romfs == null ? null : sha256.convert(romfs).toString();
-  final run = StageRunner(sdk, work, start: processes.start);
+
+  validateSafePubProject(project);
+  final packageConfig = File(
+    p.join(project, '.dart_tool', 'package_config.json'),
+  );
+
+  final run = SdkStageRunner(sdk, work, start: processes.start);
   final devkitPro = await DevkitPro.discover(
-    environment: environment,
+    environment: request.environment,
     start: processes.start,
   );
   final advice = devkitPro.mismatchAdvice(sdk.manifest.runtime.devkitPro);
   final aot = mode == BuildMode.aot;
 
-  final packageConfig = File(p.join(project, '.dart_tool/package_config.json'));
-  if (File(p.join(project, 'pubspec.yaml')).existsSync()) {
+  if (FileSystemEntity.typeSync(
+        p.join(project, 'pubspec.yaml'),
+        followLinks: false,
+      ) ==
+      FileSystemEntityType.file) {
     await run(
       'dart',
-      ['pub', 'get', if (offline) '--offline'],
+      ['pub', 'get', if (request.offline) '--offline'],
       'packages',
       cwd: project,
     );
@@ -266,8 +285,8 @@ Future<CtrBuild> buildCtrApplication({
   final native = await NativeBuild(
     sdk: sdk,
     devkitPro: devkitPro,
-    environment: environment,
-    start: start,
+    environment: request.environment,
+    start: request.start,
   ).build(mode: mode.name, sdkManifestSha256: sdkHash, processes: processes);
   final linkArguments = await ctrLinkArguments(
     runtime.linkTemplate,
@@ -293,9 +312,9 @@ Future<CtrBuild> buildCtrApplication({
   final elfHash = await fileDigest(elf);
   processes.check();
   final artifact = encode3dsx(elf.readAsBytesSync(), smdh: smdh, romfs: romfs);
-  application.writeAsBytesSync(artifact);
+  request.application.writeAsBytesSync(artifact);
   return CtrBuild(
-    application: application,
+    application: request.application,
     artifact: artifact,
     mode: mode,
     fixture: fixture,
@@ -308,4 +327,4 @@ Future<CtrBuild> buildCtrApplication({
     sdkHead: runtime.sdkHead,
     romfsSha256: romfsHash,
   );
-}, parent: processes);
+}, parent: request.processes);

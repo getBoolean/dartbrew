@@ -9,7 +9,6 @@ import 'build_identity.dart';
 import 'compile_plan.dart';
 import 'precompiler.dart';
 import 'sdk_build.dart';
-import 'stage_runner.dart';
 
 /// Collects the source and header closure from both configured target graphs.
 /// The returned document is the runtime record; probe data is producer-only.
@@ -50,7 +49,52 @@ Future<Map<String, Object?>> buildRuntime({
   );
   if (mismatches.isNotEmpty) throw SdkBuildFailure(mismatches.join('; '));
   final sourcePath = source.resolveSymbolicLinksSync();
-  Future<String> verifiedHead() async {
+  return _RuntimeBuilder(
+    repository: repository,
+    sourcePath: sourcePath,
+    manifestFile: manifestFile,
+    manifest: manifest,
+    profile: profile,
+    install: install,
+    devkitArmVersion: versions.devkitArm,
+    libctruVersion: versions.libctru,
+    buildRoot: buildRoot,
+    output: output,
+    genSnapshot: genSnapshot,
+    jobs: jobs,
+  ).run();
+}
+
+final class _RuntimeBuilder {
+  final Directory repository;
+  final String sourcePath;
+  final File manifestFile;
+  final Map<String, Object?> manifest;
+  final TargetProfile profile;
+  final DevkitPro install;
+  final String devkitArmVersion;
+  final String libctruVersion;
+  final Directory buildRoot;
+  final Directory output;
+  final File genSnapshot;
+  final int jobs;
+
+  _RuntimeBuilder({
+    required this.repository,
+    required this.sourcePath,
+    required this.manifestFile,
+    required this.manifest,
+    required this.profile,
+    required this.install,
+    required this.devkitArmVersion,
+    required this.libctruVersion,
+    required this.buildRoot,
+    required this.output,
+    required this.genSnapshot,
+    required this.jobs,
+  });
+
+  Future<String> _verifiedHead() async {
     final verified = await _output('python3', [
       p.join(repository.path, 'toolchain/bootstrap.py'),
       'verify',
@@ -68,19 +112,60 @@ Future<Map<String, Object?>> buildRuntime({
         as String;
   }
 
-  final head = await verifiedHead();
-  output.parent.createSync(recursive: true);
-  final work = await output.parent.createTemp('runtime-build-');
-  final bundle = Directory(p.join(work.path, 'component'))..createSync();
-  final run = StageRunner(work);
-  final units = <String, List<Map<String, Object>>>{};
-  final modes = <String, Map<String, String>>{};
-  final files = <String, File>{};
-  final licenses = <String>{};
-  final tools = p.join(repository.path, 'toolchain');
-  final dart = p.join(sourcePath, 'tools/sdks/dart-sdk/bin/dart');
-  final snapshotHashes = <String>{};
-  try {
+  Future<Map<String, Object?>> run() async {
+    final head = await _verifiedHead();
+    output.parent.createSync(recursive: true);
+    final work = await output.parent.createTemp('runtime-build-');
+    final bundle = Directory(p.join(work.path, 'component'))..createSync();
+    final run = StageRunner(work);
+    try {
+      final (:units, :modes, :files, :snapshotHash) = await _captureModes(head);
+      final shipped = await _stageBundleFiles(bundle, files, units);
+      final platform = await _buildPlatform(work, run);
+      await _copyFile(bundle, platform, 'platform.dill', shipped);
+      final record = {
+        'schema': 1,
+        'sdk_head': head,
+        'snapshot_hash': snapshotHash,
+        'platform': 'platform.dill',
+        'devkitpro': {'devkitARM': devkitArmVersion, 'libctru': libctruVersion},
+        'compile_plan': 'compile-plan.json',
+        'native_src': 'native-src',
+        'modes': modes,
+        'link_template': ctrLinkTemplate,
+        'files': shipped,
+      };
+      File(
+        p.join(bundle.path, 'runtime.json'),
+      ).writeAsStringSync(jsonEncode(record));
+      await _buildAndVerifyProbe(work, bundle, shipped, modes, platform, run);
+      if (await _verifiedHead() != head) {
+        throw const FormatException(
+          'Source identity changed while producing runtime',
+        );
+      }
+      await bundle.rename(output.path);
+      await work.delete(recursive: true);
+      return record;
+    } catch (_) {
+      stderr.writeln('Failed runtime build retained at ${work.path}');
+      rethrow;
+    }
+  }
+
+  Future<
+    ({
+      Map<String, List<Map<String, Object>>> units,
+      Map<String, Map<String, String>> modes,
+      Map<String, File> files,
+      String snapshotHash,
+    })
+  >
+  _captureModes(String head) async {
+    final units = <String, List<Map<String, Object>>>{};
+    final modes = <String, Map<String, String>>{};
+    final files = <String, File>{};
+    final snapshotHashes = <String>{};
     for (final mode in BuildMode.values) {
       final identity = BuildIdentity.of(
         manifest: manifest,
@@ -122,16 +207,23 @@ Future<Map<String, Object?>> buildRuntime({
         'Runtime snapshot hashes differ between modes',
       );
     }
-    final shipped = <String, String>{};
-    Future<void> copy(File file, String relative) async {
-      final dest = File(p.join(bundle.path, relative));
-      await dest.parent.create(recursive: true);
-      await file.copy(dest.path);
-      shipped[relative] = await _digest(dest);
-    }
+    return (
+      units: units,
+      modes: modes,
+      files: files,
+      snapshotHash: snapshotHashes.single,
+    );
+  }
 
+  Future<Map<String, String>> _stageBundleFiles(
+    Directory bundle,
+    Map<String, File> files,
+    Map<String, List<Map<String, Object>>> units,
+  ) async {
+    final shipped = <String, String>{};
+    final licenses = <String>{};
     for (final name in files.keys.toList()..sort()) {
-      await copy(files[name]!, 'native-src/$name');
+      await _copyFile(bundle, files[name]!, 'native-src/$name', shipped);
       final segments = p.split(name);
       if (segments.length > 3 &&
           segments[0] == 'sdk' &&
@@ -140,18 +232,24 @@ Future<Map<String, Object?>> buildRuntime({
       }
     }
     for (final name in licenses.toList()..sort()) {
-      await copy(
+      await _copyFile(
+        bundle,
         File(p.join(sourcePath, 'third_party', name, 'LICENSE')),
         'source-notices/$name.LICENSE',
+        shipped,
       );
     }
-    await copy(
+    await _copyFile(
+      bundle,
       File(p.join(sourcePath, 'LICENSE')),
       'source-notices/dart.LICENSE',
+      shipped,
     );
-    await copy(
+    await _copyFile(
+      bundle,
       File(p.join(repository.path, 'LICENSE')),
       'source-notices/dartbrew.LICENSE',
+      shipped,
     );
     final compilePlan = File(p.join(bundle.path, 'compile-plan.json'));
     compilePlan.writeAsStringSync(
@@ -162,11 +260,16 @@ Future<Map<String, Object?>> buildRuntime({
         'modes': units,
       }),
     );
-    shipped['compile-plan.json'] = await _digest(compilePlan);
-    // The front end writes a host-specific dependency sidecar beside its output.
-    final platform = File(p.join(work.path, 'platform.dill'));
+    shipped['compile-plan.json'] = await fileDigest(compilePlan);
+    return shipped;
+  }
+
+  Future<File> _buildPlatform(Directory work, StageRunner run) async {
+    final dart = p.join(sourcePath, 'tools/sdks/dart-sdk/bin/dart');
     final packages =
         '--packages=${p.join(sourcePath, '.dart_tool/package_config.json')}';
+    // The front end writes a host-specific dependency sidecar beside its output.
+    final platform = File(p.join(work.path, 'platform.dill'));
     await run.call(dart, [
       p.join(sourcePath, 'pkg/front_end/tool/compile_platform.dart'),
       '--target=vm',
@@ -187,25 +290,21 @@ Future<Map<String, Object?>> buildRuntime({
       p.join(repository.path, 'runtime/ctr/test/check_retention.dart'),
       platform.path,
     ], 'retention');
-    await copy(platform, 'platform.dill');
-    final record = {
-      'schema': 1,
-      'sdk_head': head,
-      'snapshot_hash': snapshotHashes.single,
-      'platform': 'platform.dill',
-      'devkitpro': {
-        'devkitARM': versions.devkitArm,
-        'libctru': versions.libctru,
-      },
-      'compile_plan': 'compile-plan.json',
-      'native_src': 'native-src',
-      'modes': modes,
-      'link_template': ctrLinkTemplate,
-      'files': shipped,
-    };
-    File(
-      p.join(bundle.path, 'runtime.json'),
-    ).writeAsStringSync(jsonEncode(record));
+    return platform;
+  }
+
+  Future<void> _buildAndVerifyProbe(
+    Directory work,
+    Directory bundle,
+    Map<String, String> shipped,
+    Map<String, Map<String, String>> modes,
+    File platform,
+    StageRunner run,
+  ) async {
+    final dart = p.join(sourcePath, 'tools/sdks/dart-sdk/bin/dart');
+    final packages =
+        '--packages=${p.join(sourcePath, '.dart_tool/package_config.json')}';
+    final tools = p.join(repository.path, 'toolchain');
     final probe = File(p.join(work.path, 'probe.dill'));
     final assembly = File(p.join(work.path, 'reference.S'));
     await run.call(dart, [
@@ -237,23 +336,24 @@ Future<Map<String, Object?>> buildRuntime({
     File(p.join(bundle.path, 'probe.json')).writeAsStringSync(
       jsonEncode({
         'kernel': 'probe.dill',
-        'kernel_sha256': await _digest(probe),
-        'assembly_sha256': await _digest(assembly),
-        'reference_precompiler_sha256': await _digest(genSnapshot),
+        'kernel_sha256': await fileDigest(probe),
+        'assembly_sha256': await fileDigest(assembly),
+        'reference_precompiler_sha256': await fileDigest(genSnapshot),
         'native_build': proof,
       }),
     );
-    if (await verifiedHead() != head) {
-      throw const FormatException(
-        'Source identity changed while producing runtime',
-      );
-    }
-    await bundle.rename(output.path);
-    await work.delete(recursive: true);
-    return record;
-  } catch (_) {
-    stderr.writeln('Failed runtime build retained at ${work.path}');
-    rethrow;
+  }
+
+  Future<void> _copyFile(
+    Directory bundle,
+    File file,
+    String relative,
+    Map<String, String> shipped,
+  ) async {
+    final destination = File(p.join(bundle.path, relative));
+    await destination.parent.create(recursive: true);
+    await file.copy(destination.path);
+    shipped[relative] = await fileDigest(destination);
   }
 }
 
@@ -269,7 +369,9 @@ Future<Map<String, Object>> _proveBundle({
   required int jobs,
   required List<String> cflags,
 }) async {
-  final manifestHash = await _digest(File(p.join(bundle.path, 'runtime.json')));
+  final manifestHash = await fileDigest(
+    File(p.join(bundle.path, 'runtime.json')),
+  );
   final native = NativeBuild.fromRuntime(
     files: shipped.keys,
     nativeSrc: 'native-src',
@@ -346,9 +448,9 @@ Future<Map<String, Object>> _proveBundle({
     ], 'verify-io-${mode.name}');
     final modeProof = <String, Object>{
       'barrier_check': 'pass',
-      'runtime_archive_sha256': await _digest(File(built.runtimeArchive)),
-      'io_archive_sha256': await _digest(File(built.ioArchive)),
-      'whole_io_link_sha256': await _digest(
+      'runtime_archive_sha256': await fileDigest(File(built.runtimeArchive)),
+      'io_archive_sha256': await fileDigest(File(built.ioArchive)),
+      'whole_io_link_sha256': await fileDigest(
         File(p.join(work.path, 'io-${mode.name}.elf')),
       ),
     };
@@ -389,15 +491,12 @@ Future<Map<String, Object>> _proveBundle({
       targetFile: install.targetFile,
     );
     await run.call(install.tool('ld'), args, 'link-hello');
-    modeProof['hello_elf_sha256'] = await _digest(
+    modeProof['hello_elf_sha256'] = await fileDigest(
       File(p.join(work.path, 'hello.elf')),
     );
   }
   return proof;
 }
-
-Future<String> _digest(File file) async =>
-    (await sha256.bind(file.openRead()).first).toString();
 
 Future<String> _output(
   String executable,

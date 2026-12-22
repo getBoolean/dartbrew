@@ -105,14 +105,19 @@ String? findAzahar(AzaharHost host) {
 ///
 /// `DARTBREW_AZAHAR_SDMC` wins. Otherwise Azahar's user directory is a
 /// portable `user/` next to the executable (Windows) or in the working
-/// directory (Linux, macOS) when it exists, else the per-OS default. A
-/// `qt-config.ini` (the Qt frontend dartbrew launches) or `emu.ini` in that
-/// user directory's `config/` with `[Data Storage] use_custom_storage=true`
-/// points the card at its `sdmc_directory`, `qt-config.ini` first; otherwise
-/// the card is the user directory's `sdmc/`.
+/// directory (Linux, macOS) when it exists (and does not reside inside an
+/// untrusted [projectDirectory]), else the per-OS default. A `qt-config.ini`
+/// (the Qt frontend dartbrew launches) or `emu.ini` in that user directory's
+/// `config/` with `[Data Storage] use_custom_storage=true` points the card at
+/// its `sdmc_directory`, `qt-config.ini` first; otherwise the card is the user
+/// directory's `sdmc/`.
 ///
 /// Throws a [DartbrewException] when the home directory is unknown.
-String azaharSdmc(String executable, AzaharHost host) {
+String azaharSdmc(
+  String executable,
+  AzaharHost host, {
+  String? projectDirectory,
+}) {
   if (host.environment['DARTBREW_AZAHAR_SDMC'] case final sdmc?
       when sdmc.isNotEmpty) {
     return host._absolute(sdmc);
@@ -121,7 +126,12 @@ String azaharSdmc(String executable, AzaharHost host) {
     host._windows ? p.dirname(executable) : host.currentDirectory,
     'user',
   );
-  final user = Directory(portable).existsSync()
+  final user =
+      _usePortableUserDirectory(
+        executable,
+        host,
+        projectDirectory: projectDirectory,
+      )
       ? portable
       : _defaultUserDirectory(host);
   for (final name in const ['qt-config.ini', 'emu.ini']) {
@@ -131,6 +141,65 @@ String azaharSdmc(String executable, AzaharHost host) {
   }
   return p.join(user, 'sdmc');
 }
+
+/// The working directory to launch Azahar in.
+///
+/// On Linux and macOS, avoids starting Azahar in [host.currentDirectory]
+/// whenever a `user/` entry (directory or symlink) exists there that was not
+/// selected as Azahar's portable user directory.
+String azaharWorkingDirectory(
+  String executable,
+  AzaharHost host, {
+  String? projectDirectory,
+}) {
+  if (host._windows) return host.currentDirectory;
+  final portable = p.join(host.currentDirectory, 'user');
+  final exists =
+      FileSystemEntity.typeSync(portable, followLinks: false) !=
+      FileSystemEntityType.notFound;
+  if (exists &&
+      !_usePortableUserDirectory(
+        executable,
+        host,
+        projectDirectory: projectDirectory,
+      )) {
+    return p.dirname(executable);
+  }
+  return host.currentDirectory;
+}
+
+bool _usePortableUserDirectory(
+  String executable,
+  AzaharHost host, {
+  String? projectDirectory,
+}) {
+  final portable = p.join(
+    host._windows ? p.dirname(executable) : host.currentDirectory,
+    'user',
+  );
+  if (FileSystemEntity.typeSync(portable, followLinks: false) !=
+      FileSystemEntityType.directory) {
+    return false;
+  }
+  if (host._windows || projectDirectory == null) return true;
+  final resolvedCwd = _canonicalDirectory(host.currentDirectory);
+  final resolvedProject = _canonicalDirectory(projectDirectory);
+  final resolvedExecutableDir = _canonicalDirectory(p.dirname(executable));
+  if (p.equals(resolvedCwd, resolvedExecutableDir)) return true;
+  return !_isAtOrWithin(resolvedProject, resolvedCwd) &&
+      !_isAtOrWithin(resolvedCwd, resolvedProject);
+}
+
+String _canonicalDirectory(String path) {
+  final normalized = p.normalize(p.absolute(path));
+  if (FileSystemEntity.typeSync(normalized) == FileSystemEntityType.directory) {
+    return Directory(normalized).resolveSymbolicLinksSync();
+  }
+  return normalized;
+}
+
+bool _isAtOrWithin(String root, String path) =>
+    p.equals(root, path) || p.isWithin(root, path);
 
 String _defaultUserDirectory(AzaharHost host) {
   String home() =>
@@ -157,7 +226,12 @@ String _defaultUserDirectory(AzaharHost host) {
 /// on `use_custom_storage`, else null. Qt's settings files spell the section
 /// `[Data%20Storage]`.
 String? _customSdmc(File config) {
-  if (!config.existsSync()) return null;
+  if (FileSystemEntity.typeSync(config.parent.path, followLinks: false) !=
+          FileSystemEntityType.directory ||
+      FileSystemEntity.typeSync(config.path, followLinks: false) !=
+          FileSystemEntityType.file) {
+    return null;
+  }
   String? section;
   var custom = false;
   String? sdmc;
@@ -181,5 +255,5 @@ String? _customSdmc(File config) {
     if (key == 'use_custom_storage') custom = value == 'true';
     if (key == 'sdmc_directory') sdmc = value;
   }
-  return custom && sdmc != null && sdmc.isNotEmpty ? sdmc : null;
+  return custom && sdmc != null && sdmc.isNotEmpty ? p.normalize(sdmc) : null;
 }

@@ -7,7 +7,7 @@ import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'package:release_tools/src/host.dart';
 import 'package:release_tools/src/precompiler.dart';
-import 'package:release_tools/src/stage_runner.dart';
+import 'package:dartbrew/native_build.dart' show StageFailure;
 import 'package:test/test.dart';
 
 String _sha(String text) => sha256.convert(utf8.encode(text)).toString();

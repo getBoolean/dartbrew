@@ -57,7 +57,7 @@ class _DevicesCommand extends Command<int> {
       throw UsageException('devices takes no arguments.', usage);
     }
     final seconds = num.tryParse(args.option('wait')!);
-    if (seconds == null || seconds < 0) {
+    if (seconds == null || !seconds.isFinite || seconds < 0) {
       throw UsageException('--wait must be a number of seconds.', usage);
     }
     final wait = Duration(milliseconds: (seconds * 1000).round());

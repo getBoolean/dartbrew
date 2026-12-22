@@ -1,11 +1,5 @@
 import 'dart:collection';
-import 'dart:io';
 import 'dart:typed_data';
-
-import 'package:path/path.dart' as p;
-import 'package:yaml/yaml.dart';
-
-import 'smdh.dart';
 
 const _headerSize = 0x28;
 const _dirEntryFixedSize = 0x18;
@@ -32,205 +26,22 @@ final class RomfsAssetTree {
        files = Map.unmodifiable(files);
 }
 
-/// Resolves `dartbrew.assets` from [project]'s `pubspec.yaml`.
-///
-/// Returns `null` when there is no `pubspec.yaml`, no `dartbrew.assets` key,
-/// or an empty asset list. Otherwise walks every declared project-relative file
-/// and directory, coalesces overlapping declarations, includes empty files and
-/// empty directories, and sorts entries by canonical image path.
-///
-/// Throws a [FormatException] for malformed lists, invalid/absolute/escaping
-/// paths, trailing slashes on files, or symbolic links/junctions anywhere along
-/// a declared path or inside a declared directory. Throws a
-/// [FileSystemException] when a declared entry does not exist.
-RomfsAssetTree? resolveProjectAssets(String project) {
-  final (:file, root: _, :dartbrew) = readDartbrewPubspec(project);
-  if (!dartbrew.containsKey('assets')) return null;
-  final raw = dartbrew['assets'];
-  if (raw is! YamlList) {
-    throw FormatException(
-      '`dartbrew.assets` in ${file.path} must be a list of relative paths.',
-    );
-  }
-  if (raw.isEmpty) return null;
-
-  final projectRoot = p.normalize(p.absolute(project));
-  final directories = SplayTreeSet<String>();
-  final fileSources = SplayTreeMap<String, File>();
-
-  void addAncestors(List<String> segments) {
-    for (var i = 1; i < segments.length; i++) {
-      directories.add(segments.sublist(0, i).join('/'));
-    }
-  }
-
-  void walkDirectory(
-    Directory directory,
-    String canonicalPrefix,
-    String declaration,
-  ) {
-    final children = directory.listSync(followLinks: false)
-      ..sort((a, b) => p.basename(a.path).compareTo(p.basename(b.path)));
-    for (final child in children) {
-      final childType = FileSystemEntity.typeSync(
-        child.path,
-        followLinks: false,
-      );
-      final name = p.basename(child.path);
-      final canonical = '$canonicalPrefix/$name';
-      if (child is Link || childType == FileSystemEntityType.link) {
-        throw FormatException(
-          'Declared asset "$declaration" contains a symbolic link or junction: '
-          '${child.path}',
-        );
-      }
-      if (childType == FileSystemEntityType.directory) {
-        directories.add(canonical);
-        walkDirectory(Directory(child.path), canonical, declaration);
-      } else if (childType == FileSystemEntityType.file) {
-        fileSources[canonical] = File(child.path);
-      } else {
-        throw FormatException(
-          'Declared asset "$declaration" contains an unsupported entry: '
-          '${child.path}',
-        );
-      }
-    }
-  }
-
-  for (final item in raw) {
-    if (item is! String || item.isEmpty) {
-      throw FormatException(
-        'Each `dartbrew.assets` entry in ${file.path} must be a non-empty '
-        'string path (got: $item).',
-      );
-    }
-    final (:segments, :trailingSlash) = _parseDeclaration(item, file.path);
-
-    // Check every path component inside the project root without following
-    // links so symlinks and Windows junctions are always caught.
-    var current = projectRoot;
-    for (var i = 0; i < segments.length; i++) {
-      current = p.join(current, segments[i]);
-      final type = FileSystemEntity.typeSync(current, followLinks: false);
-      if (type == FileSystemEntityType.link) {
-        throw FormatException(
-          'Declared asset "$item" contains a symbolic link or junction: '
-          '$current',
-        );
-      }
-      if (type == FileSystemEntityType.notFound) {
-        throw FileSystemException(
-          'Declared asset "$item" was not found',
-          p.joinAll([projectRoot, ...segments]),
-        );
-      }
-      if (i < segments.length - 1 && type != FileSystemEntityType.directory) {
-        throw FileSystemException(
-          'Declared asset "$item" has a non-directory parent',
-          current,
-        );
-      }
-    }
-    if (!p.isWithin(projectRoot, current)) {
-      throw FormatException(
-        'Declared asset "$item" escapes the project directory.',
-      );
-    }
-
-    final targetType = FileSystemEntity.typeSync(current, followLinks: false);
-    final canonical = segments.join('/');
-    if (targetType == FileSystemEntityType.file) {
-      if (trailingSlash) {
-        throw FormatException(
-          'Declared asset "$item" ends with a slash but is a file, not a '
-          'directory.',
-        );
-      }
-      addAncestors(segments);
-      fileSources[canonical] = File(current);
-    } else if (targetType == FileSystemEntityType.directory) {
-      addAncestors(segments);
-      directories.add(canonical);
-      walkDirectory(Directory(current), canonical, item);
-    } else {
-      throw FormatException(
-        'Declared asset "$item" is not a regular file or directory.',
-      );
-    }
-  }
-
-  final files = SplayTreeMap<String, Uint8List>();
-  for (final MapEntry(key: path, value: source) in fileSources.entries) {
-    files[path] = source.readAsBytesSync();
-  }
-  return RomfsAssetTree(directories: directories.toList(), files: files);
-}
-
-({List<String> segments, bool trailingSlash}) _parseDeclaration(
-  String declaration,
-  String pubspecPath,
-) {
-  if (declaration.contains('\x00')) {
-    throw FormatException(
-      'Declared asset "$declaration" in $pubspecPath contains a NUL byte.',
-    );
-  }
-  if (declaration.startsWith('/') ||
-      declaration.startsWith(r'\') ||
-      RegExp(r'^[A-Za-z]:').hasMatch(declaration) ||
-      p.isAbsolute(declaration) ||
-      p.posix.isAbsolute(declaration) ||
-      p.windows.isAbsolute(declaration)) {
-    throw FormatException(
-      'Declared asset "$declaration" in $pubspecPath must be a project-'
-      'relative path, not absolute.',
-    );
-  }
-  if (declaration.contains(':')) {
-    throw FormatException(
-      'Declared asset "$declaration" in $pubspecPath contains an invalid '
-      '":" character.',
-    );
-  }
-  final trailingSlash = declaration.endsWith('/') || declaration.endsWith(r'\');
-  final rawSegments = declaration.split(RegExp(r'[/\\]'));
-  if (trailingSlash) {
-    while (rawSegments.isNotEmpty && rawSegments.last.isEmpty) {
-      rawSegments.removeLast();
-    }
-  }
-  final segments = <String>[];
-  for (final segment in rawSegments) {
-    if (segment.isEmpty) {
-      throw FormatException(
-        'Declared asset "$declaration" in $pubspecPath contains an empty path '
-        'segment.',
-      );
-    }
-    if (segment == '..') {
-      throw FormatException(
-        'Declared asset "$declaration" in $pubspecPath must not escape the '
-        'project directory.',
-      );
-    }
-    if (segment == '.') continue;
-    segments.add(segment);
-  }
-  if (segments.isEmpty) {
-    throw FormatException(
-      'Declared asset "$declaration" in $pubspecPath must name a file or '
-      'directory inside the project.',
-    );
-  }
-  return (segments: segments, trailingSlash: trailingSlash);
-}
-
 /// Encodes [assets] as a deterministic CTR RomFS Level 3 image.
 ///
 /// Entry names are encoded as UTF-16LE and traversed in canonical sorted order.
 /// File data blocks are 4-byte aligned, matching `mkromfs3ds` / `3dsxtool`.
 Uint8List encodeRomfs(RomfsAssetTree assets) {
+  final root = _buildTree(assets);
+  final (:dirCount, :fileCount) = _countNodes(root);
+  final encoder = _RomfsEncoder(
+    dirBuckets: _hashTableSize(dirCount),
+    fileBuckets: _hashTableSize(fileCount),
+  );
+  encoder.layout(root, null);
+  return encoder.emit();
+}
+
+_DirNode _buildTree(RomfsAssetTree assets) {
   final root = _DirNode('');
 
   _DirNode ensureDirectory(List<String> segments) {
@@ -270,31 +81,40 @@ Uint8List encodeRomfs(RomfsAssetTree assets) {
     }
     parent.files[name] = _FileNode(name, bytes);
   }
+  return root;
+}
 
+({int dirCount, int fileCount}) _countNodes(_DirNode root) {
   var dirCount = 0;
   var fileCount = 0;
-  void countNodes(_DirNode node) {
+  void visit(_DirNode node) {
     dirCount++;
     fileCount += node.files.length;
     for (final child in node.directories.values) {
-      countNodes(child);
+      visit(child);
     }
   }
 
-  countNodes(root);
+  visit(root);
+  return (dirCount: dirCount, fileCount: fileCount);
+}
 
-  final dirBuckets = _hashTableSize(dirCount);
-  final fileBuckets = _hashTableSize(fileCount);
-  final dirHashTable = Uint32List(dirBuckets)
-    ..fillRange(0, dirBuckets, _emptyEntry);
-  final fileHashTable = Uint32List(fileBuckets)
-    ..fillRange(0, fileBuckets, _emptyEntry);
-
+final class _RomfsEncoder {
+  final int dirBuckets;
+  final int fileBuckets;
+  final Uint32List dirHashTable;
+  final Uint32List fileHashTable;
   final orderedDirs = <_DirNode>[];
   final orderedFiles = <_FileNode>[];
   var dirMetaSize = 0;
   var fileMetaSize = 0;
   var dataCursor = 0;
+
+  _RomfsEncoder({required this.dirBuckets, required this.fileBuckets})
+    : dirHashTable = Uint32List(dirBuckets)
+        ..fillRange(0, dirBuckets, _emptyEntry),
+      fileHashTable = Uint32List(fileBuckets)
+        ..fillRange(0, fileBuckets, _emptyEntry);
 
   void layout(_DirNode dir, _DirNode? parent) {
     dir.parentOffset = parent == null ? 0 : parent.offset;
@@ -339,74 +159,83 @@ Uint8List encodeRomfs(RomfsAssetTree assets) {
     }
   }
 
-  layout(root, null);
-
-  final dirHashTableOffset = _headerSize;
-  final dirHashTableSize = dirBuckets * 4;
-  final dirMetaOffset = dirHashTableOffset + dirHashTableSize;
-  final fileHashTableOffset = dirMetaOffset + dirMetaSize;
-  final fileHashTableSize = fileBuckets * 4;
-  final fileMetaOffset = fileHashTableOffset + fileHashTableSize;
-  final fileDataOffset = fileMetaOffset + fileMetaSize;
-  final totalSize = fileDataOffset + dataCursor;
-
-  final output = Uint8List(totalSize);
-  final view = ByteData.sublistView(output);
-
-  view
-    ..setUint32(0x00, _headerSize, Endian.little)
-    ..setUint32(0x04, dirHashTableOffset, Endian.little)
-    ..setUint32(0x08, dirHashTableSize, Endian.little)
-    ..setUint32(0x0c, dirMetaOffset, Endian.little)
-    ..setUint32(0x10, dirMetaSize, Endian.little)
-    ..setUint32(0x14, fileHashTableOffset, Endian.little)
-    ..setUint32(0x18, fileHashTableSize, Endian.little)
-    ..setUint32(0x1c, fileMetaOffset, Endian.little)
-    ..setUint32(0x20, fileMetaSize, Endian.little)
-    ..setUint32(0x24, fileDataOffset, Endian.little);
-
-  for (var i = 0; i < dirBuckets; i++) {
-    view.setUint32(dirHashTableOffset + i * 4, dirHashTable[i], Endian.little);
-  }
-  for (final dir in orderedDirs) {
-    final base = dirMetaOffset + dir.offset;
-    final nameBytes = dir.nameUnits.length * 2;
-    view
-      ..setUint32(base + 0x00, dir.parentOffset, Endian.little)
-      ..setUint32(base + 0x04, dir.siblingOffset, Endian.little)
-      ..setUint32(base + 0x08, dir.childDirOffset, Endian.little)
-      ..setUint32(base + 0x0c, dir.childFileOffset, Endian.little)
-      ..setUint32(base + 0x10, dir.hashNext, Endian.little)
-      ..setUint32(base + 0x14, nameBytes, Endian.little);
-    for (var i = 0; i < dir.nameUnits.length; i++) {
-      view.setUint16(base + 0x18 + i * 2, dir.nameUnits[i], Endian.little);
+  Uint8List emit() {
+    final dirHashTableOffset = _headerSize;
+    final dirHashTableSize = dirBuckets * 4;
+    final dirMetaOffset = dirHashTableOffset + dirHashTableSize;
+    final fileHashTableOffset = dirMetaOffset + dirMetaSize;
+    final fileHashTableSize = fileBuckets * 4;
+    final fileMetaOffset = fileHashTableOffset + fileHashTableSize;
+    final fileDataOffset = fileMetaOffset + fileMetaSize;
+    final totalSize = fileDataOffset + dataCursor;
+    if (fileDataOffset > 0xffffffff || totalSize > 0xffffffff) {
+      throw const FormatException(
+        'RomFS image exceeds the 32-bit header offset limit.',
+      );
     }
-  }
 
-  for (var i = 0; i < fileBuckets; i++) {
-    view.setUint32(
-      fileHashTableOffset + i * 4,
-      fileHashTable[i],
-      Endian.little,
-    );
-  }
-  for (final file in orderedFiles) {
-    final base = fileMetaOffset + file.offset;
-    final nameBytes = file.nameUnits.length * 2;
+    final output = Uint8List(totalSize);
+    final view = ByteData.sublistView(output);
+
     view
-      ..setUint32(base + 0x00, file.parentOffset, Endian.little)
-      ..setUint32(base + 0x04, file.siblingOffset, Endian.little)
-      ..setUint64(base + 0x08, file.dataOffset, Endian.little)
-      ..setUint64(base + 0x10, file.bytes.length, Endian.little)
-      ..setUint32(base + 0x18, file.hashNext, Endian.little)
-      ..setUint32(base + 0x1c, nameBytes, Endian.little);
-    for (var i = 0; i < file.nameUnits.length; i++) {
-      view.setUint16(base + 0x20 + i * 2, file.nameUnits[i], Endian.little);
-    }
-    output.setAll(fileDataOffset + file.dataOffset, file.bytes);
-  }
+      ..setUint32(0x00, _headerSize, Endian.little)
+      ..setUint32(0x04, dirHashTableOffset, Endian.little)
+      ..setUint32(0x08, dirHashTableSize, Endian.little)
+      ..setUint32(0x0c, dirMetaOffset, Endian.little)
+      ..setUint32(0x10, dirMetaSize, Endian.little)
+      ..setUint32(0x14, fileHashTableOffset, Endian.little)
+      ..setUint32(0x18, fileHashTableSize, Endian.little)
+      ..setUint32(0x1c, fileMetaOffset, Endian.little)
+      ..setUint32(0x20, fileMetaSize, Endian.little)
+      ..setUint32(0x24, fileDataOffset, Endian.little);
 
-  return output;
+    for (var i = 0; i < dirBuckets; i++) {
+      view.setUint32(
+        dirHashTableOffset + i * 4,
+        dirHashTable[i],
+        Endian.little,
+      );
+    }
+    for (final dir in orderedDirs) {
+      final base = dirMetaOffset + dir.offset;
+      final nameBytes = dir.nameUnits.length * 2;
+      view
+        ..setUint32(base + 0x00, dir.parentOffset, Endian.little)
+        ..setUint32(base + 0x04, dir.siblingOffset, Endian.little)
+        ..setUint32(base + 0x08, dir.childDirOffset, Endian.little)
+        ..setUint32(base + 0x0c, dir.childFileOffset, Endian.little)
+        ..setUint32(base + 0x10, dir.hashNext, Endian.little)
+        ..setUint32(base + 0x14, nameBytes, Endian.little);
+      for (var i = 0; i < dir.nameUnits.length; i++) {
+        view.setUint16(base + 0x18 + i * 2, dir.nameUnits[i], Endian.little);
+      }
+    }
+
+    for (var i = 0; i < fileBuckets; i++) {
+      view.setUint32(
+        fileHashTableOffset + i * 4,
+        fileHashTable[i],
+        Endian.little,
+      );
+    }
+    for (final file in orderedFiles) {
+      final base = fileMetaOffset + file.offset;
+      final nameBytes = file.nameUnits.length * 2;
+      view
+        ..setUint32(base + 0x00, file.parentOffset, Endian.little)
+        ..setUint32(base + 0x04, file.siblingOffset, Endian.little)
+        ..setUint64(base + 0x08, file.dataOffset, Endian.little)
+        ..setUint64(base + 0x10, file.bytes.length, Endian.little)
+        ..setUint32(base + 0x18, file.hashNext, Endian.little)
+        ..setUint32(base + 0x1c, nameBytes, Endian.little);
+      for (var i = 0; i < file.nameUnits.length; i++) {
+        view.setUint16(base + 0x20 + i * 2, file.nameUnits[i], Endian.little);
+      }
+      output.setAll(fileDataOffset + file.dataOffset, file.bytes);
+    }
+
+    return output;
+  }
 }
 
 int _align4(int size) => (size + 3) & ~3;

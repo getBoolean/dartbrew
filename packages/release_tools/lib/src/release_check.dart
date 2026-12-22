@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 
-import 'package:crypto/crypto.dart';
+import 'package:dartbrew/native_build.dart' show fileDigest;
 import 'package:path/path.dart' as p;
 
 import 'host.dart';
@@ -51,15 +51,15 @@ Future<List<String>> checkRelease({
   String? version,
 }) async {
   final document = jsonDecode(await results.readAsString());
+  if (document is! Map<String, Object?>) {
+    throw const ReleaseRefused(['qualification results must be a JSON object']);
+  }
   final digests = [
     for (final archive in archives)
-      (
-        name: p.basename(archive.path),
-        sha256: (await sha256.bind(archive.openRead()).first).toString(),
-      ),
+      (name: p.basename(archive.path), sha256: await fileDigest(archive)),
   ];
   final problems = releaseProblems(
-    document as Map<String, Object?>,
+    document,
     version: version ?? await previewVersion(),
     archives: digests,
   );
@@ -131,8 +131,15 @@ List<String> releaseProblems(
   }
 
   final records = <String, Map<String, Object?>>{};
-  for (final record in results['hosts'] as List<Object?>? ?? const []) {
-    record as Map<String, Object?>;
+  final rawHosts = results['hosts'];
+  if (rawHosts != null && rawHosts is! List<Object?>) {
+    problems.add('qualification results hosts must be a list');
+  }
+  for (final record in rawHosts is List<Object?> ? rawHosts : const []) {
+    if (record is! Map<String, Object?>) {
+      problems.add('qualification host record must be a JSON object');
+      continue;
+    }
     final id = record['host'];
     final host = id is String ? Host.byId(id) : null;
     if (host == null) {
@@ -181,8 +188,25 @@ List<String> releaseProblems(
 
   switch (results['features']) {
     case final List<Object?> features when features.isNotEmpty:
+      final seenFeatures = <String>{};
       for (final feature in features) {
-        problems.addAll(_featureProblems(feature as Map<String, Object?>));
+        if (feature is! Map<String, Object?>) {
+          problems.add('qualification feature record must be a JSON object');
+          continue;
+        }
+        final rawName = feature['name'];
+        if (rawName is! String || rawName.trim().isEmpty) {
+          problems.add(
+            'qualification feature record must have a non-empty string name',
+          );
+          continue;
+        }
+        final name = rawName.trim();
+        if (!seenFeatures.add(name)) {
+          problems.add('duplicate qualification feature $name');
+          continue;
+        }
+        problems.addAll(_featureProblems(name, feature));
       }
     default:
       problems.add('qualification results have no features');
@@ -190,16 +214,15 @@ List<String> releaseProblems(
   return problems;
 }
 
-List<String> _featureProblems(Map<String, Object?> feature) {
-  final outcomes = feature['results'] as Map<String, Object?>? ?? const {};
+List<String> _featureProblems(String name, Map<String, Object?> feature) {
+  final rawOutcomes = feature['results'];
+  final outcomes = rawOutcomes is Map<String, Object?>
+      ? rawOutcomes
+      : const <String, Object?>{};
   return [
     for (final environment in QualificationEnvironment.values)
-      if (!_isQualified(
-        feature['name'],
-        environment,
-        outcomes[environment.key],
-      ))
-        'feature ${feature['name']} did not pass on ${environment.key}: '
+      if (!_isQualified(name, environment, outcomes[environment.key]))
+        'feature $name did not pass on ${environment.key}: '
             '${jsonEncode(outcomes[environment.key])}',
   ];
 }

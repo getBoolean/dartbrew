@@ -4,6 +4,15 @@ library;
 
 export 'src/targets/ctr/link_template.dart' show ctrLinkTemplate;
 
+/// How a Dart program is carried in a CTR application.
+enum BuildMode {
+  /// An AOT snapshot linked into the binary.
+  aot,
+
+  /// A kernel file run by the JIT VM.
+  jit,
+}
+
 /// The message appended to every manifest error: a manifest this dartbrew
 /// cannot read comes from an SDK that does not match it.
 const _mismatchAdvice =

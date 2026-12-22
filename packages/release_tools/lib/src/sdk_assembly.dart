@@ -4,20 +4,18 @@ import 'dart:typed_data';
 
 import 'package:archive/archive_io.dart';
 import 'package:crypto/crypto.dart';
+import 'package:dartbrew/native_build.dart' show StageRunner, fileDigest;
 import 'package:dartbrew/sdk_manifest.dart';
 import 'package:path/path.dart' as p;
 
 import 'host.dart';
 import 'host_binary_audit.dart';
 import 'notices.dart';
-import 'stage_runner.dart';
 
 typedef _Json = Map<String, Object?>;
 
 Future<_Json> _read(File file) async =>
     jsonDecode(await file.readAsString()) as _Json;
-Future<String> _digest(File file) async =>
-    (await sha256.bind(file.openRead()).single).toString();
 const _pretty = JsonEncoder.withIndent('  ');
 Future<void> _save(File file, Object data) =>
     file.writeAsString('${_pretty.convert(data)}\n');
@@ -97,6 +95,7 @@ bool _safeName(String name) =>
     SdkManifest.isAssetPath(name) &&
     !name.contains(':') &&
     !name.split('/').contains('.');
+
 File _member(Directory directory, String relative) {
   if (!_safeName(relative)) {
     throw FormatException('Invalid component member $relative');
@@ -110,7 +109,7 @@ Future<File> _checked(Directory component, String name, String hash) async {
         await component.resolveSymbolicLinks(),
         await file.resolveSymbolicLinks(),
       ) ||
-      await _digest(file) != hash) {
+      await fileDigest(file) != hash) {
     throw FormatException('Component path or hash mismatch for $name');
   }
   return file;
@@ -193,160 +192,237 @@ Future<Map<String, Object?>> assembleSdk({
   }
   await output.create(recursive: true);
   await File(p.join(output.path, 'assembly.lock')).create(exclusive: true);
-  final stages = StageRunner(output);
-  final sdkName = 'dartbrew-$version-${host.id}';
-  final sdk = Directory(p.join(output.path, sdkName));
-  await sdk.create();
-  final suffix = host.executableSuffix;
-  final tools = <String, String>{'dart': 'host-dart/bin/dart$suffix'};
-  final executables = <String>{'dartbrew$suffix'};
-  final auditFiles = <String>{'dartbrew$suffix'};
-  for (final (role, field, basename) in [
-    ('snapshot', 'executable', 'gen_snapshot'),
-    ('kernel', 'kernel_compiler', 'ctr-kernel'),
-  ]) {
-    final record = compiler[field]! as _Json;
-    final source = await _checked(
-      precompiler,
-      record['path']! as String,
-      record['sha256']! as String,
+  return _SdkAssembler(
+    host: host,
+    version: version,
+    repository: repository,
+    precompiler: precompiler,
+    runtime: runtime,
+    output: output,
+    precompilerRecord: precompilerRecord,
+    runtimeRecord: runtimeRecord,
+    compiler: compiler,
+    target: target,
+  ).run();
+}
+
+final class _SdkAssembler {
+  final Host host;
+  final String version;
+  final Directory repository;
+  final Directory precompiler;
+  final Directory runtime;
+  final Directory output;
+  final File precompilerRecord;
+  final File runtimeRecord;
+  final _Json compiler;
+  final _Json target;
+  final StageRunner stages;
+  final String sdkName;
+  final Directory sdk;
+  final String suffix;
+  final Map<String, String> tools;
+  final Set<String> executables;
+  final Set<String> auditFiles;
+
+  _SdkAssembler({
+    required this.host,
+    required this.version,
+    required this.repository,
+    required this.precompiler,
+    required this.runtime,
+    required this.output,
+    required this.precompilerRecord,
+    required this.runtimeRecord,
+    required this.compiler,
+    required this.target,
+  }) : stages = StageRunner(output),
+       sdkName = 'dartbrew-$version-${host.id}',
+       sdk = Directory(p.join(output.path, 'dartbrew-$version-${host.id}')),
+       suffix = host.executableSuffix,
+       tools = {'dart': 'host-dart/bin/dart${host.executableSuffix}'},
+       executables = {'dartbrew${host.executableSuffix}'},
+       auditFiles = {'dartbrew${host.executableSuffix}'};
+
+  Future<Map<String, Object?>> run() async {
+    await sdk.create();
+    await _stageHostTools();
+    final targetFiles = await _stageRuntimeSources();
+    final generation = await _verifyCrossHostCodegen();
+    await _buildCliAndNotices(targetFiles);
+    final (:fileCount, :audit) = await _sealAndAudit();
+    return _packageAndVerify(
+      fileCount: fileCount,
+      generation: generation,
+      audit: audit,
     );
-    final relative = 'bin/$basename$suffix';
-    await _copy(source, _member(sdk, relative));
-    tools[role] = relative;
-    executables.add(relative);
-    auditFiles.add(relative);
   }
 
-  final hostDart = Directory(p.join(precompiler.path, 'host-dart'));
-  final hostFiles = compiler['host_dart']! as _Json;
-  for (final MapEntry(key: name, value: object) in hostFiles.entries) {
-    final stem = p.posix.basenameWithoutExtension(name);
-    if (name.startsWith('bin/') &&
-        (name.endsWith('.sym') ||
-            RegExp('_(asan|msan|tsan)\$').hasMatch(stem))) {
-      continue;
-    }
-    final record = object! as _Json;
-    final source = await _checked(hostDart, name, record['sha256']! as String);
-    final relative = 'host-dart/$name';
-    await _copy(source, _member(sdk, relative));
-    if (record['executable'] == true) executables.add(relative);
-    if (name.startsWith('bin/') &&
-        (name.endsWith('.exe') ||
-            {
-              'dart',
-              'dartvm',
-              'dartaotruntime',
-              'dartcliruntime',
-              'gen_snapshot',
-            }.contains(p.posix.basename(name)))) {
+  Future<void> _stageHostTools() async {
+    for (final (role, field, basename) in [
+      ('snapshot', 'executable', 'gen_snapshot'),
+      ('kernel', 'kernel_compiler', 'ctr-kernel'),
+    ]) {
+      final record = compiler[field]! as _Json;
+      final source = await _checked(
+        precompiler,
+        record['path']! as String,
+        record['sha256']! as String,
+      );
+      final relative = 'bin/$basename$suffix';
+      await _copy(source, _member(sdk, relative));
+      tools[role] = relative;
+      executables.add(relative);
       auditFiles.add(relative);
     }
-  }
-  // Copying through a producer may lose execute bits. Set them before using
-  // the staged tools, and check them again after extraction.
-  if (!Platform.isWindows) {
-    for (final relative in executables.where(
-      (name) => name != 'dartbrew$suffix',
-    )) {
-      final path = _member(sdk, relative).path;
-      if (File(path).statSync().mode & 0x49 == 0) {
-        await _capture('chmod', ['755', path]);
+
+    final hostDart = Directory(p.join(precompiler.path, 'host-dart'));
+    final hostFiles = compiler['host_dart']! as _Json;
+    for (final MapEntry(key: name, value: object) in hostFiles.entries) {
+      final stem = p.posix.basenameWithoutExtension(name);
+      if (name.startsWith('bin/') &&
+          (name.endsWith('.sym') ||
+              RegExp('_(asan|msan|tsan)\$').hasMatch(stem))) {
+        continue;
+      }
+      final record = object! as _Json;
+      final source = await _checked(
+        hostDart,
+        name,
+        record['sha256']! as String,
+      );
+      final relative = 'host-dart/$name';
+      await _copy(source, _member(sdk, relative));
+      if (record['executable'] == true) executables.add(relative);
+      if (name.startsWith('bin/') &&
+          (name.endsWith('.exe') ||
+              {
+                'dart',
+                'dartvm',
+                'dartaotruntime',
+                'dartcliruntime',
+                'gen_snapshot',
+              }.contains(p.posix.basename(name)))) {
+        auditFiles.add(relative);
+      }
+    }
+    // Copying through a producer may lose execute bits. Set them before using
+    // the staged tools, and check them again after extraction.
+    if (!Platform.isWindows) {
+      for (final relative in executables.where(
+        (name) => name != 'dartbrew$suffix',
+      )) {
+        final path = _member(sdk, relative).path;
+        if (File(path).statSync().mode & 0x49 == 0) {
+          await _capture('chmod', ['755', path]);
+        }
       }
     }
   }
-  final targetFiles = (target['files']! as _Json).cast<String, String>();
-  final sourceRoot = target['native_src']! as String;
-  final plan = target['compile_plan']! as String;
-  final platform = target['platform']! as String;
-  if (!targetFiles.containsKey(platform) ||
-      !targetFiles.containsKey(plan) ||
-      !targetFiles.keys.any((n) => n.startsWith('$sourceRoot/'))) {
-    throw const FormatException(
-      'Missing sealed runtime sources, compile plan or platform',
+
+  Future<Map<String, String>> _stageRuntimeSources() async {
+    final targetFiles = (target['files']! as _Json).cast<String, String>();
+    final sourceRoot = target['native_src']! as String;
+    final plan = target['compile_plan']! as String;
+    final platform = target['platform']! as String;
+    if (!targetFiles.containsKey(platform) ||
+        !targetFiles.containsKey(plan) ||
+        !targetFiles.keys.any((n) => n.startsWith('$sourceRoot/'))) {
+      throw const FormatException(
+        'Missing sealed runtime sources, compile plan or platform',
+      );
+    }
+    for (final MapEntry(key: name, value: hash) in targetFiles.entries) {
+      if (name != plan &&
+          name != platform &&
+          !name.startsWith('$sourceRoot/') &&
+          !name.startsWith('source-notices/')) {
+        throw FormatException('Unexpected runtime bundle member $name');
+      }
+      final source = await _checked(runtime, name, hash);
+      await checkSourceAsset(source);
+      final destination = name.startsWith('source-notices/')
+          ? 'notices/$name'
+          : name;
+      await _copy(source, _member(sdk, destination));
+    }
+    return targetFiles;
+  }
+
+  Future<Map<String, String>> _verifyCrossHostCodegen() async {
+    final snapshot = _member(sdk, tools['snapshot']!).path;
+    final probe = await _read(File(p.join(runtime.path, 'probe.json')));
+    final kernel = await _checked(
+      runtime,
+      probe['kernel']! as String,
+      probe['kernel_sha256']! as String,
+    );
+    final assembly = File(p.join(output.path, 'cross-host-probe.S'));
+    await stages(snapshot, [
+      '--snapshot_kind=app-aot-assembly',
+      '--assembly=${assembly.path}',
+      kernel.path,
+    ], 'codegen');
+    return checkCodegen(
+      await assembly.readAsBytes(),
+      probe['assembly_sha256']! as String,
+      host,
+      (await _capture(snapshot, ['--version'])).trim(),
     );
   }
-  for (final MapEntry(key: name, value: hash) in targetFiles.entries) {
-    if (name != plan &&
-        name != platform &&
-        !name.startsWith('$sourceRoot/') &&
-        !name.startsWith('source-notices/')) {
-      throw FormatException('Unexpected runtime bundle member $name');
-    }
-    final source = await _checked(runtime, name, hash);
-    await checkSourceAsset(source);
-    final destination = name.startsWith('source-notices/')
-        ? 'notices/$name'
-        : name;
-    await _copy(source, _member(sdk, destination));
-  }
-  final snapshot = _member(sdk, tools['snapshot']!).path;
-  final probe = await _read(File(p.join(runtime.path, 'probe.json')));
-  final kernel = await _checked(
-    runtime,
-    probe['kernel']! as String,
-    probe['kernel_sha256']! as String,
-  );
-  final assembly = File(p.join(output.path, 'cross-host-probe.S'));
-  await stages(snapshot, [
-    '--snapshot_kind=app-aot-assembly',
-    '--assembly=${assembly.path}',
-    kernel.path,
-  ], 'codegen');
-  final generation = checkCodegen(
-    await assembly.readAsBytes(),
-    probe['assembly_sha256']! as String,
-    host,
-    (await _capture(snapshot, ['--version'])).trim(),
-  );
 
-  final dart = _member(sdk, tools['dart']!).path;
-  final package = p.join(repository.path, 'packages', 'dartbrew');
-  final cli = _member(sdk, 'dartbrew$suffix');
-  for (final (stage, args) in [
-    ('pub', ['pub', 'get', '--enforce-lockfile']),
-    ('analyze', ['analyze']),
-    ('test', ['test', '-r', 'expanded']),
-    (
-      'cli',
-      [
-        'compile',
-        'exe',
-        '-DDARTBREW_VERSION=$version',
-        'bin/dartbrew.dart',
-        '-o',
-        cli.path,
-      ],
-    ),
-  ]) {
-    await stages(dart, args, stage, workingDirectory: package);
+  Future<void> _buildCliAndNotices(Map<String, String> targetFiles) async {
+    final dart = _member(sdk, tools['dart']!).path;
+    final package = p.join(repository.path, 'packages', 'dartbrew');
+    final cli = _member(sdk, 'dartbrew$suffix');
+    for (final (stage, args) in [
+      ('pub', ['pub', 'get', '--enforce-lockfile']),
+      ('analyze', ['analyze']),
+      ('test', ['test', '-r', 'expanded']),
+      (
+        'cli',
+        [
+          'compile',
+          'exe',
+          '-DDARTBREW_VERSION=$version',
+          'bin/dartbrew.dart',
+          '-o',
+          cli.path,
+        ],
+      ),
+    ]) {
+      await stages(dart, args, stage, workingDirectory: package);
+    }
+    final dependencies = await _capture(dart, [
+      'pub',
+      'deps',
+      '--json',
+    ], cwd: package);
+    await writeNotices(
+      repository: repository,
+      sdk: sdk,
+      pins: await _read(
+        File(p.join(repository.path, 'toolchain/versions.json')),
+      ),
+      pubGraph: jsonDecode(dependencies) as _Json,
+      sourceNotices: targetFiles.keys.where(
+        (s) => s.startsWith('source-notices/'),
+      ),
+    );
+    await _copy(
+      File(p.join(repository.path, 'docs/user-guide.md')),
+      _member(sdk, 'README.md'),
+    );
+    await _copy(precompilerRecord, _member(sdk, 'provenance/host.json'));
+    await _copy(runtimeRecord, _member(sdk, 'provenance/runtime.json'));
   }
-  final dependencies = await _capture(dart, [
-    'pub',
-    'deps',
-    '--json',
-  ], cwd: package);
-  await writeNotices(
-    repository: repository,
-    sdk: sdk,
-    pins: await _read(File(p.join(repository.path, 'toolchain/versions.json'))),
-    pubGraph: jsonDecode(dependencies) as _Json,
-    sourceNotices: targetFiles.keys.where(
-      (s) => s.startsWith('source-notices/'),
-    ),
-  );
-  await _copy(
-    File(p.join(repository.path, 'docs/user-guide.md')),
-    _member(sdk, 'README.md'),
-  );
-  await _copy(precompilerRecord, _member(sdk, 'provenance/host.json'));
-  await _copy(runtimeRecord, _member(sdk, 'provenance/runtime.json'));
-  final files = <String, String>{};
-  await for (final file in sdk.list(recursive: true, followLinks: false)) {
-    if (file is File) {
+
+  Future<({int fileCount, Map<String, Object> audit})> _sealAndAudit() async {
+    final files = <String, String>{};
+    await for (final file in sdk.list(recursive: true, followLinks: false)) {
+      if (file is! File) continue;
       final name = p.split(p.relative(file.path, from: sdk.path)).join('/');
-      files[name] = await _digest(file);
+      files[name] = await fileDigest(file);
       if (host.os == HostOs.macos) {
         final input = await file.open();
         try {
@@ -362,77 +438,86 @@ Future<Map<String, Object?>> assembleSdk({
         }
       }
     }
+    final manifest = SdkManifest.fromJson({
+      'schema': SdkManifest.schema,
+      'host': host.id,
+      'tools': tools,
+      'runtime': target,
+      'files': files,
+    });
+    await _save(_member(sdk, 'sdk.json'), {
+      ...manifest.toJson(),
+      'version': version,
+      'snapshot_hash': target['snapshot_hash'],
+    });
+    final audit = await auditHostBinaries(
+      sdk,
+      host,
+      auditFiles.map((s) => _member(sdk, s)),
+    );
+    return (fileCount: files.length, audit: audit);
   }
-  final manifest = SdkManifest.fromJson({
-    'schema': SdkManifest.schema,
-    'host': host.id,
-    'tools': tools,
-    'runtime': target,
-    'files': files,
-  });
-  await _save(_member(sdk, 'sdk.json'), {
-    ...manifest.toJson(),
-    'version': version,
-    'snapshot_hash': target['snapshot_hash'],
-  });
-  final audit = await auditHostBinaries(
-    sdk,
-    host,
-    auditFiles.map((s) => _member(sdk, s)),
-  );
-  final archive = File(p.join(output.path, '$sdkName.zip'));
-  await _archive(sdk, archive);
-  final extraction = p.join(output.path, 'extracted download');
-  await extractFileToDisk(archive.path, extraction, verify: true);
-  final installed = Directory(p.join(extraction, sdkName));
-  if (!Platform.isWindows) {
-    for (final relative in executables) {
-      if ((await _member(installed, relative).stat()).mode & 0x49 == 0) {
-        throw FormatException('Zip lost executable mode for $relative');
+
+  Future<Map<String, Object?>> _packageAndVerify({
+    required int fileCount,
+    required Map<String, String> generation,
+    required Map<String, Object> audit,
+  }) async {
+    final archive = File(p.join(output.path, '$sdkName.zip'));
+    await _archive(sdk, archive);
+    final extraction = p.join(output.path, 'extracted download');
+    await extractFileToDisk(archive.path, extraction, verify: true);
+    final installed = Directory(p.join(extraction, sdkName));
+    if (!Platform.isWindows) {
+      for (final relative in executables) {
+        if ((await _member(installed, relative).stat()).mode & 0x49 == 0) {
+          throw FormatException('Zip lost executable mode for $relative');
+        }
       }
     }
-  }
-  final installedCli = _member(installed, 'dartbrew$suffix').path;
-  for (final (stage, args) in [
-    ('help', ['--help']),
-    ('version', ['--version']),
-    ('doctor', ['doctor']),
-  ]) {
-    await stages(installedCli, args, stage, environment: {'PATH': ''});
-  }
-  final tests = p.join(repository.path, 'packages/release_tools');
-  await stages(
-    dart,
-    ['pub', 'get', '--enforce-lockfile'],
-    'release-tools-pub',
-    workingDirectory: tests,
-  );
-  await stages(
-    dart,
-    ['test', 'test/native_sdk_integration_test.dart', '-r', 'expanded'],
-    'integration',
-    workingDirectory: tests,
-    environment: {'DARTBREW_NATIVE_SDK': installed.path},
-  );
-  final receipt = <String, Object?>{
-    'host': host.id,
-    'sdk_archive': p.basename(archive.path),
-    'sdk_sha256': await _digest(archive),
-    'sdk_manifest_sha256': await _digest(_member(installed, 'sdk.json')),
-    'files': files.length,
-    'devkitpro': target['devkitpro'],
-    'code_generation': generation,
-    'dependency_audit': audit,
-    if (host.os == HostOs.macos)
-      'minimum_macos': highestMacosVersion(
-        audit.values.map(
-          (record) =>
-              (record as Map<String, Object>)['minimum_macos']! as String,
+    final installedCli = _member(installed, 'dartbrew$suffix').path;
+    for (final (stage, args) in [
+      ('help', ['--help']),
+      ('version', ['--version']),
+      ('doctor', ['doctor']),
+    ]) {
+      await stages(installedCli, args, stage, environment: {'PATH': ''});
+    }
+    final dart = _member(sdk, tools['dart']!).path;
+    final tests = p.join(repository.path, 'packages/release_tools');
+    await stages(
+      dart,
+      ['pub', 'get', '--enforce-lockfile'],
+      'release-tools-pub',
+      workingDirectory: tests,
+    );
+    await stages(
+      dart,
+      ['test', 'test/native_sdk_integration_test.dart', '-r', 'expanded'],
+      'integration',
+      workingDirectory: tests,
+      environment: {'DARTBREW_NATIVE_SDK': installed.path},
+    );
+    final receipt = <String, Object?>{
+      'host': host.id,
+      'sdk_archive': p.basename(archive.path),
+      'sdk_sha256': await fileDigest(archive),
+      'sdk_manifest_sha256': await fileDigest(_member(installed, 'sdk.json')),
+      'files': fileCount,
+      'devkitpro': target['devkitpro'],
+      'code_generation': generation,
+      'dependency_audit': audit,
+      if (host.os == HostOs.macos)
+        'minimum_macos': highestMacosVersion(
+          audit.values.map(
+            (record) =>
+                (record as Map<String, Object>)['minimum_macos']! as String,
+          ),
         ),
-      ),
-    'native_build_checks':
-        'Extracted SDK passed doctor and the native SDK integration suite.',
-  };
-  await _save(File(p.join(output.path, 'verification.json')), receipt);
-  return receipt;
+      'native_build_checks':
+          'Extracted SDK passed doctor and the native SDK integration suite.',
+    };
+    await _save(File(p.join(output.path, 'verification.json')), receipt);
+    return receipt;
+  }
 }

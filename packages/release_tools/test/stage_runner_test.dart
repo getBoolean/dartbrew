@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
-import 'package:release_tools/src/stage_runner.dart';
+import 'package:dartbrew/native_build.dart' show StageFailure, StageRunner;
 import 'package:test/test.dart';
 
 void main() {

@@ -3,11 +3,11 @@ import 'dart:ffi';
 import 'dart:io';
 
 import 'package:args/args.dart';
+import 'package:dartbrew/native_build.dart' show StageRunner;
 import 'package:path/path.dart' as p;
 import 'package:release_tools/src/host.dart';
 import 'package:release_tools/src/precompiler.dart';
 import 'package:release_tools/src/release_check.dart';
-import 'package:release_tools/src/stage_runner.dart';
 
 const _usage =
     'Builds gen_snapshot, ctr-kernel and the host Dart for this host from a '

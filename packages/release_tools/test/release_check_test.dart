@@ -387,6 +387,11 @@ void main() {
         ),
       ('no features section', null, 'qualification results have no features'),
       ('empty features section', [], 'qualification results have no features'),
+      (
+        'non-object feature row',
+        ['not-an-object'],
+        'qualification feature record must be a JSON object',
+      ),
     ]) {
       test('are refused for $label', () async {
         final results = {...qualifiedResults(), 'features': features};
@@ -396,6 +401,34 @@ void main() {
         );
       });
     }
+
+    test(
+      'refuses non-list hosts and non-object root without TypeError',
+      () async {
+        final badRoot = File(p.join(fixture.root.path, 'bad-root.json'))
+          ..writeAsStringSync('[]');
+        await expectLater(
+          checkRelease(
+            results: badRoot,
+            archives: fixture.allArchives(),
+            version: version,
+          ),
+          refusedWith(['qualification results must be a JSON object']),
+        );
+
+        final badHosts = {...qualifiedResults(), 'hosts': 'invalid'};
+        await expectLater(
+          check(badHosts, fixture.allArchives()),
+          throwsA(
+            isA<ReleaseRefused>().having(
+              (e) => e.problems,
+              'problems',
+              contains('qualification results hosts must be a list'),
+            ),
+          ),
+        );
+      },
+    );
   });
 
   test('the version defaults to release/preview.json', () async {
@@ -539,5 +572,35 @@ void main() {
       expect(result.stderr, contains('Usage: check_release'));
       expect(result.exitCode, 64);
     });
+  });
+
+  group('malformed feature names', () {
+    test(
+      'rejects missing, blank, non-string, and duplicate feature names',
+      () async {
+        final passing = {
+          for (final env in QualificationEnvironment.values) env.key: 'pass',
+        };
+        final results = {
+          ...qualifiedResults(),
+          'features': [
+            {'results': passing},
+            {'name': '   ', 'results': passing},
+            {'name': 42, 'results': passing},
+            feature('stdio'),
+            feature('stdio'),
+          ],
+        };
+        await expectLater(
+          check(results, fixture.allArchives()),
+          refusedWith([
+            'qualification feature record must have a non-empty string name',
+            'qualification feature record must have a non-empty string name',
+            'qualification feature record must have a non-empty string name',
+            'duplicate qualification feature stdio',
+          ]),
+        );
+      },
+    );
   });
 }

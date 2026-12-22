@@ -4,7 +4,7 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 
 import '../../device/run_identity.dart';
-import '../../sdk.dart';
+import '../../sdk/sdk.dart';
 import 'pipeline.dart';
 
 /// The `artifact.json` record for [build].

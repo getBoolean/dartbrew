@@ -4,7 +4,16 @@ import 'dart:math';
 
 import 'package:path/path.dart' as p;
 
-import '../targets/ctr/pipeline.dart' show BuildMode, CtrBuild;
+import '../../sdk_manifest.dart' show BuildMode;
+
+/// The identity fields produced by a target build and echoed by the launcher.
+abstract interface class BuildRecord {
+  String get fixture;
+  BuildMode get mode;
+  String get compatibility;
+  String get artifactSha256;
+  String get buildId;
+}
 
 /// Where a run executes, as the launcher reports it in `environment`.
 enum RunEnvironment {
@@ -58,7 +67,7 @@ final class RunIdentity {
   /// The identity of a new run of [build] in [environment], with [runId] or
   /// else a new random one.
   RunIdentity.ofBuild(
-    CtrBuild build, {
+    BuildRecord build, {
     required this.schema,
     required this.environment,
     String? runId,
