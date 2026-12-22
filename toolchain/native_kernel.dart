@@ -14,7 +14,9 @@ Future<void> main(List<String> arguments) async {
     'ctr-kernel --platform <SDK platform> --output <kernel> <entrypoint>',
   );
   if (exitCode != 0) return;
-  verifyRetainedHooks(File(options.option('output')!));
+  final output = options.option('output');
+  if (output == null) return;
+  verifyRetainedHooks(File(output));
 }
 
 /// Verifies the private SDK entry points called from the CTR embedder.

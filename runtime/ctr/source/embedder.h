@@ -20,8 +20,13 @@ class Embedder final : public Application {
   Embedder(const Program& program,
            Runner& runner,
            Report& report,
-           const char* script = nullptr)
-      : program_(program), runner_(runner), report_(report), script_(script) {}
+           const char* script = nullptr,
+           std::vector<std::string> args = {})
+      : program_(program),
+        runner_(runner),
+        report_(report),
+        script_(script),
+        args_(std::move(args)) {}
   bool Bootstrap() override;
   bool HasLivePorts() override;
   bool HandleMessage() override;
@@ -37,6 +42,7 @@ class Embedder final : public Application {
   Runner& runner_;
   Report& report_;
   const char* script_;
+  std::vector<std::string> args_;
   Dart_Isolate isolate_ = nullptr;
 };
 }  // namespace ctr

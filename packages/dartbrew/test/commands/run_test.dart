@@ -534,4 +534,80 @@ void main() {
     expect(identity['artifact_sha256'], verdict['artifact_sha256']);
     expect(identity['schema'], 2);
   });
+
+  test('forwards 1:1 dart run program arguments after the entrypoint via '
+      '--ctr-args= and forwards -D defines before it', () async {
+    final console = await _console(_passing);
+    final root = _project();
+    final r = await _run(_loopbackClient(port: console.port), [
+      '-d',
+      '127.0.0.1',
+      '-DLABEL=alpha',
+      '--define=LABEL=beta',
+      p.join(root, 'bin', 'main.dart'),
+      'hello world',
+      '',
+      '--ctr-run=x',
+      '--mode',
+      'aot',
+      'café',
+    ], project: root);
+
+    expect(r.code, 0, reason: r.err);
+    final upload = await console.uploaded;
+    final argToken = upload.argv.singleWhere(
+      (token) => token.startsWith('--ctr-args='),
+    );
+    final encoded = argToken.substring('--ctr-args='.length);
+    final decoded = jsonDecode(
+      utf8.decode(base64Url.decode(base64Url.normalize(encoded))),
+    );
+    expect(decoded, [
+      'hello world',
+      '',
+      '--ctr-run=x',
+      '--mode',
+      'aot',
+      'café',
+    ]);
+    // Still JIT because `--mode aot` appeared after the entrypoint as an app
+    // argument, matching `dart run`.
+    expect(upload.identity('mode'), 'jit');
+    final commands =
+        jsonDecode(
+              File(p.join(r.output, 'work/commands.json')).readAsStringSync(),
+            )
+            as List;
+    final kernel =
+        commands.singleWhere((c) => (c as Map)['stage'] == 'kernel') as Map;
+    expect(kernel['arguments'], contains('-DLABEL=beta'));
+  });
+
+  test('omits --ctr-args= when no program arguments are passed', () async {
+    final console = await _console(_passing);
+    final r = await _run(_loopbackClient(port: console.port), [
+      '-d',
+      '127.0.0.1',
+    ]);
+    expect(r.code, 0, reason: r.err);
+    final upload = await console.uploaded;
+    expect(
+      upload.argv.where((token) => token.startsWith('--ctr-args=')),
+      isEmpty,
+    );
+  });
+
+  test('rejects oversized program arguments before building', () async {
+    final console = await _console(_passing);
+    final root = _project();
+    final r = await _run(_loopbackClient(port: console.port), [
+      '-d',
+      '127.0.0.1',
+      p.join(root, 'bin', 'main.dart'),
+      'x' * 2048,
+    ], project: root);
+    expect(r.code, 1);
+    expect(r.err, contains('Encoded program arguments'));
+    expect(Directory(r.output).existsSync(), isFalse);
+  });
 }

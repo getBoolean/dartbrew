@@ -67,31 +67,223 @@ static bool Host(const char* text, RunConfig* run) {
   run->host = true;
   return true;
 }
+enum class LineStatus { ok, eof, error };
+static LineStatus ReadLine(FILE* file, std::string* out) {
+  out->clear();
+  int ch = fgetc(file);
+  if (ch == EOF) return ferror(file) ? LineStatus::error : LineStatus::eof;
+  while (ch != EOF && ch != '\n') {
+    if (out->size() >= kMaxConfigLine) return LineStatus::error;
+    out->push_back(static_cast<char>(ch));
+    ch = fgetc(file);
+  }
+  if (ch != '\n' || ferror(file)) return LineStatus::error;
+  if (!out->empty() && out->back() == '\r') out->pop_back();
+  return LineStatus::ok;
+}
+static int Base64UrlValue(unsigned char c) {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  if (c == '-') return 62;
+  if (c == '_') return 63;
+  return -1;
+}
+static bool DecodeBase64Url(std::string_view encoded, std::string* out) {
+  out->clear();
+  if (encoded.empty() || encoded.size() > kMaxEncodedArgs) return false;
+  const size_t rem = encoded.size() % 4;
+  if (rem == 1) return false;
+  out->reserve((encoded.size() / 4) * 3 + (rem ? rem - 1 : 0));
+  size_t i = 0;
+  for (; i + 4 <= encoded.size(); i += 4) {
+    int a = Base64UrlValue(static_cast<unsigned char>(encoded[i]));
+    int b = Base64UrlValue(static_cast<unsigned char>(encoded[i + 1]));
+    int c = Base64UrlValue(static_cast<unsigned char>(encoded[i + 2]));
+    int d = Base64UrlValue(static_cast<unsigned char>(encoded[i + 3]));
+    if ((a | b | c | d) < 0) return false;
+    out->push_back(static_cast<char>((a << 2) | (b >> 4)));
+    out->push_back(static_cast<char>(((b & 0x0F) << 4) | (c >> 2)));
+    out->push_back(static_cast<char>(((c & 0x03) << 6) | d));
+  }
+  if (rem == 2) {
+    int a = Base64UrlValue(static_cast<unsigned char>(encoded[i]));
+    int b = Base64UrlValue(static_cast<unsigned char>(encoded[i + 1]));
+    if ((a | b) < 0 || (b & 0x0F) != 0) return false;
+    out->push_back(static_cast<char>((a << 2) | (b >> 4)));
+  } else if (rem == 3) {
+    int a = Base64UrlValue(static_cast<unsigned char>(encoded[i]));
+    int b = Base64UrlValue(static_cast<unsigned char>(encoded[i + 1]));
+    int c = Base64UrlValue(static_cast<unsigned char>(encoded[i + 2]));
+    if ((a | b | c) < 0 || (c & 0x03) != 0) return false;
+    out->push_back(static_cast<char>((a << 2) | (b >> 4)));
+    out->push_back(static_cast<char>(((b & 0x0F) << 4) | (c >> 2)));
+  }
+  return true;
+}
+static bool ParseHex4(std::string_view text, size_t at, uint32_t* out) {
+  if (at + 4 > text.size()) return false;
+  uint32_t value = 0;
+  for (size_t i = 0; i < 4; ++i) {
+    unsigned char c = static_cast<unsigned char>(text[at + i]);
+    uint32_t digit;
+    if (c >= '0' && c <= '9') digit = c - '0';
+    else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
+    else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
+    else return false;
+    value = (value << 4) | digit;
+  }
+  *out = value;
+  return true;
+}
+static void AppendCodePointUtf8(uint32_t cp, std::string* out) {
+  if (cp < 0x80) {
+    out->push_back(static_cast<char>(cp));
+  } else if (cp < 0x800) {
+    out->push_back(static_cast<char>(0xC0 | (cp >> 6)));
+    out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  } else if (cp < 0x10000) {
+    out->push_back(static_cast<char>(0xE0 | (cp >> 12)));
+    out->push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+    out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  } else {
+    out->push_back(static_cast<char>(0xF0 | (cp >> 18)));
+    out->push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+    out->push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+    out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  }
+}
+static bool IsValidUtf8(std::string_view text) {
+  size_t i = 0;
+  while (i < text.size()) {
+    unsigned char b0 = static_cast<unsigned char>(text[i]);
+    if (b0 < 0x80) { ++i; continue; }
+    size_t len = 0;
+    uint32_t cp = 0;
+    uint32_t min_cp = 0;
+    if ((b0 & 0xE0) == 0xC0) { len = 2; cp = b0 & 0x1F; min_cp = 0x80; }
+    else if ((b0 & 0xF0) == 0xE0) { len = 3; cp = b0 & 0x0F; min_cp = 0x800; }
+    else if ((b0 & 0xF8) == 0xF0) { len = 4; cp = b0 & 0x07; min_cp = 0x10000; }
+    else return false;
+    if (i + len > text.size()) return false;
+    for (size_t j = 1; j < len; ++j) {
+      unsigned char bj = static_cast<unsigned char>(text[i + j]);
+      if ((bj & 0xC0) != 0x80) return false;
+      cp = (cp << 6) | (bj & 0x3F);
+    }
+    if (cp < min_cp || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+    i += len;
+  }
+  return true;
+}
+static bool DecodeJsonStringArray(std::string_view json, std::vector<std::string>* out) {
+  out->clear();
+  if (!IsValidUtf8(json)) return false;
+  auto skip_ws = [&](size_t& pos) {
+    while (pos < json.size() &&
+           (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) {
+      ++pos;
+    }
+  };
+  size_t pos = 0;
+  skip_ws(pos);
+  if (pos >= json.size() || json[pos] != '[') return false;
+  ++pos;
+  skip_ws(pos);
+  if (pos < json.size() && json[pos] == ']') {
+    ++pos;
+    skip_ws(pos);
+    return pos == json.size();
+  }
+  while (true) {
+    skip_ws(pos);
+    if (pos >= json.size() || json[pos] != '"') return false;
+    ++pos;
+    std::string item;
+    bool closed = false;
+    while (pos < json.size()) {
+      unsigned char c = static_cast<unsigned char>(json[pos++]);
+      if (c == '"') { closed = true; break; }
+      if (c < 0x20) return false;
+      if (c != '\\') { item.push_back(static_cast<char>(c)); continue; }
+      if (pos >= json.size()) return false;
+      char esc = json[pos++];
+      switch (esc) {
+        case '"': case '\\': case '/': item.push_back(esc); break;
+        case 'b': item.push_back('\b'); break;
+        case 'f': item.push_back('\f'); break;
+        case 'n': item.push_back('\n'); break;
+        case 'r': item.push_back('\r'); break;
+        case 't': item.push_back('\t'); break;
+        case 'u': {
+          uint32_t unit = 0;
+          if (!ParseHex4(json, pos, &unit)) return false;
+          pos += 4;
+          if (unit >= 0xD800 && unit <= 0xDBFF) {
+            if (pos + 6 > json.size() || json[pos] != '\\' || json[pos + 1] != 'u') return false;
+            uint32_t low = 0;
+            if (!ParseHex4(json, pos + 2, &low) || low < 0xDC00 || low > 0xDFFF) return false;
+            pos += 6;
+            unit = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
+          } else if (unit >= 0xDC00 && unit <= 0xDFFF) {
+            return false;
+          }
+          AppendCodePointUtf8(unit, &item);
+          break;
+        }
+        default: return false;
+      }
+    }
+    if (!closed) return false;
+    out->push_back(std::move(item));
+    skip_ws(pos);
+    if (pos >= json.size()) return false;
+    if (json[pos] == ']') {
+      ++pos;
+      skip_ws(pos);
+      return pos == json.size();
+    }
+    if (json[pos] != ',') return false;
+    ++pos;
+  }
+}
+static bool DecodeArgs(std::string_view encoded, std::vector<std::string>* out) {
+  std::string decoded;
+  return DecodeBase64Url(encoded, &decoded) && DecodeJsonStringArray(decoded, out);
+}
 bool ReadConfig(FILE* config, RunConfig* run) {
   *run = RunConfig();
   if (!config) return false;
-  char line[192];
+  std::string line;
   for (const IdentityKey& key : kIdentity) {
-    if (!fgets(line, sizeof(line), config) || !strchr(line, '\n')) return false;
-    line[strcspn(line, "\r\n")] = 0;
-    char* value = strchr(line, '=');
-    if (!value) return false;
-    *value++ = 0;
-    if (strcmp(line, key.name)) return false;
-    run->*key.value = value;
+    if (ReadLine(config, &line) != LineStatus::ok) return false;
+    const size_t eq = line.find('=');
+    if (eq == std::string::npos || line.compare(0, eq, key.name) != 0) return false;
+    run->*key.value = line.substr(eq + 1);
   }
-  if (run->schema == "2" && fgets(line, sizeof(line), config)) {
-    if (!strchr(line, '\n')) return false;
-    line[strcspn(line, "\r\n")] = 0;
-    if (strncmp(line, "host=", 5) || !Host(line + 5, run)) return false;
+  if (run->schema == "2") {
+    bool seen_args = false;
+    for (;;) {
+      const LineStatus status = ReadLine(config, &line);
+      if (status == LineStatus::eof) return true;
+      if (status == LineStatus::error) return false;
+      if (!run->host && !seen_args && line.rfind("host=", 0) == 0) {
+        if (!Host(line.c_str() + 5, run)) return false;
+      } else if (!seen_args && line.rfind("args=", 0) == 0) {
+        if (!DecodeArgs(std::string_view(line).substr(5), &run->args)) return false;
+        seen_args = true;
+      } else {
+        return false;
+      }
+    }
   }
-  return !fgets(line, sizeof(line), config) && !ferror(config);
+  return ReadLine(config, &line) == LineStatus::eof;
 }
 ArgIdentity ReadArgs(int argc, char** argv, const BuildIdentity& build,
                      const uint8_t link_host[4], RunConfig* run) {
   *run = RunConfig();
-  static const char kRun[] = "--ctr-run=", kPort[] = "--ctr-host-port=";
-  bool seen[kIdentityCount] = {}, any = false, port = false;
+  static const char kRun[] = "--ctr-run=", kPort[] = "--ctr-host-port=", kArgs[] = "--ctr-args=";
+  bool seen[kIdentityCount] = {}, any = false, port = false, has_args = false;
   for (int i = 1; i < argc; ++i) {
     const char* token = argv[i];
     if (strncmp(token, "--ctr-", 6)) continue;
@@ -99,6 +291,13 @@ ArgIdentity ReadArgs(int argc, char** argv, const BuildIdentity& build,
     if (!strncmp(token, kPort, sizeof(kPort) - 1)) {
       if (port || !Port(token + sizeof(kPort) - 1, &run->port)) return ArgIdentity::invalid;
       port = true;
+      continue;
+    }
+    if (!strncmp(token, kArgs, sizeof(kArgs) - 1)) {
+      if (has_args || !DecodeArgs(token + sizeof(kArgs) - 1, &run->args)) {
+        return ArgIdentity::invalid;
+      }
+      has_args = true;
       continue;
     }
     if (strncmp(token, kRun, sizeof(kRun) - 1)) return ArgIdentity::invalid;

@@ -184,9 +184,10 @@ final class _ElfReader {
     if (!absolute && !relative) {
       throw FormatException('Unsupported ARM relocation: $type');
     }
-    if (!relocatedPlaces.add(place)) {
-      throw const FormatException('Duplicate ARM relocation at same address.');
-    }
+    // GNU ld with --emit-relocs and --gc-sections can emit duplicate
+    // R_ARM_PREL31 entries for merged .ARM.exidx records; skip once applied so
+    // the already-rewritten word is never mutated twice.
+    if (!relocatedPlaces.add(place)) return;
     var target = value;
     if (relative) {
       var displacement = value;

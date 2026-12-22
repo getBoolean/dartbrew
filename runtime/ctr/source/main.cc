@@ -5,6 +5,7 @@
 #include <cstring>
 #include <string>
 #include <unistd.h>
+#include <vector>
 #include "bin/dart_io_api.h"
 #include "embedder.h"
 #include "input.h"
@@ -31,13 +32,15 @@ struct Run {
   ctr::Report report;
   ctr::Completion completion;
   std::string script;
+  std::vector<std::string> args;
   std::atomic<bool> done{false};
   dart::ThreadJoinId join = dart::OSThread::kInvalidThreadJoinId;
 };
 void Execute(dart::uword parameter) {
   auto* run = reinterpret_cast<Run*>(parameter);
   run->join = dart::OSThread::GetCurrentThreadJoinId(dart::OSThread::Current());
-  ctr::Embedder application(ctr_program, run->runner, run->report, run->script.c_str());
+  ctr::Embedder application(ctr_program, run->runner, run->report,
+                            run->script.c_str(), run->args);
   run->completion = run->runner.Run(application, dart::bin::GetExitCode);
   run->done.store(true, std::memory_order_release);
 }
@@ -101,6 +104,7 @@ int main(int argc, char** argv) {
     identified = ctr::ReadConfig(config, &identity);
     if (config) fclose(config);
   }
+  if (identified) run.args = identity.args;
   // Connect before begin so every record reaches the host; a connect failure is
   // reported as the first output record once begin has succeeded. Only the
   // link uses soc:U today; dart:io's event handler makes no soc calls until

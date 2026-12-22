@@ -371,6 +371,7 @@ class _TestCommand extends Command<int> {
             packageConfig: packages,
             output: p.join(work.path, '$stage.dill'),
             entry: files[i],
+            defines: settings.defines,
           ),
           stage,
         );

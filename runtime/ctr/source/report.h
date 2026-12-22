@@ -8,7 +8,12 @@
 #include <cstdio>
 #include <string>
 #include <string_view>
+#include <vector>
 namespace ctr {
+// Maximum length of the base64url-encoded JSON args token on netloader and cfg.
+constexpr size_t kMaxEncodedArgs = 2048;
+// Maximum length of a single line in ctr-runtime-run.cfg.
+constexpr size_t kMaxConfigLine = 4096;
 struct BuildIdentity {
   const char* fixture;
   const char* mode;
@@ -22,9 +27,11 @@ struct RunConfig {
   bool host = false;
   uint8_t address[4] = {};
   uint16_t port = 0;
+  std::vector<std::string> args;
 };
 // Reads sdmc:/ctr-runtime-run.cfg syntax: eight key lines, then for schema 2
-// one optional host=<ipv4>:<port> line. Values are validated by Report::Begin.
+// an optional host=<ipv4>:<port> line and an optional args=<base64url> line.
+// Values are validated by Report::Begin.
 bool ReadConfig(FILE* config, RunConfig* run);
 enum class ArgIdentity { absent, ok, invalid };
 // Reads netloader argv identity tokens (docs/ctr-native-sdk.md). The

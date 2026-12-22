@@ -867,6 +867,62 @@ void main() {
     }
   });
 
+  group('--define / -D', () {
+    test('forwards defines with empty values, embedded =, and last-wins order '
+        'to kernel', () async {
+      final sdk = ctrBuildSdk();
+      final project = _project();
+      await _compile(sdk, [
+        '-DA=first',
+        '--define=A=second',
+        '-DEMPTY=',
+        '-DURL=https://example.com/?x=1&y=2',
+        '-DLIST=one,two',
+        '-o',
+        project.output,
+        project.entry,
+      ]);
+      final kernelArgs = sdk.calls('kernel').single;
+      expect(kernelArgs, contains('-DA=second'));
+      expect(kernelArgs, isNot(contains('-DA=first')));
+      expect(kernelArgs, contains('-DEMPTY='));
+      expect(kernelArgs, contains('-DURL=https://example.com/?x=1&y=2'));
+      expect(kernelArgs, contains('-DLIST=one,two'));
+    });
+
+    test('rejects empty keys, missing =, and reserved dart.* keys', () async {
+      final sdk = ctrBuildSdk();
+      final project = _project();
+      for (final bad in [
+        'NO_EQUALS',
+        '=value',
+        'dart.library.io=false',
+        'dart.vm.product=true',
+        'dart.isVM=false',
+        'dart.tool.dart2js=true',
+      ]) {
+        final runner = CommandRunner<int>('dartbrew', '')
+          ..addCommand(
+            CompileCommand(environment: sdk.environment, start: startBuildStub),
+          );
+        await expectLater(
+          runner.run([
+            'compile',
+            '--sdk',
+            sdk.root.path,
+            '-D$bad',
+            '-o',
+            project.output,
+            project.entry,
+          ]),
+          throwsA(isA<UsageException>()),
+          reason: bad,
+        );
+      }
+      expect(sdk.calls('kernel'), isEmpty);
+    });
+  });
+
   group('fixtureFor', () {
     test('uses the pubspec name', () {
       final project = _project(pubspec: "name: 'quoted_name' # comment\n");

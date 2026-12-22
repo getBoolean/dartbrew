@@ -18,6 +18,24 @@ If your project uses a different entrypoint, pass its path. The output directory
 
 For a live console run, open Homebrew Launcher, press **Y** to start its netloader, and run `dartbrew run` in your project directory. Use `dartbrew devices` to see available devices, or select a console by IPv4 address with `-d`. Open UDP and TCP port 17491 on the host for discovery and output. Use `--host-port` to select another output port.
 
+To pass command-line arguments to the program's `main(List<String> arguments)`, pass them after the entrypoint path just as with `dart run`:
+
+```sh
+dartbrew run -d azahar bin/main.dart hello "two words" --flag
+```
+
+All tokens after `<entry.dart>` are forwarded verbatim to `main`, including flags and tokens starting with `--`. Place `dartbrew run` options (`-d`, `--mode`, `-D`, `--verdict`, etc.) before `<entry.dart>`.
+
+To pass compile-time environment declarations (`String.fromEnvironment`, `bool.fromEnvironment`, `int.fromEnvironment`), pass repeatable `-D<key=value>` or `--define=<key=value>` flags to `compile`, `run`, or `test`:
+
+```sh
+dartbrew compile -DFLAVOR=prod -DAPI_URL=https://example.com/?a=1 -o build-hello bin/main.dart
+dartbrew run -d azahar -DFLAVOR=dev bin/main.dart
+dartbrew test -d azahar -DFLAVOR=test
+```
+
+Empty values (`-DKEY=`) and embedded `=` signs are preserved, and the last occurrence wins for duplicate keys. Compiler-supplied `dart.*` capability flags cannot be overridden.
+
 To run in Azahar, use `dartbrew run -d azahar`. Set `DARTBREW_AZAHAR` to the emulator executable or provide `--azahar` if it is outside PATH. Use `DARTBREW_AZAHAR_SDMC` when dartbrew needs the location of the emulator's configured SD card.
 
 Run package tests with `dartbrew test`. Use `dartbrew pub`, `analyze`, `format`, `fix`, `doc`, and `info` for host-side Dart tools. Pub needs network access on first resolution or a populated cache with `--offline`. Use `dartbrew help <command>` for options.
