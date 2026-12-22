@@ -1,0 +1,896 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:args/command_runner.dart';
+import 'package:crypto/crypto.dart';
+import 'package:dartbrew/src/commands/compile.dart';
+import 'package:dartbrew/src/targets/ctr/pipeline.dart';
+import 'package:dartbrew/src/targets/ctr/project_pubspec.dart';
+import 'package:path/path.dart' as p;
+import 'package:test/test.dart';
+
+import '../support/ctr_build_stubs.dart';
+import '../support/fake_sdk.dart';
+
+/// A project directory with `main.dart` inside a temporary owner directory.
+class _Project {
+  final Directory owner;
+  final String root;
+  final String entry;
+  _Project(this.owner, this.root, this.entry);
+  String get output => p.join(owner.path, 'output');
+}
+
+_Project _project({String? pubspec}) {
+  final owner = Directory.systemTemp.createTempSync('dartbrew-compile-');
+  addTearDown(() => owner.deleteSync(recursive: true));
+  // The CLI resolves symlinks in the project path (macOS's TMPDIR is
+  // /var/folders/..., a symlink to /private/var/...), so expectations must too.
+  final root = Directory(p.join(owner.resolveSymbolicLinksSync(), 'project'))
+    ..createSync();
+  if (pubspec != null) {
+    File(p.join(root.path, 'pubspec.yaml')).writeAsStringSync(pubspec);
+  }
+  final entry = File(p.join(root.path, 'main.dart'))
+    ..writeAsStringSync('void main() {}');
+  return _Project(owner, root.path, entry.path);
+}
+
+/// Runs `compile` with stub tools and returns its standard output.
+Future<String> _compile(FakeSdk sdk, List<String> args) async {
+  final controller = StreamController<List<int>>();
+  final text = utf8.decodeStream(controller.stream);
+  final out = IOSink(controller);
+  final runner = CommandRunner<int>('dartbrew', '')
+    ..addCommand(
+      CompileCommand(
+        environment: sdk.environment,
+        start: startBuildStub,
+        out: out,
+      ),
+    );
+  try {
+    expect(await runner.run(['compile', '--sdk', sdk.root.path, ...args]), 0);
+  } finally {
+    await out.close();
+  }
+  return text;
+}
+
+List<String> _stages(String output) => [
+  for (final command
+      in jsonDecode(
+            File(p.join(output, 'work/commands.json')).readAsStringSync(),
+          )
+          as List)
+    (command as Map)['stage'] as String,
+];
+
+Map<String, Object?> _json(String path) =>
+    jsonDecode(File(path).readAsStringSync()) as Map<String, Object?>;
+
+void main() {
+  test('metadata assembly has exactly the native Program fields', () {
+    final assembly = programAssembly('jit', 'app', 'a' * 64, 'b' * 64, 123);
+    expect(assembly, contains('.word 0, 0, ctr_kernel, 123'));
+    expect(assembly, contains('.word 0\n.size ctr_program, 36'));
+    expect(
+      assembly,
+      contains('.word ctr_fixture, ctr_mode, ctr_compatibility, ctr_build_id'),
+    );
+    final withAssets = programAssembly(
+      'aot',
+      'app',
+      'a' * 64,
+      'b' * 64,
+      0,
+      hasRomfs: true,
+    );
+    expect(withAssets, contains('.word 1\n.size ctr_program, 36'));
+  });
+
+  test(
+    'without --project-directory the nearest pubspec owns the entry',
+    () async {
+      final project = _project(pubspec: 'name: snake\n');
+      final bin = Directory(p.join(project.root, 'bin'))..createSync();
+      final entry = File(p.join(bin.path, 'main.dart'))
+        ..writeAsStringSync('void main() {}');
+      final sdk = ctrBuildSdk();
+      await _compile(sdk, ['-o', project.output, entry.path]);
+      expect(_stages(project.output).first, 'packages');
+      expect(_json(p.join(project.output, 'run.json'))['fixture'], 'snake');
+    },
+  );
+
+  test('missing SDK cannot modify the project or output', () async {
+    final project = _project();
+    final runner = CommandRunner<int>('dartbrew', '')
+      ..addCommand(CompileCommand());
+    await expectLater(
+      runner.run([
+        'compile',
+        project.entry,
+        '--sdk',
+        p.join(project.owner.path, 'missing'),
+        '--output',
+        project.output,
+      ]),
+      throwsA(isA<FileSystemException>()),
+    );
+    expect(File(project.entry).readAsStringSync(), 'void main() {}');
+    expect(project.owner.listSync().map((f) => f.path), [project.root]);
+  });
+
+  test('aot runs every stage in order and stages the SD card', () async {
+    final sdk = ctrBuildSdk();
+    final project = _project(pubspec: 'name: hello_app\n');
+    final message = await _compile(sdk, [
+      '--mode',
+      'aot',
+      '-o',
+      project.output,
+      project.entry,
+    ]);
+    final output = project.output;
+    expect(_stages(output), [
+      'packages',
+      'kernel',
+      'snapshot',
+      'assemble-payload',
+      'assemble-program',
+      'link',
+    ]);
+    for (final stage in _stages(output)) {
+      expect(File(p.join(output, 'work/$stage.log')).existsSync(), isTrue);
+    }
+    final application = File(p.join(output, 'application.3dsx'));
+    expect(application.readAsBytesSync().sublist(0, 4), utf8.encode('3DSX'));
+    final artifactSha = sha256
+        .convert(application.readAsBytesSync())
+        .toString();
+
+    final artifact = _json(p.join(output, 'artifact.json'));
+    final sdkHash = sha256
+        .convert(File(p.join(sdk.root.path, 'sdk.json')).readAsBytesSync())
+        .toString();
+    final payloadHash = sha256
+        .convert(File(p.join(output, 'work/payload.S')).readAsBytesSync())
+        .toString();
+    expect(artifact, {
+      'schema': 1,
+      'scope': 'compile-link-package-only',
+      'fixture': 'hello_app',
+      'mode': 'aot',
+      'compatibility': 'a' * 64,
+      'build_id': sha256
+          .convert(
+            utf8.encode(jsonEncode([sdkHash, 'aot', 'hello_app', payloadHash])),
+          )
+          .toString(),
+      'artifact_sha256': artifactSha,
+      'payload_sha256': payloadHash,
+      'elf_sha256': sha256
+          .convert(
+            File(p.join(output, 'work/application.elf')).readAsBytesSync(),
+          )
+          .toString(),
+      'sdk_head': 'head',
+      'sdk_manifest_sha256': sdkHash,
+    });
+
+    final run = _json(p.join(output, 'run.json'));
+    final runId = run['run_id'] as String;
+    expect(runId, matches(RegExp(r'^[0-9a-f]{32}$')));
+    expect(run, {
+      'schema': 1,
+      'run_id': runId,
+      'fixture': 'hello_app',
+      'mode': 'aot',
+      'compatibility': 'a' * 64,
+      'artifact_sha256': artifactSha,
+      'build_id': artifact['build_id'],
+      'environment': 'hardware',
+    });
+    expect(
+      File(p.join(output, 'SDROOT/ctr-runtime-run.cfg')).readAsStringSync(),
+      run.entries.map((e) => '${e.key}=${e.value}\n').join(),
+    );
+    final app = 'ctr-dart-aot-${runId.substring(0, 8)}';
+    final appDirectory = p.join(output, 'SDROOT/3ds', app);
+    expect(
+      File(p.join(appDirectory, '$app.3dsx')).readAsBytesSync(),
+      application.readAsBytesSync(),
+    );
+    expect(
+      File(p.join(appDirectory, 'notices/LICENSE.txt')).readAsStringSync(),
+      'notices/LICENSE.txt',
+    );
+
+    expect(message, contains(application.path));
+    expect(message, contains('application.3dsx'));
+    expect(message, contains('SDROOT'));
+    expect(message.replaceAll('.3dsx', ''), isNot(contains('3DS')));
+  });
+
+  test('jit skips the snapshot stage and embeds the kernel', () async {
+    final sdk = ctrBuildSdk();
+    final project = _project();
+    await _compile(sdk, ['--mode', 'jit', '-o', project.output, project.entry]);
+    expect(_stages(project.output), [
+      'kernel',
+      'assemble-payload',
+      'assemble-program',
+      'link',
+    ]);
+    expect(sdk.calls('snapshot'), isEmpty);
+    expect(sdk.calls('kernel').single, isNot(contains('--aot')));
+    expect(
+      File(p.join(project.output, 'work/payload.S')).readAsStringSync(),
+      contains('.incbin "application.dill"'),
+    );
+    expect(_json(p.join(project.output, 'artifact.json'))['mode'], 'jit');
+  });
+
+  for (final mode in ['aot', 'jit']) {
+    test(
+      '$mode links the dart:io archive ahead of the runtime archive',
+      () async {
+        final sdk = ctrBuildSdk();
+        final project = _project();
+        await _compile(sdk, [
+          '--mode',
+          mode,
+          '-o',
+          project.output,
+          project.entry,
+        ]);
+        final link = [
+          for (final argument in sdk.calls('ld').single)
+            argument.replaceAll(r'\', '/'),
+        ];
+        int position(String suffix) =>
+            link.indexWhere((a) => a.endsWith(suffix));
+        final io = position('/io.a');
+        // The launcher objects call into the I/O layer, which calls the VM.
+        expect(io, greaterThan(position('/work/payload.o')));
+        expect(io, lessThan(position('/runtime.a')));
+      },
+    );
+  }
+
+  test(
+    'link failure names the installed and qualified package versions',
+    () async {
+      final sdk = ctrBuildSdk();
+      final linker = File(p.join(sdk.root.path, 'tools', 'ld.dart'));
+      linker.writeAsStringSync(
+        linker.readAsStringSync().replaceFirst(
+          'exitCode = 0;',
+          'exitCode = 42;',
+        ),
+      );
+      final project = _project();
+      await expectLater(
+        _compile(sdk, ['-o', project.output, project.entry]),
+        throwsA(
+          isA<ProcessException>().having(
+            (e) => e.message,
+            'message',
+            allOf(
+              contains('Installed: devkitARM r68-1, libctru 2.7.1-1'),
+              contains('Qualified: devkitARM r68-1, libctru 2.7.0-1'),
+              contains('Update dartbrew or devkitPro'),
+            ),
+          ),
+        ),
+      );
+    },
+  );
+
+  group('SDK verification', () {
+    test('ignores a modified asset the build does not read', () async {
+      final sdk = ctrBuildSdk();
+      File(p.join(sdk.root.path, 'bin', 'tool')).writeAsStringSync('changed');
+      final project = _project();
+      await _compile(sdk, ['-o', project.output, project.entry]);
+      expect(
+        File(p.join(project.output, 'application.3dsx')).existsSync(),
+        isTrue,
+      );
+    });
+
+    test('names a modified asset the build reads', () async {
+      final sdk = ctrBuildSdk();
+      File(
+        p.join(sdk.root.path, 'native-src', 'io.cc'),
+      ).writeAsStringSync('changed');
+      final project = _project();
+      await expectLater(
+        _compile(sdk, ['-o', project.output, project.entry]),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            contains('SDK asset hash mismatch: native-src/io.cc'),
+          ),
+        ),
+      );
+    });
+
+    test(
+      'an SDK manifest without the compile plan exits 65 naming the key',
+      () async {
+        final sdk = ctrBuildSdk();
+        sdk.editManifest((json) {
+          (json['runtime']! as Map).remove('compile_plan');
+        });
+        final project = _project();
+        final result = await Process.run(Platform.resolvedExecutable, [
+          File('bin/dartbrew.dart').absolute.path,
+          'compile',
+          '--sdk',
+          sdk.root.path,
+          '-o',
+          project.output,
+          project.entry,
+        ]);
+        expect(result.exitCode, 65);
+        expect(result.stderr, contains('runtime.compile_plan'));
+        expect(
+          (result.stderr as String).toLowerCase(),
+          contains('update dartbrew'),
+        );
+        expect(Directory(project.output).existsSync(), isFalse);
+      },
+      // Starting the CLI from source in a fresh VM can exceed the default
+      // 30 s under a fully loaded parallel run.
+      timeout: const Timeout(Duration(minutes: 3)),
+    );
+  });
+
+  test('compiles AOT when no mode is given', () async {
+    final sdk = ctrBuildSdk();
+    final project = _project();
+    await _compile(sdk, ['-o', project.output, project.entry]);
+    expect(_stages(project.output), contains('snapshot'));
+    expect(sdk.calls('kernel').single, contains('--aot'));
+    expect(_json(p.join(project.output, 'artifact.json'))['mode'], 'aot');
+  });
+
+  test('without a pubspec skips packages and names the entry', () async {
+    final sdk = ctrBuildSdk();
+    final project = _project();
+    await _compile(sdk, ['-o', project.output, project.entry]);
+    expect(_stages(project.output), isNot(contains('packages')));
+    expect(sdk.calls('dart'), isEmpty);
+    expect(_json(p.join(project.output, 'run.json'))['fixture'], 'main');
+  });
+
+  test('the application carries the project title in its SMDH', () async {
+    final sdk = ctrBuildSdk();
+    final project = _project(pubspec: 'name: snake\ndescription: Eat.\n');
+    await _compile(sdk, ['-o', project.output, project.entry]);
+    final bytes = File(
+      p.join(project.output, 'application.3dsx'),
+    ).readAsBytesSync();
+    final header = ByteData.sublistView(bytes);
+    expect(header.getUint16(4, Endian.little), 44);
+    final offset = header.getUint32(32, Endian.little);
+    expect(utf8.decode(bytes.sublist(offset, offset + 4)), 'SMDH');
+    // English short title.
+    final title = offset + 8 + 0x200;
+    expect(bytes.sublist(title, title + 12), [
+      for (final unit in 'snake\x00'.codeUnits) ...[unit, 0],
+    ]);
+  });
+
+  test('a missing icon fails before any stage runs', () async {
+    final sdk = ctrBuildSdk();
+    final project = _project(
+      pubspec: 'name: snake\ndartbrew:\n  icon: icon.png\n',
+    );
+    final runner = CommandRunner<int>('dartbrew', '')
+      ..addCommand(
+        CompileCommand(environment: sdk.environment, start: startBuildStub),
+      );
+    await expectLater(
+      runner.run([
+        'compile',
+        '--sdk',
+        sdk.root.path,
+        '-o',
+        project.output,
+        project.entry,
+      ]),
+      throwsA(
+        isA<FileSystemException>().having(
+          (e) => e.path,
+          'path',
+          endsWith('icon.png'),
+        ),
+      ),
+    );
+    expect(sdk.calls('dart'), isEmpty);
+    expect(
+      File(p.join(project.output, 'application.3dsx')).existsSync(),
+      isFalse,
+    );
+  });
+
+  group('RomFS assets', () {
+    test(
+      'packs declared assets and changes build_id without invalidating native cache',
+      () async {
+        final sdk = ctrBuildSdk();
+        final project = _project(
+          pubspec:
+              'name: asset_app\n'
+              'dartbrew:\n'
+              '  assets:\n'
+              '    - data/\n',
+        );
+        final hello = File(p.join(project.root, 'data', 'hello.txt'))
+          ..createSync(recursive: true)
+          ..writeAsStringSync('v1');
+        final out1 = p.join(project.owner.path, 'out1');
+        await _compile(sdk, ['-o', out1, project.entry]);
+
+        final app1 = File(p.join(out1, 'application.3dsx')).readAsBytesSync();
+        final header1 = ByteData.sublistView(app1);
+        final smdhOffset = header1.getUint32(32, Endian.little);
+        final smdhSize = header1.getUint32(36, Endian.little);
+        final romfsOffset = header1.getUint32(40, Endian.little);
+        expect(romfsOffset, smdhOffset + smdhSize);
+        expect(
+          ByteData.sublistView(app1, romfsOffset).getUint32(0, Endian.little),
+          0x28,
+        );
+        expect(
+          File(p.join(out1, 'work', 'program.S')).readAsStringSync(),
+          contains('.word 1\n.size ctr_program, 36'),
+        );
+        final artifact1 = _json(p.join(out1, 'artifact.json'));
+        final gccCallsAfterFirst = sdk.calls('gcc').length;
+        final gxxCallsAfterFirst = sdk.calls('g++').length;
+
+        // Change only one asset and rebuild; build_id and artifact_sha256 must
+        // change while the cached native runtime is reused.
+        hello.writeAsStringSync('v2-changed');
+        final out2 = p.join(project.owner.path, 'out2');
+        await _compile(sdk, ['-o', out2, project.entry]);
+        final artifact2 = _json(p.join(out2, 'artifact.json'));
+        expect(artifact2['build_id'], isNot(artifact1['build_id']));
+        expect(
+          artifact2['artifact_sha256'],
+          isNot(artifact1['artifact_sha256']),
+        );
+        expect(sdk.calls('gcc').length, gccCallsAfterFirst);
+        expect(sdk.calls('g++').length, gxxCallsAfterFirst);
+      },
+    );
+
+    test(
+      'empty assets list produces a byte-identical no-assets container',
+      () async {
+        final sdk = ctrBuildSdk();
+        final plain = _project(pubspec: 'name: app\n');
+        final empty = _project(pubspec: 'name: app\ndartbrew:\n  assets: []\n');
+        await _compile(sdk, ['-o', plain.output, plain.entry]);
+        await _compile(sdk, ['-o', empty.output, empty.entry]);
+        final plainBytes = File(
+          p.join(plain.output, 'application.3dsx'),
+        ).readAsBytesSync();
+        final emptyBytes = File(
+          p.join(empty.output, 'application.3dsx'),
+        ).readAsBytesSync();
+        expect(emptyBytes, orderedEquals(plainBytes));
+        expect(
+          ByteData.sublistView(emptyBytes).getUint32(40, Endian.little),
+          0,
+        );
+      },
+    );
+
+    test(
+      'missing or escaping asset fails before any stage runs and publishes nothing',
+      () async {
+        final sdk = ctrBuildSdk();
+        final project = _project(
+          pubspec: 'name: app\ndartbrew:\n  assets:\n    - data/missing.txt\n',
+        );
+        final runner = CommandRunner<int>('dartbrew', '')
+          ..addCommand(
+            CompileCommand(environment: sdk.environment, start: startBuildStub),
+          );
+        await expectLater(
+          runner.run([
+            'compile',
+            '--sdk',
+            sdk.root.path,
+            '-o',
+            project.output,
+            project.entry,
+          ]),
+          throwsA(
+            isA<FileSystemException>().having(
+              (e) => e.message,
+              'message',
+              contains('data/missing.txt'),
+            ),
+          ),
+        );
+        expect(sdk.calls('dart'), isEmpty);
+        expect(sdk.calls('kernel'), isEmpty);
+        expect(Directory(project.output).existsSync(), isFalse);
+      },
+    );
+  });
+
+  test('--offline is passed to pub get', () async {
+    final sdk = ctrBuildSdk();
+    final project = _project(pubspec: 'name: hello_app\n');
+    await _compile(sdk, ['--offline', '-o', project.output, project.entry]);
+    expect(sdk.calls('dart'), [
+      ['pub', 'get', '--offline'],
+    ]);
+    expect(
+      sdk.calls('kernel').single,
+      contains(
+        '--packages=${p.join(project.root, '.dart_tool', 'package_config.json')}',
+      ),
+    );
+
+    final online = _project(pubspec: 'name: hello_app\n');
+    await _compile(sdk, ['-o', online.output, online.entry]);
+    expect(sdk.calls('dart').last, ['pub', 'get']);
+  });
+
+  test('the hidden --fixture option sets the identity token', () async {
+    final sdk = ctrBuildSdk();
+    final project = _project(pubspec: 'name: hello_app\n');
+    await _compile(sdk, [
+      '--fixture',
+      'hello',
+      '-o',
+      project.output,
+      project.entry,
+    ]);
+    expect(_json(p.join(project.output, 'run.json'))['fixture'], 'hello');
+    final runner = CommandRunner<int>('dartbrew', '')
+      ..addCommand(
+        CompileCommand(environment: sdk.environment, start: startBuildStub),
+      );
+    expect(runner.commands['compile']!.usage, isNot(contains('--fixture')));
+  });
+
+  test('an existing output fails and stays untouched', () async {
+    final sdk = ctrBuildSdk();
+    final project = _project();
+    final owned = File(p.join(project.output, 'owner'))
+      ..createSync(recursive: true)
+      ..writeAsStringSync('keep');
+    final runner = CommandRunner<int>('dartbrew', '')
+      ..addCommand(
+        CompileCommand(environment: sdk.environment, start: startBuildStub),
+      );
+    await expectLater(
+      runner.run([
+        'compile',
+        '--sdk',
+        sdk.root.path,
+        '-o',
+        project.output,
+        project.entry,
+      ]),
+      throwsA(
+        isA<FileSystemException>().having(
+          (e) => e.message,
+          'message',
+          contains('Output already exists'),
+        ),
+      ),
+    );
+    expect(Directory(project.output).listSync().map((f) => f.path), [
+      owned.path,
+    ]);
+    expect(owned.readAsStringSync(), 'keep');
+    expect(sdk.calls('kernel'), isEmpty);
+  });
+
+  test('an entry outside the project is a usage error', () async {
+    final sdk = ctrBuildSdk();
+    final project = _project();
+    final other = Directory(p.join(project.owner.path, 'other'))..createSync();
+    final runner = CommandRunner<int>('dartbrew', '')
+      ..addCommand(
+        CompileCommand(environment: sdk.environment, start: startBuildStub),
+      );
+    await expectLater(
+      runner.run([
+        'compile',
+        '--sdk',
+        sdk.root.path,
+        '--project-directory',
+        other.path,
+        '-o',
+        project.output,
+        project.entry,
+      ]),
+      throwsA(isA<UsageException>()),
+    );
+    expect(Directory(project.output).existsSync(), isFalse);
+  });
+
+  test('compile requires an entrypoint and an output', () async {
+    final runner = CommandRunner<int>('dartbrew', '')
+      ..addCommand(CompileCommand());
+    await expectLater(
+      runner.run(['compile', 'main.dart']),
+      throwsA(isA<UsageException>()),
+    );
+    await expectLater(
+      runner.run(['compile', '-o', 'out']),
+      throwsA(isA<UsageException>()),
+    );
+  });
+
+  test(
+    'refuses --output inside the SDK even through a symlinked ancestor',
+    () async {
+      final sdk = ctrBuildSdk();
+      final project = _project();
+      final linkParent = Directory.systemTemp.createTempSync(
+        'dartbrew-sdk-link-',
+      );
+      addTearDown(() => linkParent.deleteSync(recursive: true));
+      final linkPath = p.join(linkParent.path, 'sdk-link');
+      if (Platform.isWindows) {
+        final result = Process.runSync('cmd', [
+          '/c',
+          'mklink',
+          '/J',
+          linkPath,
+          sdk.root.path,
+        ]);
+        expect(result.exitCode, 0, reason: result.stderr.toString());
+      } else {
+        Link(linkPath).createSync(sdk.root.path);
+      }
+      final runner = CommandRunner<int>('dartbrew', '')
+        ..addCommand(
+          CompileCommand(environment: sdk.environment, start: startBuildStub),
+        );
+      await expectLater(
+        runner.run([
+          'compile',
+          '--sdk',
+          sdk.root.path,
+          '-o',
+          p.join(linkPath, 'nested-out'),
+          project.entry,
+        ]),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            contains('outside the SDK'),
+          ),
+        ),
+      );
+      expect(
+        Directory(p.join(sdk.root.path, 'nested-out')).existsSync(),
+        isFalse,
+      );
+    },
+  );
+
+  test(
+    'refuses to compile when .dart_tool is a symlink or junction outside the '
+    'project',
+    () async {
+      final sdk = ctrBuildSdk();
+      final project = _project(pubspec: 'name: snake\n');
+      final outside = Directory.systemTemp.createTempSync('dartbrew-outside-');
+      addTearDown(() => outside.deleteSync(recursive: true));
+      final dartTool = p.join(project.root, '.dart_tool');
+      if (Platform.isWindows) {
+        final result = Process.runSync('cmd', [
+          '/c',
+          'mklink',
+          '/J',
+          dartTool,
+          outside.path,
+        ]);
+        expect(result.exitCode, 0, reason: result.stderr.toString());
+      } else {
+        Link(dartTool).createSync(outside.path);
+      }
+      final runner = CommandRunner<int>('dartbrew', '')
+        ..addCommand(
+          CompileCommand(environment: sdk.environment, start: startBuildStub),
+        );
+      await expectLater(
+        runner.run([
+          'compile',
+          '--sdk',
+          sdk.root.path,
+          '-o',
+          project.output,
+          project.entry,
+        ]),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(sdk.calls('dart'), isEmpty);
+      expect(Directory(project.output).existsSync(), isFalse);
+    },
+  );
+
+  test('refuses to compile when a pub workspace member has a symlinked '
+      '.dart_tool or .dart_tool/pub descendant', () async {
+    final sdk = ctrBuildSdk();
+    final project = _project(pubspec: 'name: root_ws\nworkspace:\n  - sub\n');
+    final sub = Directory(p.join(project.root, 'sub'))..createSync();
+    File(
+      p.join(sub.path, 'pubspec.yaml'),
+    ).writeAsStringSync('name: sub_pkg\nresolution: workspace\n');
+    final outside = Directory.systemTemp.createTempSync('dartbrew-ws-out-');
+    addTearDown(() => outside.deleteSync(recursive: true));
+    final subDartTool = p.join(sub.path, '.dart_tool');
+    if (Platform.isWindows) {
+      final result = Process.runSync('cmd', [
+        '/c',
+        'mklink',
+        '/J',
+        subDartTool,
+        outside.path,
+      ]);
+      expect(result.exitCode, 0, reason: result.stderr.toString());
+    } else {
+      Link(subDartTool).createSync(outside.path);
+    }
+    final runner = CommandRunner<int>('dartbrew', '')
+      ..addCommand(
+        CompileCommand(environment: sdk.environment, start: startBuildStub),
+      );
+    await expectLater(
+      runner.run([
+        'compile',
+        '--sdk',
+        sdk.root.path,
+        '-o',
+        project.output,
+        project.entry,
+      ]),
+      throwsA(isA<FileSystemException>()),
+    );
+    expect(sdk.calls('dart'), isEmpty);
+    expect(Directory(project.output).existsSync(), isFalse);
+  });
+
+  test('validates nested enclosing workspaces, pubspec_overrides.yaml, and '
+      'glob-matched nested workspace subdirectories', () {
+    void linkDir(String linkPath, String targetPath) {
+      if (Platform.isWindows) {
+        final result = Process.runSync('cmd', [
+          '/c',
+          'mklink',
+          '/J',
+          linkPath,
+          targetPath,
+        ]);
+        expect(result.exitCode, 0, reason: result.stderr.toString());
+      } else {
+        Link(linkPath).createSync(targetPath);
+      }
+    }
+
+    // 1. Nested workspace root -> mid -> app via pubspec_overrides.yaml
+    final nestedRoot = Directory.systemTemp.createTempSync('dartbrew-ws-n-');
+    addTearDown(() => nestedRoot.deleteSync(recursive: true));
+    final outside = Directory.systemTemp.createTempSync('dartbrew-ws-ext-');
+    addTearDown(() => outside.deleteSync(recursive: true));
+    File(
+      p.join(nestedRoot.path, 'pubspec.yaml'),
+    ).writeAsStringSync('name: root\nworkspace:\n  - mid\n');
+    linkDir(p.join(nestedRoot.path, '.dart_tool'), outside.path);
+    final mid = Directory(p.join(nestedRoot.path, 'mid'))..createSync();
+    File(p.join(mid.path, 'pubspec.yaml')).writeAsStringSync(
+      'name: mid\nresolution: workspace\nworkspace:\n  - app\n',
+    );
+    final app = Directory(p.join(mid.path, 'app'))..createSync();
+    File(p.join(app.path, 'pubspec.yaml')).writeAsStringSync('name: app\n');
+    File(
+      p.join(app.path, 'pubspec_overrides.yaml'),
+    ).writeAsStringSync('resolution: workspace\n');
+    expect(
+      () => validateSafePubProject(app.path),
+      throwsA(isA<FileSystemException>()),
+    );
+
+    // 2. Glob workspace matching nested symlink below a package directory
+    final globRoot = Directory.systemTemp.createTempSync('dartbrew-ws-g-');
+    addTearDown(() => globRoot.deleteSync(recursive: true));
+    File(
+      p.join(globRoot.path, 'pubspec.yaml'),
+    ).writeAsStringSync('name: glob_root\nworkspace:\n  - "packages/**"\n');
+    final pkgA = Directory(p.join(globRoot.path, 'packages', 'a'))
+      ..createSync(recursive: true);
+    File(
+      p.join(pkgA.path, 'pubspec.yaml'),
+    ).writeAsStringSync('name: a\nresolution: workspace\n');
+    linkDir(p.join(pkgA.path, 'example'), outside.path);
+    expect(
+      () => validateSafePubProject(globRoot.path),
+      throwsA(isA<FileSystemException>()),
+    );
+
+    // 3. Orphan pubspec_overrides.yaml in intermediate folder cannot mask
+    // an enclosing workspace root.
+    final orphanRoot = Directory.systemTemp.createTempSync('dartbrew-ws-o-');
+    addTearDown(() => orphanRoot.deleteSync(recursive: true));
+    File(
+      p.join(orphanRoot.path, 'pubspec.yaml'),
+    ).writeAsStringSync('name: root\nworkspace:\n  - packages/app\n');
+    linkDir(p.join(orphanRoot.path, '.dart_tool'), outside.path);
+    final orphanPackages = Directory(p.join(orphanRoot.path, 'packages'))
+      ..createSync();
+    File(
+      p.join(orphanPackages.path, 'pubspec_overrides.yaml'),
+    ).writeAsStringSync('workspace: []\n');
+    final orphanApp = Directory(p.join(orphanPackages.path, 'app'))
+      ..createSync();
+    File(
+      p.join(orphanApp.path, 'pubspec.yaml'),
+    ).writeAsStringSync('name: app\nresolution: workspace\n');
+    expect(
+      () => validateSafePubProject(orphanApp.path),
+      throwsA(isA<FileSystemException>()),
+    );
+
+    // 4. Backslash, brace, and character-class workspace glob entries are
+    // rejected so glob flattening cannot synthesize ".." or absolute paths.
+    for (final bad in [
+      r'packages/s\ub',
+      'packages/[.][.]/victim',
+      'packages/{../victim,a/b}',
+      '{/tmp/outside,a/b}',
+    ]) {
+      final badRoot = Directory.systemTemp.createTempSync('dartbrew-ws-b-');
+      addTearDown(() => badRoot.deleteSync(recursive: true));
+      File(
+        p.join(badRoot.path, 'pubspec.yaml'),
+      ).writeAsStringSync('name: root\nworkspace:\n  - ${jsonEncode(bad)}\n');
+      expect(() => validateSafePubProject(badRoot.path), throwsFormatException);
+    }
+  });
+
+  group('fixtureFor', () {
+    test('uses the pubspec name', () {
+      final project = _project(pubspec: "name: 'quoted_name' # comment\n");
+      expect(fixtureFor(project.root, project.entry), 'quoted_name');
+    });
+
+    test('reads the name of a flow-style pubspec', () {
+      final project = _project(pubspec: '{version: 1.0.0, name: flow_name}\n');
+      expect(fixtureFor(project.root, project.entry), 'flow_name');
+    });
+
+    test('falls back to the entry name for a pubspec that is not YAML', () {
+      final project = _project(pubspec: 'name: [broken\n');
+      expect(fixtureFor(project.root, project.entry), 'main');
+    });
+
+    test('falls back to the entry name, reduced to the token rule', () {
+      final project = _project();
+      expect(
+        fixtureFor(project.root, p.join(project.root, 'my app.v2.dart')),
+        'my_app_v2',
+      );
+      final long = 'a' * 80;
+      expect(fixtureFor(project.root, '$long.dart'), 'a' * 64);
+    });
+  });
+}

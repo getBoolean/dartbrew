@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:dartbrew/src/cache.dart';
+import 'package:dartbrew/src/cache/cache.dart';
 import 'package:path/path.dart' as p;
 
 Future<void> main(List<String> args) async {

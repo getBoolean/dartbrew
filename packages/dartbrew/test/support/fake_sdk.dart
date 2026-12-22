@@ -3,7 +3,7 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:dartbrew/sdk_manifest.dart';
-import 'package:dartbrew/src/sdk.dart';
+import 'package:dartbrew/src/sdk/sdk.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 

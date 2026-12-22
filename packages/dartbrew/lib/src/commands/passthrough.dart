@@ -4,8 +4,8 @@ import 'package:args/args.dart';
 import 'package:args/command_runner.dart';
 import 'package:path/path.dart' as p;
 
-import '../process.dart';
-import '../sdk.dart';
+import '../process/process.dart';
+import '../sdk/sdk.dart';
 
 /// `dart` commands that run unchanged through the bundled host Dart.
 const passthroughNames = ['pub', 'analyze', 'format', 'fix', 'doc', 'info'];

@@ -3,8 +3,12 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
-import '../../paths.dart';
 import '../../test_runner/events.dart';
+import 'project_pubspec.dart';
+
+/// [path] relative to [from], with `/` separators on every host.
+String posixRelative(String path, {required String from}) =>
+    p.posix.joinAll(p.split(p.relative(path, from: from)));
 
 /// The `test_api` versions the generated entrypoint is tested against. It
 /// drives `package:test_api/backend.dart`, which has no stability promise
@@ -18,29 +22,42 @@ bool isTestedTestApi(String version) => RegExp(r'^0\.7\.\d').hasMatch(version);
 /// or from the package directory name in `.dart_tool/package_config.json`
 /// when there is no lock file. Null when neither names it.
 String? resolvedTestApiVersion(String project) {
-  final lock = File(p.join(project, 'pubspec.lock'));
-  if (lock.existsSync()) {
-    final match = RegExp(
-      r'^  test_api:\n(?:    .*\n)*?    version: "([^"]+)"',
-      multiLine: true,
-    ).firstMatch(lock.readAsStringSync().replaceAll('\r\n', '\n'));
-    if (match != null) return match.group(1);
+  final lockPath = p.join(project, 'pubspec.lock');
+  if (FileSystemEntity.typeSync(lockPath, followLinks: false) ==
+      FileSystemEntityType.file) {
+    final lock = File(lockPath);
+    if (lock.lengthSync() <= maxPubspecBytes) {
+      final match = RegExp(
+        r'^  test_api:\n(?:    .*\n)*?    version: "([^"]+)"',
+        multiLine: true,
+      ).firstMatch(lock.readAsStringSync().replaceAll('\r\n', '\n'));
+      if (match != null) return match.group(1);
+    }
   }
-  final config = File(p.join(project, '.dart_tool', 'package_config.json'));
-  if (config.existsSync()) {
-    try {
-      final packages =
-          (jsonDecode(config.readAsStringSync()) as Map)['packages'];
-      for (final package in packages as List) {
-        if (package is Map && package['name'] == 'test_api') {
-          final match = RegExp(
-            r'test_api-(\d+\.\d+\.\d+[^/]*)/?$',
-          ).firstMatch('${package['rootUri']}');
-          return match?.group(1);
+  final configPath = p.join(project, '.dart_tool', 'package_config.json');
+  if (FileSystemEntity.typeSync(
+            p.join(project, '.dart_tool'),
+            followLinks: false,
+          ) ==
+          FileSystemEntityType.directory &&
+      FileSystemEntity.typeSync(configPath, followLinks: false) ==
+          FileSystemEntityType.file) {
+    final config = File(configPath);
+    if (config.lengthSync() <= maxPubspecBytes) {
+      try {
+        final packages =
+            (jsonDecode(config.readAsStringSync()) as Map)['packages'];
+        for (final package in packages as List) {
+          if (package is Map && package['name'] == 'test_api') {
+            final match = RegExp(
+              r'test_api-(\d+\.\d+\.\d+[^/]*)/?$',
+            ).firstMatch('${package['rootUri']}');
+            return match?.group(1);
+          }
         }
+      } on Object {
+        return null;
       }
-    } on Object {
-      return null;
     }
   }
   return null;
@@ -57,9 +74,13 @@ File writeTestEntrypoint({
   List<String> plainNames = const [],
   int firstId = 0,
 }) {
-  final file = File(
-    p.join(project, '.dart_tool', 'dartbrew', 'test', 'dartbrew_test.dart'),
-  );
+  final targetPath = ensureSafeProjectPath(project, const [
+    '.dart_tool',
+    'dartbrew',
+    'test',
+    'dartbrew_test.dart',
+  ], expectFile: true);
+  final file = File(targetPath);
   file.parent.createSync(recursive: true);
   file.writeAsStringSync(
     testEntrypointSource(

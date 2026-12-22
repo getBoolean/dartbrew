@@ -1,0 +1,10 @@
+hello:hello from romfs
+absolute:romfs:/data/hello.txt:hello from romfs
+zero:true:0
+binary:6:00 01 02 7f 80 ff
+list:dir:romfs:/data/nested
+list:file:romfs:/data/hello.txt
+list:file:romfs:/data/nested/binary.bin
+list:file:romfs:/data/zero.bin
+missing:false
+write:error:30

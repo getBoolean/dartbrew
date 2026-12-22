@@ -11,6 +11,7 @@ struct Program {
   const uint8_t* kernel;
   intptr_t kernel_size;
   BuildIdentity build;
+  uint32_t has_romfs = 0;
 };
 class Embedder final : public Application {
  public:

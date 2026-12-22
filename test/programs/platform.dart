@@ -1,4 +1,4 @@
-// dart:io stdio, Platform and process-level calls (U8). Every line is
+// dart:io stdio, Platform and process-level calls (U7). Every line is
 // deterministic. Run it with stdin at its end (dartbrew run < /dev/null):
 // launched without a host, its stdin read opens the software keyboard.
 import 'dart:io';

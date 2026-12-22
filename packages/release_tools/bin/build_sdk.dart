@@ -2,11 +2,11 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:args/args.dart';
+import 'package:dartbrew/native_build.dart' show StageRunner;
 import 'package:path/path.dart' as p;
 import 'package:release_tools/src/build_identity.dart';
 import 'package:release_tools/src/release_check.dart';
 import 'package:release_tools/src/sdk_build.dart';
-import 'package:release_tools/src/stage_runner.dart';
 
 const _usage =
     'Configures and builds the patched Dart SDK for CTR, one component and '

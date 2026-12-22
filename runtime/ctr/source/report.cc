@@ -256,21 +256,19 @@ void Report::Stdio(int fd, const char* data, size_t size) {
   }
 }
 Outcome Report::End(const Completion& completion, bool cleanup) {
+  Lock lock(mutex_);
   if (!active_ || ended_) return Outcome::fail;
   Outcome execution = completion.outcome;
-  {
-    Lock lock(mutex_);
-    FlushStdioLocked();
-  }
+  FlushStdioLocked();
   if (!cleanup || failed_) execution = Outcome::fail;
   const char* outcome = execution == Outcome::pass ? "pass" : execution == Outcome::fail ? "fail" : "incomplete";
-  Emit("{\"event\":\"assert\",\"run_id\":" + Quote(run_) +
-       ",\"name\":\"cleanup\",\"status\":" + Quote(cleanup ? "pass" : "fail") + "}");
+  EmitLocked("{\"event\":\"assert\",\"run_id\":" + Quote(run_) +
+             ",\"name\":\"cleanup\",\"status\":" + Quote(cleanup ? "pass" : "fail") + "}");
   if (failed_) { execution = Outcome::fail; outcome = "fail"; }
   std::string code = completion.exit_code
       ? ",\"exit_code\":" + std::to_string(*completion.exit_code) : "";
-  Emit("{\"event\":\"terminal\",\"run_id\":" + Quote(run_) + ",\"outcome\":" + Quote(outcome) +
-       ",\"assertions\":1" + code + "}");
+  EmitLocked("{\"event\":\"terminal\",\"run_id\":" + Quote(run_) + ",\"outcome\":" + Quote(outcome) +
+             ",\"assertions\":1" + code + "}");
   ended_ = true;
   return failed_ ? Outcome::fail : execution;
 }

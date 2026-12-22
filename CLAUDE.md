@@ -84,6 +84,8 @@ Follow [Effective Dart](https://dart.dev/effective-dart) and the repository's an
 
 ## Project conventions
 
+- Number implementation units in execution order, with prerequisites first. When the order changes, renumber units and update their phase ranges, index, sections and cross-references together.
+
 - Dart SDK changes go into the managed patch queue (`toolchain/patches/dart/`, registered in `toolchain/versions.json`), never as launcher-side workarounds.
 - Linux builds and tests run in the Docker Compose `toolchain` service (container `ctr-dart-toolchain`). Run one heavy SDK build at a time; the WSL VM has a 10 GB memory cap.
 - Driving the console for hardware tests: see `.claude/skills/driving-ctr-console/SKILL.md`.

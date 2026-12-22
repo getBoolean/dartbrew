@@ -107,141 +107,274 @@ Future<RunResult> runOnDevice({
   void Function(String text)? onOutput,
   Stream<List<int>> Function()? input,
   Future<void>? cancelled,
-}) async {
-  final accumulator = VerdictAccumulator(identity);
-  final parser = RuntimeLineParser();
-  final ended = Completer<StreamEnd>();
-  void end(StreamEnd reason) {
-    if (!ended.isCompleted) ended.complete(reason);
+}) => _DeviceSession(
+  device: device,
+  identity: identity,
+  listener: listener,
+  deadlines: deadlines,
+  onOutput: onOutput,
+  input: input,
+).run(app, cancelled: cancelled);
+
+final class _PendingPeer {
+  final Socket socket;
+  final RuntimeLineParser parser;
+  late final StreamSubscription<List<int>> subscription;
+  Timer? preAuthTimer;
+  var bytesRead = 0;
+
+  _PendingPeer(this.socket, this.parser);
+}
+
+final class _DeviceSession {
+  static const _maxPendingPeers = 8;
+  static const _maxPreAuthBytes = RuntimeLineParser.maxLineLength;
+  static const _maxPreAuthTimeout = Duration(seconds: 3);
+
+  final RunDevice device;
+  final RunIdentity identity;
+  final ServerSocket listener;
+  final RunDeadlines deadlines;
+  final void Function(String text)? onOutput;
+  final Stream<List<int>> Function()? input;
+
+  final VerdictAccumulator _accumulator;
+  final _ended = Completer<StreamEnd>();
+  final _pending = <Socket, _PendingPeer>{};
+
+  RuntimeLineParser? _parser;
+  Socket? _connection;
+  StreamSubscription<Socket>? _accepting;
+  StreamSubscription<List<int>>? _forwarding;
+  StreamSubscription<List<int>>? _journal;
+  Timer? _connect;
+  Timer? _idle;
+  Timer? _overall;
+  Timer? _journalSilent;
+
+  _DeviceSession({
+    required this.device,
+    required this.identity,
+    required this.listener,
+    required this.deadlines,
+    this.onOutput,
+    this.input,
+  }) : _accumulator = VerdictAccumulator(identity);
+
+  Future<RunResult> run(File app, {Future<void>? cancelled}) async {
+    cancelled?.then((_) => _end(StreamEnd.closed));
+    _accepting = listener.listen(_onSocket, onError: (Object _) {});
+    try {
+      await device.launch(app, identity, listener.port);
+      if (_connection == null && !_ended.isCompleted) {
+        _connect = Timer(deadlines.connect, _onConnectTimeout);
+      }
+      if (deadlines.timeout case final timeout?) {
+        _overall = Timer(timeout, () => _end(StreamEnd.userTimeout));
+      }
+      final reason = await _ended.future;
+      if (reason == StreamEnd.closed && _parser != null) {
+        _feed(_parser!.close());
+      }
+      final verdict = _accumulator.finish();
+      return RunResult(verdict, exitFor(verdict, reason, port: listener.port));
+    } finally {
+      await _dispose();
+    }
   }
 
-  cancelled?.then((_) => end(StreamEnd.closed));
+  void _end(StreamEnd reason) {
+    if (!_ended.isCompleted) _ended.complete(reason);
+  }
 
-  void feed(List<RuntimeLine> lines) {
+  void _feed(List<RuntimeLine> lines) {
     for (final line in lines) {
-      final text = accumulator.add(line);
+      final text = _accumulator.add(line);
       if (text != null) onOutput?.call(text);
     }
   }
 
-  Socket? connection;
-  StreamSubscription<List<int>>? forwarding;
-  Timer? idle;
-  StreamSubscription<List<int>>? journal;
-  Timer? journalSilent;
-  final accepting = listener.listen((socket) {
+  void _onSocket(Socket socket) {
     bool expected;
     try {
       expected = device.acceptsPeer(socket.remoteAddress);
     } on SocketException {
       expected = false; // The peer is already gone.
     }
-    if (!expected) {
+    if (!expected ||
+        _connection != null ||
+        _journal != null ||
+        _ended.isCompleted) {
       socket.destroy();
       return;
     }
-    if (connection != null || journal != null || ended.isCompleted) {
-      socket.destroy();
-      return;
+    if (_pending.length >= _maxPendingPeers) {
+      _dropPending(_pending.keys.first);
     }
-    connection = socket;
-    idle = Timer(deadlines.idle, () => end(StreamEnd.idleTimeout));
-    socket.listen(
-      (chunk) {
-        if (ended.isCompleted) return;
-        idle?.cancel();
-        idle = Timer(deadlines.idle, () => end(StreamEnd.idleTimeout));
-        feed(parser.feed(chunk));
-      },
-      onDone: () => end(StreamEnd.closed),
-      onError: (Object _) => end(StreamEnd.closed),
+    final peer = _PendingPeer(
+      socket,
+      RuntimeLineParser(expectedRunId: identity.runId),
+    );
+    _pending[socket] = peer;
+    final preAuthDuration = deadlines.connect < _maxPreAuthTimeout
+        ? deadlines.connect
+        : _maxPreAuthTimeout;
+    peer.preAuthTimer = Timer(preAuthDuration, () => _dropPending(socket));
+    peer.subscription = socket.listen(
+      (chunk) => _onChunk(peer, chunk),
+      onDone: () => _onPeerClosed(peer),
+      onError: (Object _) => _onPeerClosed(peer),
       cancelOnError: true,
     );
-    if (input == null) return;
+  }
+
+  void _onChunk(_PendingPeer peer, List<int> chunk) {
+    if (_ended.isCompleted) return;
+    if (_connection == peer.socket) {
+      _resetIdle();
+      _feed(_parser!.feed(chunk));
+      return;
+    }
+    peer.bytesRead += chunk.length;
+    final lines = peer.parser.feed(chunk);
+    final authenticates = lines.any(
+      (line) =>
+          line is RuntimeRecord && line.fields['run_id'] == identity.runId,
+    );
+    if (!authenticates) {
+      if (peer.bytesRead > _maxPreAuthBytes) _dropPending(peer.socket);
+      return;
+    }
+    _promote(peer, lines);
+  }
+
+  void _promote(_PendingPeer peer, List<RuntimeLine> lines) {
+    peer.preAuthTimer?.cancel();
+    _pending.remove(peer.socket);
+    _dropAllPending();
+    _connect?.cancel();
+    _connection = peer.socket;
+    _parser = peer.parser;
+    _resetIdle();
+    _feed(lines);
+    if (_accumulator.hasBegun && !_ended.isCompleted) {
+      _attachInput(peer.socket);
+    }
+  }
+
+  void _onPeerClosed(_PendingPeer peer) {
+    if (_connection == peer.socket) {
+      _end(StreamEnd.closed);
+    } else {
+      _dropPending(peer.socket);
+    }
+  }
+
+  void _dropPending(Socket socket) {
+    final peer = _pending.remove(socket);
+    if (peer == null) return;
+    peer.preAuthTimer?.cancel();
+    peer.subscription.cancel().ignore();
+    socket.destroy();
+  }
+
+  void _dropAllPending() {
+    for (final peer in _pending.values.toList()) {
+      peer.preAuthTimer?.cancel();
+      peer.subscription.cancel().ignore();
+      peer.socket.destroy();
+    }
+    _pending.clear();
+  }
+
+  void _resetIdle() {
+    _idle?.cancel();
+    _idle = Timer(deadlines.idle, () => _end(StreamEnd.idleTimeout));
+  }
+
+  void _attachInput(Socket socket) {
+    final openInput = input;
+    if (openInput == null) return;
     void endInput() {
-      if (!ended.isCompleted) socket.close().ignore();
+      if (!_ended.isCompleted) socket.close().ignore();
     }
 
     // A failed write (the console dropped off Wi-Fi) also ends the reading
     // side, which reports the lost connection; it must not surface here.
     socket.done.ignore();
     try {
-      forwarding = input().listen(
+      _forwarding = openInput().listen(
         (chunk) {
-          if (!ended.isCompleted) socket.add(chunk);
+          if (_ended.isCompleted) return;
+          try {
+            socket.add(chunk);
+          } on Object {
+            endInput();
+          }
         },
         onDone: endInput,
         onError: (Object _) => endInput(),
         cancelOnError: true,
       );
-    } on Exception {
-      // This process has no usable stdin: the program reads none.
+    } on Object {
+      // This process has no usable stdin (or a single-subscription stream was
+      // already listened to): close the sending side cleanly.
       endInput();
     }
-  }, onError: (Object _) {});
+  }
 
-  void readJournal(JournalingDevice device) {
-    final journalParser = RuntimeLineParser();
+  void _onConnectTimeout() {
+    if (_connection != null || _ended.isCompleted) return;
+    _dropAllPending();
+    if (device case final JournalingDevice journaling) {
+      _readJournal(journaling);
+    } else {
+      _end(StreamEnd.connectTimeout);
+    }
+  }
+
+  void _readJournal(JournalingDevice journaling) {
+    final journalParser = RuntimeLineParser(expectedRunId: identity.runId);
     void feedJournal(List<RuntimeLine> lines) {
-      feed(lines);
+      _feed(lines);
       final terminal = lines.any(
         (line) =>
             line is RuntimeRecord &&
             line.fields['run_id'] == identity.runId &&
             line.fields['event'] == 'terminal',
       );
-      if (terminal || accumulator.error != null) end(StreamEnd.closed);
+      if (terminal || _accumulator.error != null) _end(StreamEnd.closed);
     }
 
-    journalSilent = Timer(
+    _journalSilent = Timer(
       deadlines.connect,
-      () => end(StreamEnd.connectTimeout),
+      () => _end(StreamEnd.connectTimeout),
     );
-    journal = device.journal().listen(
+    _journal = journaling.journal().listen(
       (chunk) {
-        if (ended.isCompleted) return;
-        journalSilent?.cancel();
+        if (_ended.isCompleted) return;
+        _journalSilent?.cancel();
         feedJournal(journalParser.feed(chunk));
       },
       onDone: () {
-        if (ended.isCompleted) return;
+        if (_ended.isCompleted) return;
         feedJournal(journalParser.close());
-        end(StreamEnd.closed);
+        _end(StreamEnd.closed);
       },
-      onError: (Object _) => end(StreamEnd.closed),
+      onError: (Object _) => _end(StreamEnd.closed),
       cancelOnError: true,
     );
   }
 
-  Timer? connect;
-  Timer? overall;
-  try {
-    await device.launch(app, identity, listener.port);
-    if (connection == null) {
-      connect = Timer(deadlines.connect, () {
-        if (connection != null || ended.isCompleted) return;
-        if (device case final JournalingDevice journaling) {
-          readJournal(journaling);
-        } else {
-          end(StreamEnd.connectTimeout);
-        }
-      });
-    }
-    if (deadlines.timeout case final timeout?) {
-      overall = Timer(timeout, () => end(StreamEnd.userTimeout));
-    }
-    final reason = await ended.future;
-    if (reason == StreamEnd.closed) feed(parser.close());
-    final verdict = accumulator.finish();
-    return RunResult(verdict, exitFor(verdict, reason, port: listener.port));
-  } finally {
-    connect?.cancel();
-    overall?.cancel();
-    idle?.cancel();
-    journalSilent?.cancel();
-    await journal?.cancel();
-    await forwarding?.cancel();
-    await accepting.cancel();
-    connection?.destroy();
+  Future<void> _dispose() async {
+    _connect?.cancel();
+    _overall?.cancel();
+    _idle?.cancel();
+    _journalSilent?.cancel();
+    _dropAllPending();
+    await _journal?.cancel();
+    await _forwarding?.cancel();
+    await _accepting?.cancel();
+    _connection?.destroy();
   }
 }

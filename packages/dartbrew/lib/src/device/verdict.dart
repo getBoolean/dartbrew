@@ -58,6 +58,9 @@ final class VerdictAccumulator {
   /// The rule violation that decided the verdict, if one has occurred.
   String? get error => _error;
 
+  /// Whether a valid `begin` record matching [expected] has been accepted.
+  bool get hasBegun => _active;
+
   /// Feeds one record and returns its text if it is an accepted output
   /// record, so the caller can print it at once.
   String? add(RuntimeLine line) {

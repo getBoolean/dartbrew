@@ -136,9 +136,24 @@ int main(int argc, char** argv) {
                static_cast<void*>(const_cast<u32*>(hidSharedMem)));
       run.report.Output(message);
     }
+    bool romfs_mounted = false;
+    bool romfs_ready = true;
+    if (ctr_program.has_romfs) {
+      Result mounted = romfsMountSelf("romfs");
+      if (R_FAILED(mounted)) {
+        romfs_ready = false;
+        char message[128];
+        snprintf(message, sizeof(message),
+                 "CTR romfs mount failed: result=0x%08x",
+                 static_cast<unsigned int>(mounted));
+        run.report.Output(message);
+      } else {
+        romfs_mounted = true;
+      }
+    }
     const bool precompiled = Dart_IsPrecompiledRuntime();
     bool mode = !strcmp(ctr_program.build.mode, precompiled ? "aot" : "jit");
-    const bool start = mode && input_ready;
+    const bool start = mode && input_ready && romfs_ready;
     // Match the SDK AOT launcher: stack walking and native linking use this mode.
     const char* aot_flags[] = {"--precompilation"};
     char* error = start ? Dart_SetVMFlags(precompiled ? 1 : 0,
@@ -204,6 +219,17 @@ int main(int argc, char** argv) {
       if (error) { cleanup = false; run.report.Output(error); free(error); }
     }
     if (io) dart::bin::CleanupDartIo();
+    if (romfs_mounted) {
+      Result unmounted = romfsUnmount("romfs");
+      if (R_FAILED(unmounted)) {
+        cleanup = false;
+        char message[128];
+        snprintf(message, sizeof(message),
+                 "CTR romfs unmount failed: result=0x%08x",
+                 static_cast<unsigned int>(unmounted));
+        run.report.Output(message);
+      }
+    }
     input.Stop();
     outcome = run.report.End(run.completion, cleanup);
   }

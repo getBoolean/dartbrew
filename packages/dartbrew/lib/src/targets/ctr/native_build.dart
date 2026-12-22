@@ -6,11 +6,11 @@ import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
 import '../../../sdk_manifest.dart';
-import '../../cache.dart';
-import '../../devkitpro.dart';
+import '../../cache/cache.dart';
 import '../../errors.dart';
-import '../../process.dart';
-import '../../sdk.dart';
+import '../../process/process.dart';
+import '../../sdk/devkitpro.dart';
+import '../../sdk/sdk.dart';
 import 'soft_math.dart';
 
 /// Local files used to link one mode of the CTR runtime.

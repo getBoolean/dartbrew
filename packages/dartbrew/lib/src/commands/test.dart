@@ -5,17 +5,17 @@ import 'package:args/command_runner.dart';
 import 'package:path/path.dart' as p;
 
 import '../device/device.dart';
+import '../device/device_runner.dart';
 import '../device/transport.dart';
 import '../errors.dart';
-import '../paths.dart';
-import '../process.dart';
-import '../stage_runner.dart';
+import '../process/process.dart';
+import '../process/stage_runner.dart';
 import '../targets/ctr/azahar.dart';
 import '../targets/ctr/netloader.dart';
 import '../targets/ctr/pipeline.dart';
+import '../targets/ctr/project_pubspec.dart';
 import '../targets/ctr/test_entrypoint.dart';
 import '../test_runner/reporter.dart';
-import 'run.dart';
 
 /// The exit code of a `test --reporter json` run the user interrupted:
 /// 128 + SIGINT, as shells report a process stopped with Ctrl-C.
@@ -258,32 +258,70 @@ class _TestCommand extends Command<int> {
 
   /// The test files to run: `*_test.dart` under `test/` or under each
   /// directory in [paths], and each file in [paths] as given. Relative
-  /// paths are resolved against [project]; every file must be inside it.
+  /// paths are resolved against [project]; every file must be inside it and
+  /// symbolic links are rejected.
   List<String> _selectTests(String project, List<String> paths) {
     final selected = <String>{};
+    void verifyNoSymlinkPrefix(String full) {
+      if (p.equals(project, full)) return;
+      final segments = p.split(p.relative(full, from: project));
+      var current = project;
+      for (final segment in segments) {
+        current = p.join(current, segment);
+        if (FileSystemEntity.typeSync(current, followLinks: false) ==
+            FileSystemEntityType.link) {
+          throw UsageException(
+            'Test paths must not contain symbolic links: $current',
+            usage,
+          );
+        }
+      }
+    }
+
     void addDirectory(Directory directory) {
-      for (final entity in directory.listSync(recursive: true)) {
-        if (entity is File && entity.path.endsWith('_test.dart')) {
+      for (final entity in directory.listSync(followLinks: false)) {
+        final type = FileSystemEntity.typeSync(entity.path, followLinks: false);
+        if (entity is Link || type == FileSystemEntityType.link) {
+          throw UsageException(
+            'Test paths must not contain symbolic links: ${entity.path}',
+            usage,
+          );
+        }
+        if (type == FileSystemEntityType.directory) {
+          addDirectory(Directory(entity.path));
+        } else if (type == FileSystemEntityType.file &&
+            entity.path.endsWith('_test.dart')) {
           selected.add(p.normalize(entity.absolute.path));
         }
       }
     }
 
     if (paths.isEmpty) {
-      final directory = Directory(p.join(project, 'test'));
-      if (directory.existsSync()) addDirectory(directory);
+      final testRoot = p.join(project, 'test');
+      final rootType = FileSystemEntity.typeSync(testRoot, followLinks: false);
+      if (rootType == FileSystemEntityType.link) {
+        throw UsageException(
+          'Test paths must not contain symbolic links: $testRoot',
+          usage,
+        );
+      }
+      if (rootType == FileSystemEntityType.directory) {
+        addDirectory(Directory(testRoot));
+      }
     }
     for (final path in paths) {
       final full = p.normalize(p.absolute(project, path));
-      if (!p.isWithin(project, full) && full != project) {
+      if (!p.isWithin(project, full) && !p.equals(project, full)) {
         throw UsageException(
           'Test paths must be inside the project directory: $path',
           usage,
         );
       }
-      if (FileSystemEntity.isDirectorySync(full)) {
+      verifyNoSymlinkPrefix(full);
+      final type = FileSystemEntity.typeSync(full, followLinks: false);
+      if (type == FileSystemEntityType.directory) {
         addDirectory(Directory(full));
-      } else if (FileSystemEntity.isFileSync(full)) {
+      } else if (type == FileSystemEntityType.file) {
         selected.add(full);
       } else {
         throw UsageException('No file or directory at $path.', usage);
@@ -305,15 +343,22 @@ class _TestCommand extends Command<int> {
     ProcessStarter start,
   ) async {
     final sdk = _runner.sdk!;
-    final work = Directory(
-      p.join(settings.project, '.dart_tool', 'dartbrew', 'test', 'check'),
-    );
+    final workPath = ensureSafeProjectPath(settings.project, const [
+      '.dart_tool',
+      'dartbrew',
+      'test',
+      'check',
+    ]);
+    final work = Directory(workPath);
     if (work.existsSync()) work.deleteSync(recursive: true);
     work.createSync(recursive: true);
     final packages = File(
-      p.join(settings.project, '.dart_tool', 'package_config.json'),
+      ensureSafeProjectPath(settings.project, const [
+        '.dart_tool',
+        'package_config.json',
+      ], expectFile: true),
     );
-    final runner = StageRunner(sdk, work, start: start);
+    final runner = SdkStageRunner(sdk, work, start: start);
     final failures = <String, String>{};
     for (var i = 0; i < files.length; i++) {
       final stage = 'check-$i';

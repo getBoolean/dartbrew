@@ -14,12 +14,13 @@
 #include "vm/symbols.h"
 #include "vm/timeline.h"
 
-static_assert(sizeof(ctr::Program) == 32);
+static_assert(sizeof(ctr::Program) == 36);
 static_assert(offsetof(ctr::Program, isolate_data) == 0);
 static_assert(offsetof(ctr::Program, isolate_instructions) == 4);
 static_assert(offsetof(ctr::Program, kernel) == 8);
 static_assert(offsetof(ctr::Program, kernel_size) == 12);
 static_assert(offsetof(ctr::Program, build) == 16);
+static_assert(offsetof(ctr::Program, has_romfs) == 32);
 static_assert(sizeof(ctr::BuildIdentity) == 16);
 static_assert(offsetof(ctr::BuildIdentity, fixture) == 0);
 static_assert(offsetof(ctr::BuildIdentity, mode) == 4);
