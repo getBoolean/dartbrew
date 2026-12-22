@@ -14,11 +14,12 @@ class _Segment {
 /// Convert this SDK's statically linked ARM ELF layout into a 3DSX image.
 /// Addresses use the 3DSX logical page layout; relative subtype 1 denotes PREL31.
 ///
-/// Without [smdh] the image has the basic 32-byte header. With it, the header
-/// is extended to 44 bytes with the SMDH offset and size (RomFS offset 0) and
-/// [smdh] is appended after the relocation tables; the sections and
-/// relocations are unchanged.
-Uint8List encode3dsx(Uint8List elf, {Uint8List? smdh}) {
+/// Without [smdh] or [romfs] the image has the basic 32-byte header. With
+/// either, the header is extended to 44 bytes with the SMDH offset/size and
+/// RomFS offset, and [smdh] followed immediately by [romfs] (with no padding)
+/// are appended after the relocation tables; the sections and relocations are
+/// unchanged.
+Uint8List encode3dsx(Uint8List elf, {Uint8List? smdh, Uint8List? romfs}) {
   final reader = ByteData.sublistView(elf);
   void range(int offset, int size) {
     if (offset < 0 || size < 0 || offset + size > elf.length) {
@@ -182,7 +183,7 @@ Uint8List encode3dsx(Uint8List elf, {Uint8List? smdh}) {
       tables.add(output.takeBytes());
     }
   }
-  final headerSize = smdh == null ? 32 : 44;
+  final headerSize = smdh == null && romfs == null ? 32 : 44;
   final header = ByteData(headerSize + 24)
     ..setUint32(0, 0x58534433, Endian.little)
     ..setUint16(4, headerSize, Endian.little)
@@ -198,15 +199,26 @@ Uint8List encode3dsx(Uint8List elf, {Uint8List? smdh}) {
   for (var i = 0; i < tables.length; i++) {
     header.setUint32(headerSize + i * 4, tables[i].length ~/ 4, Endian.little);
   }
-  if (smdh != null) {
-    final smdhOffset = [
+  if (headerSize == 44) {
+    var tailOffset = [
       header.lengthInBytes,
       for (final segment in segments) segment.bytes.length,
       for (final table in tables) table.length,
     ].reduce((a, b) => a + b);
-    header
-      ..setUint32(32, smdhOffset, Endian.little)
-      ..setUint32(36, smdh.length, Endian.little);
+    if (smdh != null) {
+      header
+        ..setUint32(32, tailOffset, Endian.little)
+        ..setUint32(36, smdh.length, Endian.little);
+      tailOffset += smdh.length;
+    }
+    if (romfs != null) {
+      if (tailOffset > 0xffffffff) {
+        throw const FormatException(
+          '3DSX RomFS offset exceeds the 32-bit header field.',
+        );
+      }
+      header.setUint32(40, tailOffset, Endian.little);
+    }
   }
   final output = BytesBuilder(copy: false)
     ..add(header.buffer.asUint8List())
@@ -217,5 +229,6 @@ Uint8List encode3dsx(Uint8List elf, {Uint8List? smdh}) {
     output.add(table);
   }
   if (smdh != null) output.add(smdh);
+  if (romfs != null) output.add(romfs);
   return output.takeBytes();
 }

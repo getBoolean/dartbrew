@@ -74,11 +74,20 @@ void main() {
   test('metadata assembly has exactly the native Program fields', () {
     final assembly = programAssembly('jit', 'app', 'a' * 64, 'b' * 64, 123);
     expect(assembly, contains('.word 0, 0, ctr_kernel, 123'));
-    expect(assembly, contains('.size ctr_program, 32'));
+    expect(assembly, contains('.word 0\n.size ctr_program, 36'));
     expect(
       assembly,
       contains('.word ctr_fixture, ctr_mode, ctr_compatibility, ctr_build_id'),
     );
+    final withAssets = programAssembly(
+      'aot',
+      'app',
+      'a' * 64,
+      'b' * 64,
+      0,
+      hasRomfs: true,
+    );
+    expect(withAssets, contains('.word 1\n.size ctr_program, 36'));
   });
 
   test(
@@ -407,6 +416,122 @@ void main() {
     expect(
       File(p.join(project.output, 'application.3dsx')).existsSync(),
       isFalse,
+    );
+  });
+
+  group('RomFS assets', () {
+    test(
+      'packs declared assets and changes build_id without invalidating native cache',
+      () async {
+        final sdk = ctrBuildSdk();
+        final project = _project(
+          pubspec:
+              'name: asset_app\n'
+              'dartbrew:\n'
+              '  assets:\n'
+              '    - data/\n',
+        );
+        final hello = File(p.join(project.root, 'data', 'hello.txt'))
+          ..createSync(recursive: true)
+          ..writeAsStringSync('v1');
+        final out1 = p.join(project.owner.path, 'out1');
+        await _compile(sdk, ['-o', out1, project.entry]);
+
+        final app1 = File(p.join(out1, 'application.3dsx')).readAsBytesSync();
+        final header1 = ByteData.sublistView(app1);
+        final smdhOffset = header1.getUint32(32, Endian.little);
+        final smdhSize = header1.getUint32(36, Endian.little);
+        final romfsOffset = header1.getUint32(40, Endian.little);
+        expect(romfsOffset, smdhOffset + smdhSize);
+        expect(
+          ByteData.sublistView(app1, romfsOffset).getUint32(0, Endian.little),
+          0x28,
+        );
+        expect(
+          File(p.join(out1, 'work', 'program.S')).readAsStringSync(),
+          contains('.word 1\n.size ctr_program, 36'),
+        );
+        final artifact1 = _json(p.join(out1, 'artifact.json'));
+        final gccCallsAfterFirst = sdk.calls('gcc').length;
+        final gxxCallsAfterFirst = sdk.calls('g++').length;
+
+        // Change only one asset and rebuild; build_id and artifact_sha256 must
+        // change while the cached native runtime is reused.
+        hello.writeAsStringSync('v2-changed');
+        final out2 = p.join(project.owner.path, 'out2');
+        await _compile(sdk, ['-o', out2, project.entry]);
+        final artifact2 = _json(p.join(out2, 'artifact.json'));
+        expect(artifact2['build_id'], isNot(artifact1['build_id']));
+        expect(
+          artifact2['artifact_sha256'],
+          isNot(artifact1['artifact_sha256']),
+        );
+        expect(sdk.calls('gcc').length, gccCallsAfterFirst);
+        expect(sdk.calls('g++').length, gxxCallsAfterFirst);
+      },
+    );
+
+    test(
+      'empty assets list produces a byte-identical no-assets container',
+      () async {
+        final sdk = ctrBuildSdk();
+        final plain = _project(pubspec: 'name: app\n');
+        final empty = _project(pubspec: 'name: app\ndartbrew:\n  assets: []\n');
+        await _compile(sdk, ['-o', plain.output, plain.entry]);
+        await _compile(sdk, ['-o', empty.output, empty.entry]);
+        final plainBytes = File(
+          p.join(plain.output, 'application.3dsx'),
+        ).readAsBytesSync();
+        final emptyBytes = File(
+          p.join(empty.output, 'application.3dsx'),
+        ).readAsBytesSync();
+        expect(emptyBytes, orderedEquals(plainBytes));
+        expect(
+          ByteData.sublistView(emptyBytes).getUint32(40, Endian.little),
+          0,
+        );
+      },
+    );
+
+    test(
+      'missing or escaping asset fails before any stage runs and publishes nothing',
+      () async {
+        final sdk = ctrBuildSdk();
+        final project = _project(
+          pubspec: 'name: app\ndartbrew:\n  assets:\n    - data/missing.txt\n',
+        );
+        final runner = CommandRunner<int>('dartbrew', '')
+          ..addCommand(
+            CompileCommand(environment: sdk.environment, start: startBuildStub),
+          );
+        await expectLater(
+          runner.run([
+            'compile',
+            '--sdk',
+            sdk.root.path,
+            '-o',
+            project.output,
+            project.entry,
+          ]),
+          throwsA(
+            isA<FileSystemException>().having(
+              (e) => e.message,
+              'message',
+              contains('data/missing.txt'),
+            ),
+          ),
+        );
+        expect(sdk.calls('dart'), isEmpty);
+        expect(sdk.calls('kernel'), isEmpty);
+        expect(
+          File(p.join(project.output, 'application.3dsx')).existsSync(),
+          isFalse,
+        );
+        expect(
+          Directory(p.join(project.output, 'SDROOT')).existsSync(),
+          isFalse,
+        );
+      },
     );
   });
 

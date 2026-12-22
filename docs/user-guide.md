@@ -21,3 +21,24 @@ For a live console run, open Homebrew Launcher, press **Y** to start its netload
 To run in Azahar, use `dartbrew run -d azahar`. Set `DARTBREW_AZAHAR` to the emulator executable or provide `--azahar` if it is outside PATH. Use `DARTBREW_AZAHAR_SDMC` when dartbrew needs the location of the emulator's configured SD card.
 
 Run package tests with `dartbrew test`. Use `dartbrew pub`, `analyze`, `format`, `fix`, `doc`, and `info` for host-side Dart tools. Pub needs network access on first resolution or a populated cache with `--offline`. Use `dartbrew help <command>` for options.
+
+## Bundling assets (RomFS)
+
+Declare project-relative files and directories under `dartbrew.assets` in `pubspec.yaml` to pack them into the application's embedded RomFS image:
+
+```yaml
+dartbrew:
+  assets:
+    - data/
+    - config.json
+```
+
+Directories are walked recursively (including empty files, empty directories, and dotfiles), overlapping declarations are coalesced, and entries are packed in deterministic canonical order. Paths must stay inside the project directory; missing entries, absolute or escaping paths, and symbolic links or Windows junctions are rejected before compilation. Omitting `dartbrew.assets` or leaving the list empty builds an asset-free `.3dsx`.
+
+At runtime, dartbrew mounts the embedded image as the read-only `romfs` device before `main()` runs. Read bundled files through `romfs:/`:
+
+```dart
+final text = File('romfs:/data/hello.txt').readAsStringSync();
+```
+
+`romfs:/` paths are absolute (preserving `romfs:/...` on `.absolute`) and strictly read-only — attempts to write, create, or delete under `romfs:/` throw a `FileSystemException`. Embedded RomFS mounting works across `dartbrew run` and `dartbrew test` netloader uploads, manual SD-card launches from Homebrew Launcher, and Azahar (`-d azahar`).

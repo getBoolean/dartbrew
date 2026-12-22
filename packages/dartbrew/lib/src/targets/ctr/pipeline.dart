@@ -13,6 +13,7 @@ import '../../stage_runner.dart';
 import 'link_template.dart';
 import 'native_build.dart';
 import 'native_elf.dart';
+import 'romfs.dart';
 import 'smdh.dart';
 
 /// How the Dart program is carried in the application.
@@ -91,6 +92,10 @@ final class CtrBuild {
   /// The runtime's `sdk_head` value from the SDK manifest.
   final String sdkHead;
 
+  /// The SHA-256 digest of the embedded RomFS image, or null when the app has
+  /// no declared assets.
+  final String? romfsSha256;
+
   const CtrBuild({
     required this.application,
     required this.artifact,
@@ -103,6 +108,7 @@ final class CtrBuild {
     required this.elfSha256,
     required this.sdkManifestSha256,
     required this.sdkHead,
+    this.romfsSha256,
   });
 }
 
@@ -111,8 +117,9 @@ String programAssembly(
   String fixture,
   String compatibility,
   String buildId,
-  int kernelSize,
-) {
+  int kernelSize, {
+  bool hasRomfs = false,
+}) {
   final payload = mode == 'aot'
       ? '_kDartSnapshotData, _kDartSnapshotText, 0, 0'
       : '0, 0, ctr_kernel, $kernelSize';
@@ -129,7 +136,8 @@ String programAssembly(
 ctr_program:
 .word $payload
 .word ctr_fixture, ctr_mode, ctr_compatibility, ctr_build_id
-.size ctr_program, 32
+.word ${hasRomfs ? 1 : 0}
+.size ctr_program, 36
 ${values.entries.map((e) => '${e.key}:\n.asciz ${jsonEncode(e.value)}').join('\n')}
 .section .note.GNU-stack,"",%progbits
 ''';
@@ -167,6 +175,9 @@ Future<CtrBuild> buildCtrApplication({
     fallbackTitle: p.basenameWithoutExtension(entry),
     warnings: warnings ?? stderr,
   );
+  final assets = resolveProjectAssets(project);
+  final romfs = assets == null ? null : encodeRomfs(assets);
+  final romfsHash = romfs == null ? null : sha256.convert(romfs).toString();
   final run = StageRunner(sdk, work, start: processes.start);
   final devkitPro = await DevkitPro.discover(
     environment: environment,
@@ -219,7 +230,9 @@ Future<CtrBuild> buildCtrApplication({
   final sdkHash = sdk.manifestSha256;
   final buildId = sha256
       .convert(
-        utf8.encode(jsonEncode([sdkHash, mode.name, fixture, payloadHash])),
+        utf8.encode(
+          jsonEncode([sdkHash, mode.name, fixture, payloadHash, ?romfsHash]),
+        ),
       )
       .toString();
   final program = File(p.join(work.path, 'program.S'))
@@ -230,6 +243,7 @@ Future<CtrBuild> buildCtrApplication({
         compatibility,
         buildId,
         File(kernel).lengthSync(),
+        hasRomfs: romfs != null,
       ),
     );
   for (final source in [assembly, program]) {
@@ -278,7 +292,7 @@ Future<CtrBuild> buildCtrApplication({
   );
   final elfHash = await fileDigest(elf);
   processes.check();
-  final artifact = encode3dsx(elf.readAsBytesSync(), smdh: smdh);
+  final artifact = encode3dsx(elf.readAsBytesSync(), smdh: smdh, romfs: romfs);
   application.writeAsBytesSync(artifact);
   return CtrBuild(
     application: application,
@@ -292,5 +306,6 @@ Future<CtrBuild> buildCtrApplication({
     elfSha256: elfHash,
     sdkManifestSha256: sdkHash,
     sdkHead: runtime.sdkHead,
+    romfsSha256: romfsHash,
   );
 }, parent: processes);

@@ -22,13 +22,13 @@ final class AppMetadata {
   });
 }
 
-/// Reads [AppMetadata] for the project in [project].
+/// The parsed root and `dartbrew:` map of [project]'s `pubspec.yaml`.
 ///
-/// The title and description come from the pubspec `name` and
-/// `description`; a top-level `dartbrew:` map can override `title`,
-/// `description`, `author` and `icon` (a PNG path relative to [project]).
-/// Without a pubspec name the title is [fallbackTitle].
-AppMetadata readAppMetadata(String project, {required String fallbackTitle}) {
+/// Absent pubspecs yield empty maps. Throws a [FormatException] when
+/// `dartbrew` is present and not a map, or when the file is not valid YAML.
+({File file, YamlMap root, YamlMap dartbrew}) readDartbrewPubspec(
+  String project,
+) {
   final file = File(p.join(project, 'pubspec.yaml'));
   final pubspec = file.existsSync()
       ? loadYaml(file.readAsStringSync(), sourceUrl: file.uri)
@@ -38,6 +38,17 @@ AppMetadata readAppMetadata(String project, {required String fallbackTitle}) {
   if (overrides is! YamlMap) {
     throw FormatException('`dartbrew` in ${file.path} must be a map.');
   }
+  return (file: file, root: root, dartbrew: overrides);
+}
+
+/// Reads [AppMetadata] for the project in [project].
+///
+/// The title and description come from the pubspec `name` and
+/// `description`; a top-level `dartbrew:` map can override `title`,
+/// `description`, `author` and `icon` (a PNG path relative to [project]).
+/// Without a pubspec name the title is [fallbackTitle].
+AppMetadata readAppMetadata(String project, {required String fallbackTitle}) {
+  final (:file, :root, dartbrew: overrides) = readDartbrewPubspec(project);
   String? text(YamlMap map, String key) => switch (map[key]) {
     null => null,
     final String value => value,

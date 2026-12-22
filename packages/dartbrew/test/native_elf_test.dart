@@ -53,6 +53,51 @@ void main() {
     });
   });
 
+  group('with RomFS image', () {
+    final smdh = Uint8List(0x36c0)..setAll(0, 'SMDH'.codeUnits);
+    final romfs = Uint8List.fromList([0x28, 0, 0, 0, 1, 2, 3, 4]);
+
+    test(
+      'appends RomFS immediately after SMDH and writes offset at byte 40',
+      () {
+        final withoutRomfs = encode3dsx(linkedElfFixture(), smdh: smdh);
+        final withRomfs = encode3dsx(
+          linkedElfFixture(),
+          smdh: smdh,
+          romfs: romfs,
+        );
+        final header = ByteData.sublistView(withRomfs);
+        expect(header.getUint16(4, Endian.little), 44);
+        final smdhOffset = header.getUint32(32, Endian.little);
+        final smdhSize = header.getUint32(36, Endian.little);
+        final romfsOffset = header.getUint32(40, Endian.little);
+        expect(smdhSize, smdh.length);
+        expect(
+          romfsOffset,
+          smdhOffset + smdhSize,
+          reason: 'no padding after SMDH',
+        );
+        expect(romfsOffset, withoutRomfs.length);
+        expect(withRomfs.sublist(romfsOffset), orderedEquals(romfs));
+        expect(withRomfs.sublist(0, 40), withoutRomfs.sublist(0, 40));
+        expect(withRomfs.sublist(44, romfsOffset), withoutRomfs.sublist(44));
+      },
+    );
+
+    test('supports RomFS without SMDH using the 44-byte extended header', () {
+      final plain = encode3dsx(linkedElfFixture());
+      final withRomfs = encode3dsx(linkedElfFixture(), romfs: romfs);
+      final header = ByteData.sublistView(withRomfs);
+      expect(header.getUint16(4, Endian.little), 44);
+      expect(header.getUint32(32, Endian.little), 0);
+      expect(header.getUint32(36, Endian.little), 0);
+      final romfsOffset = header.getUint32(40, Endian.little);
+      expect(romfsOffset, withRomfs.length - romfs.length);
+      expect(withRomfs.sublist(romfsOffset), orderedEquals(romfs));
+      expect(withRomfs.sublist(44, romfsOffset), plain.sublist(32));
+    });
+  });
+
   test('matches the qualified converter on the same real ELF', () {
     final directory = Directory(
       Platform.environment['CTR_NATIVE_ELF_FIXTURE']!,
