@@ -1,0 +1,12 @@
+name: snake
+description: A console app built with dartbrew.
+publish_to: none
+environment:
+  sdk: '>=3.11.0 <4.0.0'
+dev_dependencies:
+  test: ^1.33.0
+
+# Shown by Homebrew Launcher. Also supported: description, author.
+dartbrew:
+  title: snake
+  # icon: assets/icon.png

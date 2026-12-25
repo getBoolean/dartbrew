@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:args/command_runner.dart';
 import 'package:dartbrew/src/commands/ffigen.dart';
 import 'package:dartbrew/src/process/stage_runner.dart';
 import 'package:dartbrew/src/sdk/devkitpro.dart';
@@ -439,14 +440,21 @@ Attribute Section: aeabi
       final input = buildHookInputJson(
         packageName: 'demo',
         packageRoot: Directory('/pkg'),
+        projectRoot: Directory('app with spaces'),
         outDirShared: Directory('/work/shared'),
         outFile: File('/work/out.json'),
         linkMode: NativeLinkMode.staticLink,
         cc: File('/work/ctr-gcc'),
         ld: File('/work/ctr-ld'),
         ar: File('/work/ctr-gcc-ar'),
-        userDefines: const {'source': 'source'},
+        userDefines: const {'source': 'source', 'path': 'native/demo.c'},
       );
+      expect(input['user_defines'], {
+        'workspace_pubspec': {
+          'base_path': Directory('app with spaces').absolute.uri.toFilePath(),
+          'defines': {'source': 'source', 'path': 'native/demo.c'},
+        },
+      });
       final config = input['config']! as Map<String, Object?>;
       final code =
           (config['extensions']! as Map<String, Object?>)['code_assets']!
@@ -458,6 +466,97 @@ Attribute Section: aeabi
   });
 
   group('ffigen config merge & PackageConfig', () {
+    for (final config in [null, 'config/bindings.yaml']) {
+      test(
+        'ffigen resolves paths next to ${config ?? 'pubspec.yaml'}',
+        () async {
+          final fake = ctrBuildSdk();
+          final project = Directory.systemTemp.createTempSync('ctr-ffigen-');
+          addTearDown(() => project.deleteSync(recursive: true));
+          final source = File(p.join(project.path, config ?? 'pubspec.yaml'))
+            ..createSync(recursive: true);
+          const base = {
+            'output': 'lib/controls.dart',
+            'headers': {
+              'entry-points': ['native/controls.h'],
+            },
+          };
+          final original = jsonEncode(
+            config == null ? {'name': 'controls', 'ffigen': base} : base,
+          );
+          source.writeAsStringSync(original);
+          late File temporary;
+          final runner = CommandRunner<int>('dartbrew', 'test')
+            ..addCommand(
+              ffigenCommand(
+                environment: fake.environment,
+                start:
+                    (
+                      executable,
+                      arguments, {
+                      workingDirectory,
+                      environment,
+                      mode = ProcessStartMode.normal,
+                    }) async {
+                      if (arguments.firstOrNull != 'run') {
+                        return startBuildStub(executable, arguments);
+                      }
+                      expect(workingDirectory, project.path);
+                      expect(arguments.take(3), ['run', 'ffigen', '--config']);
+                      temporary = File(arguments[3]);
+                      expect(temporary.parent.path, source.parent.path);
+                      expect(temporary.path, isNot(source.path));
+                      final merged =
+                          jsonDecode(temporary.readAsStringSync()) as Map;
+                      expect(merged['headers'], base['headers']);
+                      expect(merged['output'], base['output']);
+                      expect(
+                        merged['compiler-opts'],
+                        containsAll([
+                          '--target=armv6k-none-eabihf',
+                          '-fshort-enums',
+                        ]),
+                      );
+                      return _FakeProcess();
+                    },
+              ),
+            );
+          expect(
+            await runner.run([
+              'ffigen',
+              '--sdk',
+              fake.root.path,
+              '--project-directory',
+              project.path,
+              if (config != null) ...['--config', config],
+            ]),
+            0,
+          );
+          expect(source.readAsStringSync(), original);
+          expect(temporary.existsSync(), isFalse);
+        },
+      );
+    }
+
+    test('quotes generated include paths for the FFIgen tokenizer', () {
+      final merged = mergeFfigenConfig(
+        baseConfig: {'compiler-opts': '-Iinclude -DCUSTOM=1'},
+        ctrCompilerOpts: const [
+          r'-IC:\installed sdk\include',
+          r'-IC:\trailing sdk\',
+          '-isystem',
+          '/sys root/include',
+        ],
+      );
+      expect(merged['compiler-opts'], [
+        r'"-IC:\installed sdk\include"',
+        r'"-IC:\trailing sdk\\"',
+        '-isystem',
+        '"/sys root/include"',
+        '-Iinclude -DCUSTOM=1',
+      ]);
+    });
+
     test(
       'prepends CTR compiler-opts without overwriting user opts or llvm-path',
       () {
@@ -589,6 +688,8 @@ Attribute Section: aeabi
               environment,
               mode = ProcessStartMode.normal,
             }) async {
+              expect(arguments.first, startsWith('--packages='));
+              expect(arguments[1], '-Ddartbrew.target=ctr');
               final cfgArg = arguments.firstWhere(
                 (a) => a.startsWith('--config='),
               );
@@ -608,6 +709,7 @@ Attribute Section: aeabi
       final work1 = Directory(p.join(temp.path, 'work1'))
         ..createSync(recursive: true);
       final res = await runCtrBuildHooks(
+        projectRoot: temp,
         sdk: sdk,
         toolchain: toolchain,
         packageConfig: pkgCfg,
@@ -643,6 +745,7 @@ Attribute Section: aeabi
         ..createSync(recursive: true);
       await expectLater(
         runCtrBuildHooks(
+          projectRoot: temp,
           sdk: sdk,
           toolchain: toolchain,
           packageConfig: pkgCfg,
@@ -676,6 +779,7 @@ Attribute Section: aeabi
         ..createSync(recursive: true);
       await expectLater(
         runCtrBuildHooks(
+          projectRoot: temp,
           sdk: sdk,
           toolchain: toolchain,
           packageConfig: pkgCfg,
@@ -701,6 +805,7 @@ Attribute Section: aeabi
         ..createSync(recursive: true);
       await expectLater(
         runCtrBuildHooks(
+          projectRoot: temp,
           sdk: sdk,
           toolchain: badToolchain,
           packageConfig: pkgCfg,

@@ -1,0 +1,156 @@
+diff --git a/runtime/vm/ctr_double_helpers.cc b/runtime/vm/ctr_double_helpers.cc
+--- a/runtime/vm/ctr_double_helpers.cc
++++ b/runtime/vm/ctr_double_helpers.cc
+@@ -6,36 +6,117 @@
+ #include <math.h>
+ #endif
+ 
++namespace {
++// ARM11 flushes subnormals in hardware. The ARM EABI addition routines can
++// also round the two orders of a subtraction differently near powers of two.
++// Keep guard, round and sticky bits until after cancellation, and round once.
++template <typename Word>
++static Word ShiftWithSticky(Word value, int count) {
++  if (count == 0) return value;
++  const int width = sizeof(Word) * 8;
++  if (count >= width) return value != 0;
++  return (value >> count) | ((value << (width - count)) != 0);
++}
++
++template <typename Word, int fraction>
++static Word AddBits(Word a, Word b) {
++  constexpr Word sign = Word{1} << (sizeof(Word) * 8 - 1);
++  constexpr Word hidden = Word{1} << fraction;
++  constexpr Word infinity = sign - hidden;
++  constexpr Word quiet = hidden >> 1;
++  // Put the larger magnitude first so subtraction is unsigned.
++  if ((a & ~sign) < (b & ~sign)) {
++    const Word tmp = a;
++    a = b;
++    b = tmp;
++  }
++  const Word larger = a & ~sign;
++  const Word smaller = b & ~sign;
++  const bool subtract = ((a ^ b) & sign) != 0;
++  if (larger > infinity) return a | quiet;
++  if (larger == infinity) {
++    if (subtract && smaller == infinity) return infinity | quiet;
++    return a;
++  }
++  if (subtract && larger == smaller) return 0;  // Includes +0 plus -0.
++  if (smaller == 0) return a;  // Includes -0 plus -0.
++
++  int exponent = larger >> fraction;
++  int other_exponent = smaller >> fraction;
++  Word x = larger & (hidden - 1);
++  Word y = smaller & (hidden - 1);
++  if (exponent != 0) {
++    x |= hidden;
++  } else {
++    exponent = 1;
++  }
++  if (other_exponent != 0) {
++    y |= hidden;
++  } else {
++    other_exponent = 1;
++  }
++  x <<= 3;
++  y = ShiftWithSticky<Word>(y << 3, exponent - other_exponent);
++  Word mantissa = subtract ? x - y : x + y;
++  if (mantissa >= (hidden << 4)) {
++    mantissa = ShiftWithSticky(mantissa, 1);
++    ++exponent;
++  }
++  while (mantissa < (hidden << 3) && exponent > 1) {
++    mantissa <<= 1;
++    --exponent;
++  }
++
++  // Round to nearest, ties to even. Adding the implicit bit to exponent-1
++  // handles subnormals and a carry into the next exponent without a branch.
++  Word rounded = mantissa >> 3;
++  const Word trailing = mantissa & 7;
++  if (trailing > 4 || (trailing == 4 && (rounded & 1))) ++rounded;
++  const Word magnitude = (static_cast<Word>(exponent - 1) << fraction) + rounded;
++  return (a & sign) | (magnitude > infinity ? infinity : magnitude);
++}
++
++template <typename Word, int fraction, typename T>
++static T Add(T a, T b, bool subtract) {
++  static_assert(sizeof(T) == sizeof(Word));
++  Word x, y;
++  __builtin_memcpy(&x, &a, sizeof(x));
++  __builtin_memcpy(&y, &b, sizeof(y));
++  if (subtract) y ^= Word{1} << (sizeof(Word) * 8 - 1);
++  const Word result = AddBits<Word, fraction>(x, y);
++  T value;
++  __builtin_memcpy(&value, &result, sizeof(value));
++  return value;
++}
++}  // namespace
++
++extern "C" double CtrDoubleAdd(double a, double b) {
++  return Add<uint64_t, 52>(a, b, false);
++}
++extern "C" double CtrDoubleSub(double a, double b) {
++  return Add<uint64_t, 52>(a, b, true);
++}
++float CtrFloatAdd(float a, float b) { return Add<uint32_t, 23>(a, b, false); }
++float CtrFloatSub(float a, float b) { return Add<uint32_t, 23>(a, b, true); }
++
+ #if defined(__3DS__)
+ // GCC's ARM runtime helpers use the base AAPCS even in a hard-float binary.
+ // Without pcs("aapcs") a declaration silently passes operands in D0/D1 while
+ // the provider reads R0-R3. Keep the bridge in a separate translation unit.
+ extern "C" {
+-double __aeabi_dadd(double, double) __attribute__((pcs("aapcs")));
+-double __aeabi_dsub(double, double) __attribute__((pcs("aapcs")));
+ double __aeabi_dmul(double, double) __attribute__((pcs("aapcs")));
+ double __aeabi_ddiv(double, double) __attribute__((pcs("aapcs")));
+-float __aeabi_fadd(float, float) __attribute__((pcs("aapcs")));
+-float __aeabi_fsub(float, float) __attribute__((pcs("aapcs")));
+ float __aeabi_fmul(float, float) __attribute__((pcs("aapcs")));
+ float __aeabi_fdiv(float, float) __attribute__((pcs("aapcs")));
+ float __aeabi_d2f(double) __attribute__((pcs("aapcs")));
+ double __aeabi_f2d(float) __attribute__((pcs("aapcs")));
+ }
+ 
+-float CtrFloatAdd(float a, float b) { return __aeabi_fadd(a, b); }
+-float CtrFloatSub(float a, float b) { return __aeabi_fsub(a, b); }
+ float CtrFloatMul(float a, float b) { return __aeabi_fmul(a, b); }
+ float CtrFloatDiv(float a, float b) { return __aeabi_fdiv(a, b); }
+ float CtrNarrowDouble(double value) { return __aeabi_d2f(value); }
+ double CtrWidenFloat(float value) { return __aeabi_f2d(value); }
+ 
+-extern "C" double CtrDoubleAdd(double left, double right) {
+-  return __aeabi_dadd(left, right);
+-}
+-extern "C" double CtrDoubleSub(double left, double right) {
+-  return __aeabi_dsub(left, right);
+-}
+ extern "C" double CtrDoubleMul(double left, double right) {
+   return __aeabi_dmul(left, right);
+ }
+@@ -44,8 +125,6 @@
+ }
+ #else
+ // Host precompiler/simulator implementation, never linked into CTR binaries.
+-extern "C" double CtrDoubleAdd(double left, double right) { return left + right; }
+-extern "C" double CtrDoubleSub(double left, double right) { return left - right; }
+ extern "C" double CtrDoubleMul(double left, double right) { return left * right; }
+ extern "C" double CtrDoubleDiv(double left, double right) { return left / right; }
+ #endif
+diff --git a/runtime/vm/ctr_double_helpers.h b/runtime/vm/ctr_double_helpers.h
+--- a/runtime/vm/ctr_double_helpers.h
++++ b/runtime/vm/ctr_double_helpers.h
+@@ -39,9 +39,9 @@
+ // Returns -1, 0 or 1 for ordered operands; 2 means unordered (a NaN).
+ extern "C" int CtrDoubleCompare(double left, double right);
+ 
+-#if defined(__3DS__)
+ float CtrFloatAdd(float a, float b);
+ float CtrFloatSub(float a, float b);
++#if defined(__3DS__)
+ float CtrFloatMul(float a, float b);
+ float CtrFloatDiv(float a, float b);
+ float CtrNarrowDouble(double value);

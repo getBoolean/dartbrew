@@ -10,6 +10,9 @@ enum FakeAzaharMode {
   /// Never connects; appends a failing run of an older run ID, then the
   /// current run with [FakeAzahar.journalOutcome], to the journal.
   journal,
+  disconnected,
+  idle,
+  conflict,
 }
 
 /// A stub Azahar: a Dart script, started with the current VM by `startStub`,
@@ -47,6 +50,7 @@ import 'dart:io';
 const sdmc = r'$sdmc';
 
 Future<void> main(List<String> args) async {
+  if (!File(args.single).existsSync()) exit(66);
   File('\$sdmc/fake-azahar-app.txt').writeAsStringSync(args.join(' '));
   final cfg = {
     for (final line in File('\$sdmc/ctr-runtime-run.cfg').readAsLinesSync())
@@ -79,6 +83,28 @@ Future<void> main(List<String> args) async {
     run(runId, 'pass', 'hello:42').forEach(socket.write);
     await socket.flush();
     await socket.close();
+  } else if ('${mode.name}' != 'journal') {
+    final host = cfg['host']!.split(':');
+    final socket = await Socket.connect(host[0], int.parse(host[1]));
+    final records = run(runId, '$outcome', 'first');
+    final next = record(runId, {'event': 'output', 'text': 'second'});
+    socket.write(records.take(2).join());
+    socket.write(next.substring(0, next.length ~/ 2));
+    await socket.flush();
+    if ('${mode.name}' != 'idle') await socket.close();
+    if ('${mode.name}' == 'conflict') {
+      records[1] = record(runId, {'event': 'output', 'text': 'changed'});
+    }
+    records.insert(2, next);
+    final journal = File('\$sdmc/ctr-runtime.log');
+    journal.writeAsStringSync(
+      run('0' * 32, 'fail', 'older run').join() + records.take(2).join(),
+      mode: FileMode.append, flush: true,
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    journal.writeAsStringSync(
+      records.skip(2).join(), mode: FileMode.append, flush: true,
+    );
   } else {
     final journal = File('\$sdmc/ctr-runtime.log');
     journal.writeAsStringSync(

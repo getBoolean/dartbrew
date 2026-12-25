@@ -418,7 +418,9 @@ void main() {
     expect(cfg[7], 'environment=azahar');
     expect(cfg.last, 'host=127.0.0.1:${r.hostPort}');
     expect(cfg[3], 'mode=aot');
-    expect(p.basename(azahar.appArgument), 'dartbrew-hello-aot.3dsx');
+    final runId = cfg[1].split('=').last;
+    expect(azahar.appArgument, p.join(sdmc, 'dartbrew-azahar', '$runId.3dsx'));
+    expect(File(azahar.appArgument).existsSync(), isFalse);
   });
 
   test('--mode jit in Azahar is a usage error before building, because JIT '
@@ -471,6 +473,41 @@ void main() {
     expect(r.out, 'from the journal\n');
     await _expectClosed(r.azahar);
   });
+
+  for (final (mode, outcome, expectedCode) in [
+    (FakeAzaharMode.disconnected, 'pass', 0),
+    (FakeAzaharMode.disconnected, 'fail', 255),
+    (FakeAzaharMode.idle, 'pass', 0),
+    (FakeAzaharMode.conflict, 'pass', null),
+  ]) {
+    test('journal recovery after ${mode.name}, terminal $outcome', () async {
+      final dir = _temp();
+      final sdmc = _mkdir(p.join(dir.path, 'sdmc'));
+      final azahar = FakeAzahar.create(
+        dir,
+        sdmc: sdmc,
+        mode: mode,
+        journalOutcome: outcome,
+      );
+      final r = await _run(
+        ['--azahar', azahar.script.path],
+        environment: {'DARTBREW_AZAHAR_SDMC': sdmc},
+        deadlines: const RunDeadlines(
+          connect: Duration(seconds: 8),
+          idle: Duration(seconds: 1),
+          timeout: Duration(seconds: 16),
+        ),
+      );
+      if (expectedCode == null) {
+        expect(r.code, isNot(0));
+        expect(r.out, 'first\n');
+      } else {
+        expect(r.code, expectedCode, reason: r.err);
+        expect(r.out, 'first\nsecond\n');
+      }
+      await _expectClosed(r.azahar);
+    });
+  }
 
   test('a failing run read from the journal exits 255', () async {
     final dir = _temp();

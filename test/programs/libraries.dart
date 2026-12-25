@@ -13,6 +13,32 @@ final class _Token {
   _Token(this.id);
 }
 
+// Small frames stress the VM's native memory usage while walking a deep stack.
+@pragma('vm:never-inline')
+void _recurse() => _recurse();
+
+bool _catchOverflow() {
+  try {
+    _recurse();
+    return false;
+  } on StackOverflowError catch (_, trace) {
+    return trace.toString().isNotEmpty;
+  }
+}
+
+bool _heapSnapshot(Directory directory) {
+  final file = File('${directory.path}/state.heapsnapshot')
+    ..writeAsStringSync('replace this file');
+  developer.NativeRuntime.writeHeapSnapshotToFile(file.path);
+  final reader = file.openSync();
+  try {
+    return ascii.decode(reader.readSync(8)) == 'dartheap' &&
+        reader.lengthSync() > 8;
+  } finally {
+    reader.closeSync();
+  }
+}
+
 Future<void> main() async {
   // 1. dart:core & dart:collection: 32/64-bit integer boundaries, BigInt,
   //    RegExp, Uri, and collection ordering.
@@ -31,6 +57,19 @@ Future<void> main() async {
           'a b' &&
       RegExp(r'\p{L}+', unicode: true).stringMatch('123こんにちは456') == 'こんにちは';
   print('core-int:$intOk');
+  final same = String.fromCharCodes([0x3a9, 0x394]);
+  final unicodeOk =
+      'straße'.toUpperCase() == 'STRASSE' &&
+      'µÿß'.toUpperCase() == 'ΜŸSS' &&
+      'Σßﬃ'.toUpperCase() == 'ΣSSFFI' &&
+      'ΟΔΟΣ'.toLowerCase() == 'οδος' &&
+      'İ'.toLowerCase() == 'i\u0307' &&
+      'ﬃ\u0000ß'.toUpperCase() == 'FFI\u0000SS' &&
+      '\ud800ab\udc00ß'.toUpperCase() == '\ud800AB\udc00SS' &&
+      ('Aß' * 4096).toUpperCase() == 'ASS' * 4096 &&
+      identical(same.toUpperCase(), same) &&
+      RegExp(r'\p{Emoji}', unicode: true).hasMatch('🍎');
+  print('core-unicode:$unicodeOk');
 
   // 2. DateTime UTC/local round-trip and monotonic Stopwatch.
   final utc = DateTime.utc(2026, 6, 15, 12, 30, 44);
@@ -49,6 +88,10 @@ Future<void> main() async {
   sw.stop();
   final timeOk =
       roundTrip == utc &&
+      !local.isUtc &&
+      local.timeZoneName == 'UTC' &&
+      local.timeZoneOffset == Duration.zero &&
+      DateTime(2026, 6, 15, 12, 30, 44) == local &&
       local.millisecondsSinceEpoch == utc.millisecondsSinceEpoch &&
       monotonic &&
       acc >= 0;
@@ -73,6 +116,7 @@ Future<void> main() async {
       identical(weak.target, strong) &&
       gcSink == 64 * 8192;
   print('core-gc:$gcOk');
+  print('core-stack:${_catchOverflow() && _catchOverflow()}');
 
   // 4. dart:convert: large JSON, Unicode/emoji UTF-8, malformed UTF-8, base64.
   final largeList = List<Map<String, Object>>.generate(
@@ -181,7 +225,7 @@ Future<void> main() async {
       zonedError is StateError && orderedTicks && microtasksRan == 10;
   print('async:$asyncOk');
 
-  // 8. dart:developer: accepted no-ops without VM service.
+  // 8. dart:developer without a VM service.
   developer.log('ctr-probe', name: 'libraries');
   developer.Timeline.startSync('ctr-span');
   developer.Timeline.finishSync();
@@ -197,6 +241,7 @@ Future<void> main() async {
   //    positional RandomAccessFile offset.
   final dir = Directory.systemTemp.createTempSync('ctr_lib_audit_');
   try {
+    print('developer-heap:${_heapSnapshot(dir)}');
     final src = File('${dir.path}/src.bin')..writeAsStringSync('new-data');
     final dst = File('${dir.path}/dst.bin')..writeAsStringSync('old-data');
     src.renameSync(dst.path);

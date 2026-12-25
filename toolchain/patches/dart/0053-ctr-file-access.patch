@@ -1,0 +1,92 @@
+diff --git a/runtime/bin/file_ctr.cc b/runtime/bin/file_ctr.cc
+--- a/runtime/bin/file_ctr.cc
++++ b/runtime/bin/file_ctr.cc
+@@ -67,17 +67,23 @@
+ 
+ class FileHandle {
+  public:
+-  FileHandle(int fd, bool stdio) : fd_(fd), stdio_(stdio) {}
++  FileHandle(int fd, bool stdio, int flags)
++      : fd_(fd), stdio_(stdio), access_(flags & O_ACCMODE) {}
+   ~FileHandle() {}
+   int fd() const { return fd_; }
+   void set_fd(int fd) { fd_ = fd; }
+   // Whether this wraps a standard descriptor opened as stdin, stdout or
+   // stderr, whose bytes go through the embedder.
+   bool stdio() const { return stdio_; }
++  bool readable() const { return access_ != O_WRONLY; }
++  bool writable() const { return access_ != O_RDONLY; }
+ 
+  private:
+   int fd_;
+-  bool stdio_;
++  const bool stdio_;
++  // The SD archive may accept ftruncate on a read-only file. Check the
++  // access requested at open time before issuing any data operation.
++  const int access_;
+ 
+   DISALLOW_COPY_AND_ASSIGN(FileHandle);
+ };
+@@ -121,6 +127,10 @@
+ 
+ int64_t File::Read(void* buffer, int64_t num_bytes) {
+   ASSERT(handle_->fd() >= 0);
++  if (!handle_->readable()) {
++    errno = EBADF;
++    return -1;
++  }
+   if (handle_->stdio() && handle_->fd() == STDIN_FILENO) {
+     return CtrStdinRead(reinterpret_cast<uint8_t*>(buffer), num_bytes);
+   }
+@@ -129,6 +139,10 @@
+ 
+ int64_t File::Write(const void* buffer, int64_t num_bytes) {
+   ASSERT(handle_->fd() >= 0);
++  if (!handle_->writable()) {
++    errno = EBADF;
++    return -1;
++  }
+   if (handle_->stdio() && (handle_->fd() == STDOUT_FILENO ||
+                            handle_->fd() == STDERR_FILENO)) {
+     return CtrStdioWrite(handle_->fd(),
+@@ -180,6 +194,10 @@
+ 
+ bool File::Truncate(int64_t length) {
+   ASSERT(handle_->fd() >= 0);
++  if (!handle_->writable()) {
++    errno = EBADF;
++    return false;
++  }
+   return CheckOffset(length) &&
+          ftruncate(handle_->fd(), static_cast<off_t>(length)) != -1;
+ }
+@@ -223,7 +241,9 @@
+ }
+ 
+ File* File::OpenFD(int fd) {
+-  return new File(new FileHandle(fd, false));
++  const int flags = fcntl(fd, F_GETFL);
++  if (flags < 0) return nullptr;
++  return new File(new FileHandle(fd, false, flags));
+ }
+ 
+ File* File::Open(Namespace* namespc,
+@@ -265,7 +285,7 @@
+       return nullptr;
+     }
+   }
+-  return OpenFD(fd);
++  return new File(new FileHandle(fd, false, flags));
+ }
+ 
+ CStringUniquePtr File::UriToPath(const char* uri) {
+@@ -291,7 +311,8 @@
+ }
+ 
+ File* File::OpenStdio(int fd) {
+-  return new File(new FileHandle(fd, true));
++  const int flags = fd == STDIN_FILENO ? O_RDONLY : O_WRONLY;
++  return new File(new FileHandle(fd, true, flags));
+ }
+ 
+ bool File::Exists(Namespace* namespc, const char* name) {

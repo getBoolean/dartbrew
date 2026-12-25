@@ -32,7 +32,9 @@ final class StandardMessageCodec implements MessageCodec<Object?> {
   static const _tagFalse = 2;
   static const _tagInt32 = 3;
   static const _tagInt64 = 4;
-  // Tag 5 (BigInt) is retired in Flutter's wire format.
+  // Native plugins can send a large integer as hexadecimal text. Flutter
+  // decodes it as a String and never emits this tag from Dart.
+  static const _tagLargeInt = 5;
   static const _tagFloat64 = 6;
   static const _tagString = 7;
   static const _tagUint8List = 8;
@@ -162,6 +164,7 @@ final class StandardMessageCodec implements MessageCodec<Object?> {
         reader.alignTo(8);
         return reader.getFloat64();
       }(),
+      _tagLargeInt ||
       _tagString => utf8.decode(reader.getUint8List(_readSize(reader))),
       _tagUint8List => reader.getUint8List(_readSize(reader)),
       _tagInt32List => () {
@@ -304,8 +307,12 @@ final class StandardMethodCodec implements MethodCodec {
       final code = messageCodec._readValue(reader, depth: 0);
       final message = messageCodec._readValue(reader, depth: 0);
       final details = messageCodec._readValue(reader, depth: 0);
+      final stacktrace = reader.hasRemaining
+          ? messageCodec._readValue(reader, depth: 0)
+          : null;
       if (code is! String ||
           (message != null && message is! String) ||
+          (stacktrace != null && stacktrace is! String) ||
           reader.hasRemaining) {
         throw const FormatException('Invalid error envelope.');
       }
@@ -313,6 +320,7 @@ final class StandardMethodCodec implements MethodCodec {
         code: code,
         message: message as String?,
         details: details,
+        stacktrace: stacktrace as String?,
       );
     }
     throw FormatException('Invalid reply envelope status byte: $status');

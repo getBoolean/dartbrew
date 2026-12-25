@@ -5,3 +5,5 @@ wss-echo:echo:ctr-ws
 tls-untrusted-rejected:true
 tls-wrong-host-rejected:true
 tls-expired-rejected:true
+tls-recovery:recovered
+tls-malformed-rejected:true

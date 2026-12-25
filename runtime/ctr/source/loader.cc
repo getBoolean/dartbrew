@@ -161,6 +161,23 @@ const char* RelocationName(uint32_t type) {
   }
 }
 
+constexpr size_t kMaxSymbolDisplayLen = 128u;
+constexpr size_t kMaxMissingImportBytes = 2048u;
+
+std::string TruncateSymbolName(const char* name, size_t max_source_len) {
+  if (name == nullptr) return "(null)";
+  const size_t limit =
+      max_source_len < kMaxSymbolDisplayLen ? max_source_len : kMaxSymbolDisplayLen;
+  const size_t len = strnlen(name, limit);
+  std::string out(name, len);
+  if (len == kMaxSymbolDisplayLen &&
+      max_source_len > kMaxSymbolDisplayLen &&
+      name[len] != '\0') {
+    out += "...";
+  }
+  return out;
+}
+
 bool IsTlsRelocation(uint32_t type) {
   return type == kRArmTlsDesc || type == kRArmTlsDtpMod32 ||
          type == kRArmTlsDtpOff32 || type == kRArmTlsTpOff32;
@@ -414,6 +431,29 @@ void* LookupExportedSymbol(const CtrExportedSymbol* table,
     else hi = mid;
   }
   return nullptr;
+}
+
+// A pure Dart app has no exports.S. Keep the process allocator and standard
+// output available to FFI in that case too. Explicit application symbols take
+// precedence. A lookup on a named library still searches only that library.
+static void* ResolveProcessSymbol(const DynamicLibraryLoader::Config& config,
+                                  const char* name) {
+  if (void* address =
+          LookupExportedSymbol(config.exports, config.export_count, name)) {
+    return address;
+  }
+  static const CtrExportedSymbol baseline[] = {
+      {"calloc", reinterpret_cast<void*>(std::calloc)},
+      {"fflush", reinterpret_cast<void*>(std::fflush)},
+      {"free", reinterpret_cast<void*>(std::free)},
+      {"malloc", reinterpret_cast<void*>(std::malloc)},
+      {"printf", reinterpret_cast<void*>(std::printf)},
+      {"putchar", reinterpret_cast<void*>(std::putchar)},
+      {"puts", reinterpret_cast<void*>(std::puts)},
+      {"realloc", reinterpret_cast<void*>(std::realloc)},
+  };
+  return LookupExportedSymbol(baseline, sizeof(baseline) / sizeof(baseline[0]),
+                              name);
 }
 
 DynamicLibraryLoader::DynamicLibraryLoader(Config config)
@@ -797,8 +837,19 @@ void* DynamicLibraryLoader::LoadFromBytes(const std::string& canonical_key,
       return fail_and_cleanup(AllocError("DT_JMPREL out of bounds"));
     }
   }
+  if (relsz != 0u && pltrelsz != 0u &&
+      rel_off < jmprel_off + pltrelsz && jmprel_off < rel_off + relsz) {
+    return fail_and_cleanup(
+        AllocError("DT_REL and DT_JMPREL tables must not overlap"));
+  }
+  constexpr uint32_t kMaxRelocations = 65536u;
+  constexpr uint32_t kMaxInitFiniEntries = 4096u;
+  if ((relsz / 8u) + (pltrelsz / 8u) > kMaxRelocations) {
+    return fail_and_cleanup(
+        AllocError("ELF relocation count exceeds CTR loader limit"));
+  }
   if (init_arraysz != 0u) {
-    if ((init_arraysz % 4u) != 0u ||
+    if ((init_arraysz % 4u) != 0u || (init_arraysz / 4u) > kMaxInitFiniEntries ||
         !ToImageOffset(min_vaddr, span, init_array_vaddr, init_arraysz,
                        &mod->init_array)) {
       return fail_and_cleanup(AllocError("DT_INIT_ARRAY out of bounds"));
@@ -806,7 +857,7 @@ void* DynamicLibraryLoader::LoadFromBytes(const std::string& canonical_key,
     mod->init_arraysz = init_arraysz;
   }
   if (fini_arraysz != 0u) {
-    if ((fini_arraysz % 4u) != 0u ||
+    if ((fini_arraysz % 4u) != 0u || (fini_arraysz / 4u) > kMaxInitFiniEntries ||
         !ToImageOffset(min_vaddr, span, fini_array_vaddr, fini_arraysz,
                        &mod->fini_array)) {
       return fail_and_cleanup(AllocError("DT_FINI_ARRAY out of bounds"));
@@ -837,6 +888,13 @@ void* DynamicLibraryLoader::LoadFromBytes(const std::string& canonical_key,
     const uint32_t name_off = ReadU32(mod->image + mod->symtab + 16u * sym_index);
     if (name_off >= mod->strsz) return "(invalid)";
     return reinterpret_cast<const char*>(mod->image + mod->strtab + name_off);
+  };
+  auto sym_display = [&](uint32_t sym_index) -> std::string {
+    const uint32_t name_off = ReadU32(mod->image + mod->symtab + 16u * sym_index);
+    if (name_off >= mod->strsz) return "(invalid)";
+    return TruncateSymbolName(
+        reinterpret_cast<const char*>(mod->image + mod->strtab + name_off),
+        mod->strsz - name_off);
   };
 
   auto in_writable_segment = [&](uint32_t off, uint32_t len) -> bool {
@@ -883,7 +941,10 @@ void* DynamicLibraryLoader::LoadFromBytes(const std::string& canonical_key,
 
   // Pass 1: validate every relocation and resolve all symbols into an immutable
   // plan before mutating mod->image so Pass 2 never re-reads ELF metadata.
+  constexpr size_t kMaxMissingImports = 32u;
   std::vector<std::string> missing_imports;
+  size_t missing_imports_bytes = 0u;
+  size_t extra_missing_imports = 0u;
   const uint32_t bias = mod->base - mod->min_vaddr;
   for (const auto& table : tables) {
     for (uint32_t i = 0; i < table.sz; i += 8u) {
@@ -929,7 +990,7 @@ void* DynamicLibraryLoader::LoadFromBytes(const std::string& canonical_key,
       if (shndx == kShnCommon) {
         return fail_and_cleanup(
             AllocError("SHN_COMMON symbol '%s' is not supported",
-                       sym_name(r_sym)));
+                       sym_display(r_sym).c_str()));
       }
       uint32_t value = 0u;
       if (shndx == kShnAbs) {
@@ -943,15 +1004,26 @@ void* DynamicLibraryLoader::LoadFromBytes(const std::string& canonical_key,
           ok = config_.import_resolver(config_.import_resolver_ctx, name,
                                        &value);
         } else {
-          void* found =
-              LookupExportedSymbol(config_.exports, config_.export_count, name);
+          void* found = ResolveProcessSymbol(config_, name);
           if (found != nullptr) {
             ok = true;
             value = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(found));
           }
         }
         if (!ok && bind != kStbWeak) {
-          AppendUnique(&missing_imports, name);
+          const std::string display = sym_display(r_sym);
+          if (std::find(missing_imports.begin(), missing_imports.end(),
+                        display) == missing_imports.end()) {
+            const size_t added =
+                display.size() + (missing_imports.empty() ? 0u : 2u);
+            if (missing_imports.size() < kMaxMissingImports &&
+                added <= kMaxMissingImportBytes - missing_imports_bytes) {
+              missing_imports.push_back(display);
+              missing_imports_bytes += added;
+            } else {
+              ++extra_missing_imports;
+            }
+          }
         }
       }
       planned_relocs.push_back(PlannedReloc{slot, r_type, value});
@@ -963,6 +1035,11 @@ void* DynamicLibraryLoader::LoadFromBytes(const std::string& canonical_key,
     for (size_t i = 0; i < missing_imports.size(); ++i) {
       if (i > 0) joined += ", ";
       joined += missing_imports[i];
+    }
+    if (extra_missing_imports > 0u) {
+      joined += " (+";
+      joined += std::to_string(extra_missing_imports);
+      joined += " more)";
     }
     return fail_and_cleanup(AllocError("unresolved imports: %s", joined.c_str()));
   }
@@ -1058,10 +1135,10 @@ void* DynamicLibraryLoader::Resolve(void* handle,
     return nullptr;
   }
   if (handle == nullptr) {
-    void* found =
-        LookupExportedSymbol(config_.exports, config_.export_count, symbol);
+    void* found = ResolveProcessSymbol(config_, symbol);
     if (found == nullptr) {
-      SetError(error, "symbol '%s' is not in the CTR export table", symbol);
+      SetError(error, "undefined symbol: %s (not in the CTR export table)",
+               symbol);
     }
     return found;
   }

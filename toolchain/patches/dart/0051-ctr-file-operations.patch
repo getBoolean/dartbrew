@@ -1,0 +1,168 @@
+diff --git a/runtime/bin/directory_ctr.cc b/runtime/bin/directory_ctr.cc
+--- a/runtime/bin/directory_ctr.cc
++++ b/runtime/bin/directory_ctr.cc
+@@ -231,9 +231,18 @@
+ // The working directory in the CTR path model's Dart form.
+ char* Directory::CurrentNoScope() {
+   char* current = getcwd(nullptr, 0);
+-  if (current != nullptr) {
+-    CtrDartPath(current);
+-  }
++  if (current == nullptr) return nullptr;
++  // newlib caches the name even after a recursive delete. Check the device
++  // path before stripping the prefix so a stale cwd cannot silently escape.
++  struct stat info;
++  const int result = stat(current, &info);
++  if (result != 0 || !S_ISDIR(info.st_mode)) {
++    const int error = result != 0 ? errno : ENOTDIR;
++    free(current);
++    errno = error;
++    return nullptr;
++  }
++  CtrDartPath(current);
+   return current;
+ }
+ 
+diff --git a/runtime/bin/namespace_ctr.cc b/runtime/bin/namespace_ctr.cc
+--- a/runtime/bin/namespace_ctr.cc
++++ b/runtime/bin/namespace_ctr.cc
+@@ -13,6 +13,7 @@
+ #include <unistd.h>  // NOLINT
+ 
+ #include "bin/dartutils.h"
++#include "bin/directory.h"
+ #include "bin/path_ctr.h"
+ 
+ namespace dart {
+@@ -39,11 +40,10 @@
+ }
+ 
+ const char* Namespace::GetCurrent(Namespace* namespc) {
+-  char* current = getcwd(nullptr, 0);
++  char* current = Directory::CurrentNoScope();
+   if (current == nullptr) {
+     return nullptr;
+   }
+-  CtrDartPath(current);
+   const char* result = DartUtils::ScopedCopyCString(current);
+   free(current);
+   return result;
+diff --git a/runtime/bin/file_ctr.cc b/runtime/bin/file_ctr.cc
+--- a/runtime/bin/file_ctr.cc
++++ b/runtime/bin/file_ctr.cc
+@@ -230,6 +230,11 @@
+                  const char* name,
+                  FileOpenMode mode,
+                  bool executable) {
++  // libctru treats the empty path as the working directory.
++  if (name[0] == '\0') {
++    errno = ENOENT;
++    return nullptr;
++  }
+   NamespaceScope ns(namespc, name);
+   // Report errors for non-regular files.
+   struct stat st;
+diff --git a/sdk/lib/io/file_impl.dart b/sdk/lib/io/file_impl.dart
+--- a/sdk/lib/io/file_impl.dart
++++ b/sdk/lib/io/file_impl.dart
+@@ -1212,6 +1212,56 @@
+       super(_FileStreamConsumer.fromRandomAccessFile(file), utf8);
+ }
+ 
++// CTR has no kernel pipe descriptors or child processes. Use an anonymous
++// byte stream with independent reader and writer lifetimes. The write end
++// must be closable before the first listener subscribes.
++@pragma('vm:isolate-unsendable')
++class _CtrReadPipe extends StreamView<List<int>> implements ReadPipe {
++  _CtrReadPipe(super.stream);
++}
++
++@pragma('vm:isolate-unsendable')
++class _CtrWritePipe extends _IOSinkImpl implements WritePipe {
++  _CtrWritePipe(_CtrPipeConsumer target) : super(target, utf8);
++}
++
++class _CtrPipeConsumer implements StreamConsumer<List<int>> {
++  final controller = StreamController<List<int>>();
++  Completer<void>? _paused;
++  bool _cancelled = false;
++
++  _CtrPipeConsumer() {
++    controller.onPause = () {
++      _paused ??= Completer<void>();
++    };
++    controller.onResume = _resume;
++    controller.onCancel = () {
++      _cancelled = true;
++      _resume();
++    };
++  }
++
++  void _resume() {
++    _paused?.complete();
++    _paused = null;
++  }
++
++  @override
++  Future<void> addStream(Stream<List<int>> stream) async {
++    await for (final data in stream) {
++      if (_paused case final paused?) await paused.future;
++      if (_cancelled) throw FileSystemException('Pipe read end is closed');
++      if (data.isNotEmpty) controller.add(Uint8List.fromList(data));
++    }
++  }
++
++  @override
++  Future<void> close() async {
++    // A controller's done future waits for the reader to consume EOF.
++    unawaited(controller.close());
++  }
++}
++
+ class _Pipe implements Pipe {
+   final ReadPipe _readPipe;
+   final WritePipe _writePipe;
+@@ -1221,7 +1271,13 @@
+ 
+   _Pipe(this._readPipe, this._writePipe);
+ 
++  factory _Pipe._local() {
++    final sink = _CtrPipeConsumer();
++    return _Pipe(_CtrReadPipe(sink.controller.stream), _CtrWritePipe(sink));
++  }
++
+   static Future<_Pipe> create() {
++    if (Platform.operatingSystem == 'ctr') return Future.sync(_Pipe._local);
+     final completer = Completer<_Pipe>.sync();
+ 
+     _File._dispatchWithNamespace(_IOService.fileCreatePipe, [null]).then((
+@@ -1239,6 +1295,7 @@
+   }
+ 
+   factory _Pipe.createSync() {
++    if (Platform.operatingSystem == 'ctr') return _Pipe._local();
+     final filePointers = _File._createPipe(_Namespace._namespace);
+     return _Pipe(
+       _ReadPipe(_RandomAccessFile(filePointers[0] as int, '')),
+diff --git a/sdk/lib/_internal/vm/bin/socket_patch.dart b/sdk/lib/_internal/vm/bin/socket_patch.dart
+--- a/sdk/lib/_internal/vm/bin/socket_patch.dart
++++ b/sdk/lib/_internal/vm/bin/socket_patch.dart
+@@ -3194,12 +3194,18 @@
+ 
+   @patch
+   factory ResourceHandle.fromReadPipe(ReadPipe pipe) {
++    if (pipe is _CtrReadPipe) {
++      throw UnsupportedError('ResourceHandle.fromReadPipe on CTR');
++    }
+     _ReadPipe rp = pipe as _ReadPipe;
+     return ResourceHandle.fromFile(rp._openedFile!);
+   }
+ 
+   @patch
+   factory ResourceHandle.fromWritePipe(WritePipe pipe) {
++    if (pipe is _CtrWritePipe) {
++      throw UnsupportedError('ResourceHandle.fromWritePipe on CTR');
++    }
+     _WritePipe wp = pipe as _WritePipe;
+     return ResourceHandle.fromFile(wp._file);
+   }

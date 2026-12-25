@@ -124,7 +124,53 @@ void main() {
     );
   });
 
+  test('a native large integer decodes as hexadecimal text', () {
+    const hex = '-123456789abcdef012345';
+    final bytes = Uint8List.fromList([5, hex.length, ...hex.codeUnits]);
+    expect(codec.decodeMessage(bytes), hex);
+    expect(codec.encodeMessage(hex)!.first, 7);
+    expect(
+      () => codec.decodeMessage(Uint8List.fromList([5, 2, 48])),
+      throwsFormatException,
+    );
+  });
+
   group('StandardMethodCodec', () {
+    test(
+      'accepts only an optional string stack after the three error fields',
+      () {
+        final base = methodCodec.encodeErrorEnvelope(code: 'native');
+        final trace = codec.encodeMessage('frame 1')!;
+        Object? decode(List<int> suffix) => methodCodec.decodeEnvelope(
+          Uint8List.fromList([...base, ...suffix]),
+        );
+        for (final extra in [
+          <int>[],
+          [0],
+          trace,
+        ]) {
+          expect(
+            () => decode(extra),
+            throwsA(
+              isA<PlatformException>().having(
+                (e) => e.stacktrace,
+                'stacktrace',
+                extra == trace ? 'frame 1' : null,
+              ),
+            ),
+          );
+        }
+        for (final invalid in [
+          [1],
+          [7, 1],
+          [...trace, 0],
+          [0, 0],
+        ]) {
+          expect(() => decode(invalid), throwsFormatException);
+        }
+      },
+    );
+
     test(
       'round-trips method calls, success envelopes, and PlatformException envelopes',
       () {

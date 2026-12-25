@@ -1,9 +1,12 @@
 core-int:true
+core-unicode:true
 core-time:true
 core-gc:true
+core-stack:true
 convert:true
 typed-data:true
 math:true
 async:true
 developer:true
+developer-heap:true
 io-fat32:true

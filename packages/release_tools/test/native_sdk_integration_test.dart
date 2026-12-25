@@ -16,10 +16,11 @@ void main() {
       Future<ProcessResult> run(
         List<String> args, {
         Map<String, String> env = const {},
+        String? cwd,
       }) => Process.run(
         cli.path,
         args,
-        workingDirectory: project.path,
+        workingDirectory: cwd ?? project.path,
         environment: {'PATH': '', ...env},
       );
       setUp(() async {
@@ -164,6 +165,56 @@ void main() {
           contains('version solving failed'),
         );
       });
+      test(
+        'generates a portable echo project with the sealed package',
+        () async {
+          final created = await run([
+            'create',
+            '-t',
+            'channel',
+            '--no-pub',
+            'ping',
+          ]);
+          expect(
+            created.exitCode,
+            0,
+            reason: '${created.stdout}\n${created.stderr}',
+          );
+          final root = p.join(project.path, 'ping');
+          for (final file in [
+            'pubspec.yaml',
+            'bin/main.dart',
+            'lib/ping.dart',
+            'test/ping_test.dart',
+            'native/echo.c',
+            'vendor/dartbrew_channels/native/dartbrew_channel.c',
+            'vendor/dartbrew_channels/hook/build.dart',
+            'vendor/dartbrew_channels/LICENSE',
+          ]) {
+            expect(
+              File(p.join(root, file)).lengthSync(),
+              greaterThan(0),
+              reason: file,
+            );
+          }
+          final pubspec = await File(
+            p.join(root, 'pubspec.yaml'),
+          ).readAsString();
+          expect(pubspec, contains('path: vendor/dartbrew_channels'));
+          expect(pubspec, isNot(contains(sdk!)));
+          final build = await run([
+            'compile',
+            '--offline',
+            'bin/main.dart',
+            '-o',
+            'build',
+          ], cwd: root);
+          expect(build.exitCode, 0, reason: '${build.stdout}\n${build.stderr}');
+          final image = File(p.join(root, 'build', 'application.3dsx'));
+          expect(await image.openRead(0, 4).single, ascii.encode('3DSX'));
+        },
+        timeout: Timeout(Duration(minutes: 20)),
+      );
       test('resolves a local path dependency offline', () async {
         await File(p.join(project.path, 'pubspec.yaml')).writeAsString(
           "name: local_app\nenvironment:\n  sdk: '>=3.11.0 <4.0.0'\ndependencies:\n  local_dep:\n    path: dep\n",
@@ -238,6 +289,9 @@ void main() {
         timeout: Timeout(Duration(minutes: 20)),
       );
     },
+    // Even the invalid-install check reads every sealed asset on a cold disk.
+    // Native builds above keep their explicit, longer budgets.
+    timeout: Timeout(Duration(minutes: 3)),
     skip: sdk == null
         ? 'Set DARTBREW_NATIVE_SDK to an extracted release SDK'
         : false,

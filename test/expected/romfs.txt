@@ -8,3 +8,4 @@ list:file:romfs:/data/nested/binary.bin
 list:file:romfs:/data/zero.bin
 missing:false
 write:error:30
+cross-device:original:true

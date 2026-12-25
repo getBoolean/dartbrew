@@ -5,6 +5,9 @@ publish_to: none
 environment:
   sdk: '>=3.11.0 <4.0.0'
 
+dev_dependencies:
+  test: 1.33.0
+
 dartbrew:
   title: package_entry
   assets:

@@ -391,7 +391,9 @@ final class _SdkAssembler {
     for (final (stage, args) in [
       ('pub', ['pub', 'get', '--enforce-lockfile']),
       ('analyze', ['analyze']),
-      ('test', ['test', '-r', 'expanded']),
+      // Each CLI suite can launch several compiler and emulator processes.
+      // Bound the number of suites even on hosts with many logical cores.
+      ('test', ['test', '-j', '2', '-r', 'expanded']),
       (
         'cli',
         [
@@ -426,6 +428,11 @@ final class _SdkAssembler {
       File(p.join(repository.path, 'docs/user-guide.md')),
       _member(sdk, 'README.md'),
     );
+    for (final relative in ctrChannelPackageFiles) {
+      final path = 'packages/dartbrew_channels/$relative';
+      final source = relative == 'LICENSE' ? 'LICENSE' : path;
+      await _copy(_member(repository, source), _member(sdk, path));
+    }
     await _copy(precompilerRecord, _member(sdk, 'provenance/host.json'));
     await _copy(runtimeRecord, _member(sdk, 'provenance/runtime.json'));
   }

@@ -14,8 +14,13 @@ Future<void> main() async {
   );
   print('version:${Platform.version.isNotEmpty}');
   final executable = Platform.executable;
-  print('executable:${executable.isEmpty || executable.endsWith('.3dsx')}');
-  print('script:${Platform.script.isScheme('file')}');
+  print('executable:${executable.endsWith('.3dsx')}');
+  final script = Platform.script;
+  final scriptOnCard =
+      script.isScheme('file') &&
+      script.path.endsWith('.3dsx') &&
+      File.fromUri(script).existsSync();
+  print('script:$scriptOnCard');
   print('pid:${pid > 0}');
   final currentRss = ProcessInfo.currentRss;
   final maxRss = ProcessInfo.maxRss;

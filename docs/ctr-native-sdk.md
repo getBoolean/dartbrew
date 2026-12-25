@@ -96,8 +96,9 @@ are replaced with U+FFFD (`\xEF\xBF\xBD`) before JSON encoding so every
 `CTR_RUNTIME` line stays valid UTF-8. Long output lines travel in continuation
 records with matching stream identity.
 The host reassembles each line and validates the begin, cleanup and terminal
-records against the run identity. `dartbrew run --verdict` writes run metadata
-for the built artifact; a missing terminal record yields an incomplete run.
+records against the run identity. `dartbrew run --verdict` includes the run ID,
+artifact SHA-256 and the SHA-256 of the SDK manifest used for the build.
+A missing terminal record leaves a run incomplete.
 A program can return a nonzero exit code with `exit(n)`. The launcher's
 terminal record includes `exit_code` for an explicit exit, and dartbrew returns
 that code to its caller.
@@ -106,12 +107,14 @@ The launcher registers `initialize_isolate`, `cleanup_isolate`, and
 `create_group` callbacks on `Dart_InitializeParams` backed by a shared
 `ctr::IsolateGroupContext` that outlives `Dart_Cleanup()`. Same-group isolates
 (`Isolate.spawn`, `Isolate.run`, `Isolate.exit`) share the embedder's `Report`
-sink and are capped at 32 concurrent live children (`ctr::kMaxLiveChildIsolates`
-in `runtime/ctr/source/resource_limits.h`); `Isolate.spawnUri` returns a
-catchable `IsolateSpawnException`. Before `Dart_Initialize`, the launcher also
+sink. The limit of 32 concurrent live children applies across isolate groups
+(`ctr::kMaxLiveChildIsolates` in `runtime/ctr/source/resource_limits.h`).
+In JIT, `Isolate.spawnUri` accepts self-contained local kernel files. The new
+group owns the kernel bytes until its last isolate exits. Its descendants
+share the original application's child budget. AOT rejects a new URI group. Before `Dart_Initialize`, the launcher also
 computes `--old_gen_heap_size` and `--new_gen_semi_max_size` from the available
 newlib C heap (`fake_heap_end - fake_heap_start - mallinfo().uordblks`,
-accounting for CTR's 2× `VirtualMemory::AllocateAligned` backing overhead and
+reserving two semi-spaces and
 native headroom) so Dart heap exhaustion throws a catchable `OutOfMemoryError`
 instead of exhausting C heap. During shutdown, the launcher marks the isolate
 group shutting down, calls `Dart_Cleanup()` to terminate and join child
@@ -125,12 +128,119 @@ resolve against the per-app sorted `exports.S` table, while loadable ARMv6K
 hard-float `.so` libraries resolve via `DynamicLibraryLoader` on Luma3DS
 hardware (and fail catchably on Azahar).
 
+Dartbrew sets `-Ddartbrew.target=ctr` on the build hook process. The code
+asset protocol describes the object format as Linux ARM, so a hook can use
+`const String.fromEnvironment('dartbrew.target')` to distinguish a console
+build from an ordinary Linux ARM build. The channel package uses this flag
+to compile its native bridge only for CTR. Its codecs and messenger interface
+also run on a host with Flutter.
+
+For SQLite the runtime producer stages the verified amalgamation and its
+notice in the SDK. The hook selects that local source and uses the project's
+link mode. The [SQLite example](../test/programs/hooks_sqlite) exercises both
+the package API and an explicit symbol lookup in the same loaded library.
+
+## Target patches after preview.5
+
+| Queue entry | Behavior | Regression coverage |
+| --- | --- | --- |
+| Dart 0035 | Reclaims page alignment padding. Adapts ephemeral binds, listen backlog, synchronous reads and buffered stream availability to soc:U. | `limits`, `sockets`, `net_http` |
+| Dart 0036 | Schedules the final TCP half-close and descriptor release on the event loop so the peer can drain queued bytes. | `net_http`, `network_stack` |
+| Dart 0037 | Reads process memory with `svcGetProcessInfo` type 0. Kernel overhead alone omits the regular application heap. | `resource_probe` |
+| Dart 0038 | Converts local file URLs to kernel paths using the Dart URI decoder. Rejects authorities, queries, fragments and embedded NULs. | `kernel_uri` in JIT |
+| Dart 0039 | Preserves the ARM checked-to-unchecked entry distance on ARMv6K and verifies it in release compilers. | `dispatch` and upstream ARM graph checks |
+| Dart 0040 | Uses ICU root-locale string case conversion for Unicode expansions and contextual forms. Dart keeps its Latin-1 fast path. | `libraries` and `corelib/unicode_test` |
+| Dart 0041 | Resolves public `Dart_*` functions in the process and executable from the VM's existing Dart API DL table. A lookup on a named library stays local to that library. | `ffi_interop` and `ffi/vmspecific_send_port_id_test` |
+| Dart 0042 | Preserves subnormal Float32 values across typed-data reads, writes and SIMD lane operations. Comparisons handle unordered NaN lanes. | `subnormal` and `lib/typed_data/min_max_edge_cases_test` |
+| Dart 0043 | Aligns significands and rounds binary32 and binary64 addition and subtraction once, including cancellation near powers of two. | `rounded_addition_test.cc`, `subnormal`, co19 `Rectangle.fromPoints` and `MutableRectangle.fromPoints` |
+| Dart 0044 | Adds `ctr` to the SDK's Smith configuration parser so `package:expect` can identify the target system, VM mode and architecture. | `corelib/error_stack_trace1_test` |
+| Dart 0045 | Selects the ELF intermediate in the SDK test runner's switch over target systems. The CTR runner uses dartbrew for the final application link. | Discovery with `--system=ctr` |
+| Dart 0046 | Exposes the embedder's linked `Dart_Invoke` through both process and executable lookup. The versioned API DL table stays unchanged. | `ffi_interop` and the co19 `DynamicLibrary` lookup tests |
+| Dart 0047 | A service thread requests VM interrupts every 10 ms. At a stack check a running Dart mutator yields to its peers on core 0, so a parent can kill a CPU-bound child. Native calls must return to Dart before this can work. | `isolates` and co19 `Isolate/kill_A01_t04` |
+| Dart 0048 | Numeric address lookup parses IPv6 literals locally and honors the requested address family. Localhost resolves to a single IPv4 loopback address without a network query. The socket service still supports IPv4 only. | `sockets` and co19 `InternetAddress/lookup` |
+| Dart 0049 | Reject offsets outside the newlib range before seeking or truncating. Compare ASCII SD filenames without regard to case, preserve RomFS case, and keep a recoverable copy of an existing destination during replacement. | `files`, `romfs` and the path host test |
+| Dart 0050 | Preserve the full 64-bit file cursor on both synchronous and asynchronous returns. Reject seek and truncate requests above the FAT32 limit on the SD card and in emulation. | `files` (2 GiB + 1, 4 GiB − 1 and out-of-bounds offsets) |
+| Dart 0051 | Check cached working directories after deletion, report an empty filename as missing and support local anonymous pipes with byte copies, EOF, pause and cancellation. | `files`, `arguments_test`, `file_pipe_test`, `file_stream_test`, `directory_chdir_test`, `file_error_test` |
+| Dart 0052 | Wake sleeping isolates on process exit and before VM shutdown. Preserve positive durations and the zero-duration yield. | `exit_code`, `many_isolates_blocked_at_sleep_test`, `exit_works_with_blocked_isolate_test` |
+| Dart 0053 | Keep the requested access mode with each open file and reject forbidden reads, writes and truncations before sending them to the device. | `files`, `file_error_test` |
+| Dart 0054 | Check the sticky shutdown state after libctru wakes a sleeper. In Azahar a signaled five-second wait returned the timeout value after 270 ms while the event remained set. | `exit_code` rejects output after process exit |
+| Dart 0055 | Start certificate and key imports with an empty worker error queue so a failed handshake in an earlier isolate cannot contaminate a valid chain. Preserve errors raised by the current import. | `net_http` checks recovery and rejects malformed input. Run `https_bad_certificate_test` and `https_client_certificate_test` in the same batch. |
+| Dart 0056 | On immediate stream destruction, check for abandoned incoming data before queuing an orderly FIN. Keep explicit half-closes on the drain path. | `sockets`, `http_server_early_client_close_test` |
+| Dart 0057 | Bound each asynchronous stream send to 64 KiB and rearm the level-triggered CTR poller after a partial send. Leave synchronous writes and datagrams unchanged. | `sockets`, `client_socket_add_close_error_test`, `client_socket_add_close_result_error_test` |
+| Dart 0058 | On a terminal stream hangup, wake an interested writer once so its pending send can surface the socket error. Keep read-side FIN distinct. | `sockets`, `client_socket_add_close_error_test`, `client_socket_add_close_result_error_test` |
+| Dart 0059 | Translate SOC poll requests and replies at the service boundary. A queued write abandoned by a loopback peer returned `0x69` in Azahar. The `0x20` error bit previously looked like an invalid descriptor and stranded the write. [libctru forwards the masks](https://github.com/devkitPro/libctru/blob/master/libctru/source/services/soc/soc_poll.c) and [Azahar maps the service bits](https://github.com/azahar-emu/azahar/blob/master/src/core/hle/service/soc/soc_u.cpp#L488-L558). | `eventhandler_host_test`, `sockets`, `client_socket_add_close_error_test` |
+| Dart 0060 | Select a CTR front-end target for user programs. Keep platform bootstrap unchanged, but reject imports of `dart:concurrent` and `dart:mirrors` in both modes and report their library declarations as false. Loading a foreign kernel that requires disabled shared data produces a load error. | Library import and declaration checks, `package_entry` |
+| Dart 0061 | Release temporary VM handles after each frame of the preallocated exception trace. A deep recursive call could otherwise exhaust the native heap while raising `StackOverflowError`. | `libraries`, `language/unsorted/stack_overflow_test`, `language/unsorted/stack_overflow_stacktrace_test` |
+| Dart 0062 | Use the remaining regular-file length to size large read buffers. Issue a real read even at the reported end, as another handle may have appended data. Short synchronous reads can otherwise retain an entire large allocation. Check the 32-bit allocation limit before converting the requested length. | `files`, `standalone/io/large_file_read_small_file_test` |
+| Dart 0063 | Admit the root and busy child isolates concurrently, interrupt at 3 ms intervals and give a resumed mutator time to run. The launcher prefers core 2 for the application and retries on core 0. | `scheduling_probe`, `resource_probe` |
+| ICU 0011 | Embeds the pinned emoji property trie for the CTR build. | `libraries` and `corelib/regexp/unicode-property-binary_test` |
+
+## Scheduling under load
+
+The [scheduling probe](../test/programs/scheduling_probe.dart) runs two
+synchronous loops in separate child isolates. It measures the largest
+absolute deviation from a 20 ms timer interval and the slowest of 20 TCP
+echoes on loopback. Limits are 100 ms and 200 ms respectively. The probe
+also checks that both workers made progress. An idle timer cannot pass it.
+
+In the original build the root could hold one of two mutator slots between
+messages. Giving the root higher priority and increasing the semi-space
+to 6 MiB still left one worker without a report during the three-second
+window. Moving the root to core 2 alone also stalled. The timer could
+interrupt a worker while it waited to run, sending it straight back to
+the end of the queue when it resumed.
+
+Patch 0063 keeps the existing heap caps. With a 4 MiB semi-space it allows
+four simultaneous mutators, reserving half of that space for their 512 KiB
+allocation buffers. A 2 MiB semi-space allows two. Threads service safepoints
+and garbage collection immediately. They defer a voluntary yield during
+the first 500 microseconds after returning from a yield. The application
+requests core 2 and falls back to core 0. Workers remain on core 0.
+
+These development measurements cover one New 3DS. The AOT diagnostics
+used a 6 MiB semi-space. The JIT diagnostics used the normal heap and
+the revised slot limit. They informed the choice of the 3 ms interval.
+Each release must rerun the probe on its packaged binaries.
+
+| Mode | Application core | Interrupt interval | Minimum run | Worst jitter | Slowest echo |
+| --- | --- | ---: | ---: | ---: | ---: |
+| AOT | 0 | 3 ms | 500 µs | 65.357 ms | 127.445 ms |
+| AOT | 2 | 5 ms | 650 µs | 16.114 ms | 49.814 ms |
+| JIT | 0 | 2 ms | 500 µs | 121.465 ms | 156.470 ms |
+| JIT | 0 | 3 ms | 500 µs | 109.459 ms | 170.087 ms |
+| JIT | 2 | 3 ms | 500 µs | 82.242 ms | 118.592 ms |
+
+The core 0 fallback missed the JIT jitter target. Plan for that delay
+if the application cannot obtain the extra core. A blocking native call
+can also delay a yield until Dart resumes.
+
+### Thread budget
+
+The console reported a quota of 32 for the resource group. Three libctru
+startup threads were observed. Count the main loop, the application runner,
+the reaper, the timer and the I/O event handler, plus one keepalive with a
+host link. The VM's global pool permits four workers. The I/O service caps
+concurrent requests at four. Each isolate group's worker pool can admit
+two more threads than its active mutator count, up to six with the normal
+heap. Pools start workers on demand. A child spawned with `Isolate.spawn`
+shares its group's pool. A separate JIT kernel group has its own pool.
+
+A `NativeCallable.listener` delivers a message to the owning isolate.
+Separately created native threads count against the same quota. These
+limits do not reserve a fixed number of threads for a native library.
+Use the resource probe in the same build and launch configuration as the
+application. Its thread numbers include other users of the resource group.
+
+## Conformance
+
 Upstream Dart SDK conformance suites can be executed via
 `packages/release_tools/bin/run_conformance.dart` against
 `test/conformance/ctr.status`. The runner batches tests into a single `.3dsx`
 using one child isolate per test, emits `CTR_CONFORMANCE` JSON events, isolates
-compile errors via binary bisection, and continues in O(1) after mid-batch
-crashes. The pinned public SDK library inventory lives in
+compile errors by bisection, and resumes after a crash using the last started
+test. Qualification also requires the pinned discovery inventory, compiler
+diagnostics, ARM graph comparisons and completed device receipts. See the
+[qualification procedure](qualification/README.md). The public library inventory lives in
 `test/conformance/public_api_inventory.json` and is checked against
 `toolchain/versions.json` by `release_tools` tests and `check_release`.
 

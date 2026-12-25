@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:args/args.dart';
@@ -71,7 +70,7 @@ class _RunCommand extends Command<int> {
       'verdict',
       negatable: false,
       help:
-          'Print the run\'s verdict as JSON and write run.json next to the '
+          'Print the run\'s verdict as JSON and write run.json and verdict.json next to the '
           'build.',
     );
   }
@@ -125,16 +124,7 @@ class _RunCommand extends Command<int> {
     final result = run.result;
     if (result.exit.message case final message?) _err.writeln(message);
     if (args.flag('verdict')) {
-      run.identity.writeRunRecord(run.output.path);
-      _out.writeln(
-        jsonEncode({
-          'outcome': result.verdict.outcome.name,
-          'reason': result.verdict.reason,
-          'run_id': run.identity.runId,
-          'artifact_sha256': run.identity.artifactSha256,
-          'exit_code': ?result.verdict.exitCode,
-        }),
-      );
+      _out.writeln(run.writeVerdict());
     }
     return result.exit.code;
   }

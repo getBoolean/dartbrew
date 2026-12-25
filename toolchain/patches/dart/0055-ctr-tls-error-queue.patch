@@ -1,0 +1,16 @@
+diff --git a/runtime/bin/secure_socket_utils.h b/runtime/bin/secure_socket_utils.h
+--- a/runtime/bin/secure_socket_utils.h
++++ b/runtime/bin/secure_socket_utils.h
+@@ -84,6 +84,12 @@
+     object_ = object;
+     bytes_ = bytes;
+     bytes_len_ = bytes_len;
++#if defined(DART_HOST_OS_CTR)
++    // A worker may have handled a failed handshake for another isolate.
++    // Start each certificate or key import with an empty error queue.
++    // Errors from this import must remain available to CheckStatus.
++    ERR_clear_error();
++#endif
+     bio_ = BIO_new_mem_buf(bytes, bytes_len);
+     ASSERT(bio_ != nullptr);
+     is_typed_data_ = is_typed_data;

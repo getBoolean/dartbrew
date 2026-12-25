@@ -21,20 +21,26 @@ Future<void> main(List<String> args) async {
     ..createSync(recursive: true);
   final outFile = File(input['out_file']! as String);
   final packageRoot = input['package_root']! as String;
-  final config = input['config']! as Map<String, Object?>;
-  final extensions = config['extensions']! as Map<String, Object?>;
-  final codeConfig = extensions['code_assets']! as Map<String, Object?>;
-  final linkModePref =
-      codeConfig['link_mode_preference'] as String? ?? 'static';
   final timestamp = DateTime.now().toUtc().toIso8601String();
-  final cCompiler = codeConfig['c_compiler'] as Map<String, Object?>?;
-  if (cCompiler == null) {
-    // Host pure-Dart tests do not pass a CTR cross-compiler; skip native build.
+  if (const String.fromEnvironment('dartbrew.target') != 'ctr') {
+    // A host compiler supplied by Flutter cannot build the libctru bridge.
+    // Hosts can still use the codecs and provide their own BinaryMessenger.
     outFile.parent.createSync(recursive: true);
     outFile.writeAsStringSync(
       '${jsonEncode({'timestamp': timestamp, 'assets': const <Object?>[], 'dependencies': const <String>[]})}\n',
     );
     return;
+  }
+  final config = input['config']! as Map<String, Object?>;
+  final extensions = config['extensions']! as Map<String, Object?>;
+  final codeConfig = extensions['code_assets']! as Map<String, Object?>;
+  final linkModePref =
+      codeConfig['link_mode_preference'] as String? ?? 'static';
+  final cCompiler = codeConfig['c_compiler'] as Map<String, Object?>?;
+  if (cCompiler == null) {
+    throw StateError(
+      'Building dartbrew_channels for CTR requires a C compiler.',
+    );
   }
   final cc = cCompiler['cc']! as String;
   final ar = cCompiler['ar']! as String;
@@ -79,6 +85,8 @@ Future<void> main(List<String> args) async {
       stderr.write(ccRes.stderr);
       exit(ccRes.exitCode);
     }
+    final artifactFile = File(artifactPath);
+    if (artifactFile.existsSync()) artifactFile.deleteSync();
     final arRes = await Process.run(ar, ['rcs', artifactPath, objPath]);
     if (arRes.exitCode != 0) {
       stderr.write(arRes.stdout);

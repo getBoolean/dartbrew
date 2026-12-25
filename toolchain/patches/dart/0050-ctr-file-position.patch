@@ -1,0 +1,45 @@
+diff --git a/runtime/bin/file.cc b/runtime/bin/file.cc
+--- a/runtime/bin/file.cc
++++ b/runtime/bin/file.cc
+@@ -325,7 +325,7 @@
+ void FUNCTION_NAME(File_Position)(Dart_NativeArguments args) {
+   File* file = GetFile(args);
+   ASSERT(file != nullptr);
+-  intptr_t return_value = file->Position();
++  int64_t return_value = file->Position();
+   if (return_value >= 0) {
+     Dart_SetIntegerReturnValue(args, return_value);
+   } else {
+@@ -939,11 +939,11 @@
+   if (file->IsClosed()) {
+     return CObject::FileClosedError();
+   }
+-  const intptr_t return_value = file->Position();
++  const int64_t return_value = file->Position();
+   if (return_value < 0) {
+     return CObject::NewOSError();
+   }
+-  return new CObjectIntptr(CObject::NewIntptr(return_value));
++  return new CObjectInt64(CObject::NewInt64(return_value));
+ }
+ 
+ CObject* File::SetPositionRequest(const CObjectArray& request) {
+diff --git a/runtime/bin/file_ctr.cc b/runtime/bin/file_ctr.cc
+--- a/runtime/bin/file_ctr.cc
++++ b/runtime/bin/file_ctr.cc
+@@ -161,11 +161,11 @@
+   return lseek(handle_->fd(), 0, SEEK_CUR);
+ }
+ 
+-// Dart offsets are signed 64-bit integers. A narrowing conversion to
+-// newlib's off_t must never turn an invalid seek or truncate into an
+-// operation on a different byte of an existing file.
++// Use the same FAT32 limit on the SD card and on emulators backed by
++// a host file system. newlib may expose a wider off_t on a 32-bit CPU.
+ static bool CheckOffset(int64_t value) {
+-  if (value < 0 || value > std::numeric_limits<off_t>::max()) {
++  if (value < 0 || value > std::numeric_limits<off_t>::max() ||
++      value > std::numeric_limits<uint32_t>::max()) {
+     errno = value < 0 ? EINVAL : EOVERFLOW;
+     return false;
+   }

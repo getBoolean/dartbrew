@@ -1,0 +1,11 @@
+diff --git a/pkg/smith/lib/configuration.dart b/pkg/smith/lib/configuration.dart
+--- a/pkg/smith/lib/configuration.dart
++++ b/pkg/smith/lib/configuration.dart
+@@ -1130,6 +1130,7 @@
+ 
+ enum System {
+   android._('android'),
++  ctr._('ctr'),
+   fuchsia._('fuchsia'),
+   linux._('linux'),
+   mac._('mac', outputDirectory: 'xcodebuild/'),

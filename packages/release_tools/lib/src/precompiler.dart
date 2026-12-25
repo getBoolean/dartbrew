@@ -137,6 +137,20 @@ Map<String, String> generatedIdentity(String versionSource, String sourceHead) {
   return identity;
 }
 
+/// Ninja tracks the VM snapshot inputs, but the checkout's Git ref is not a
+/// dependency of make_version.py. A patch to a different file still changes
+/// the SDK revision embedded in the precompiler.
+void invalidateStaleVersion(Directory build, String sourceHead) {
+  final version = File(p.join(build.path, 'gen', 'runtime', 'version.cc'));
+  if (!version.existsSync()) return;
+  final revision = RegExp(
+    r'Version::git_short_hash_\s*=\s*"([0-9a-f]{10})";',
+  ).firstMatch(version.readAsStringSync());
+  if (revision != null && !sourceHead.startsWith(revision[1]!)) {
+    version.deleteSync();
+  }
+}
+
 /// The sorted [requiredCompilerDefines], after checking that `gn desc
 /// defines` output [definitions] contains all of them.
 List<String> verifyCompilerDefines(String definitions) {
@@ -161,7 +175,8 @@ Map<String, String> depotToolsEnvironment(
     (key) => key.toUpperCase() == 'PATH',
     orElse: () => 'PATH',
   );
-  final count = int.parse(parent['GIT_CONFIG_COUNT'] ?? '0');
+  final rawCount = parent['GIT_CONFIG_COUNT'];
+  final count = rawCount == null || rawCount.isEmpty ? 0 : int.parse(rawCount);
   return {
     ...parent,
     pathKey: [
@@ -250,14 +265,16 @@ Future<T> withProducerOverlay<T>(
         },
     },
   };
+  final written = <File, List<int>>{};
   try {
     for (final MapEntry(key: file, value: content) in changed.entries) {
       if (file == helper) file.createSync(exclusive: true);
       file.writeAsBytesSync(content);
+      written[file] = content;
     }
     return await build(receipt);
   } finally {
-    final isIntact = changed.entries.every(
+    final isIntact = written.entries.every(
       (entry) =>
           entry.key.existsSync() &&
           _sameBytes(entry.key.readAsBytesSync(), entry.value),
@@ -271,9 +288,13 @@ Future<T> withProducerOverlay<T>(
       );
     }
     for (final MapEntry(key: file, value: text) in original.entries) {
-      file.writeAsBytesSync(latin1.encode(text));
+      if (written.containsKey(file)) {
+        file.writeAsBytesSync(latin1.encode(text));
+      }
     }
-    helper.deleteSync();
+    if (written.containsKey(helper) && helper.existsSync()) {
+      helper.deleteSync();
+    }
   }
 }
 
@@ -431,6 +452,7 @@ Future<Map<String, Object?>> buildPrecompiler(
         environment: environment,
       );
       final defines = verifyCompilerDefines(stageOutput('gn-defines'));
+      invalidateStaleVersion(buildDirectory, sourceState['head'] as String);
       await run(
         ninja,
         ['-C', buildDirectory.path, '-j', '${request.jobs}', 'gen_snapshot'],
@@ -520,6 +542,7 @@ Future<Map<String, Object?>> buildPrecompiler(
     host.os == HostOs.windows
         ? ['/nologo', '/O2', '/W3', wrapperSource, '/Fe:$wrapperOutput']
         : [
+            if (host.os == HostOs.macos) '-mmacosx-version-min=14.0',
             if (macosSysroot != null && macosSysroot.isNotEmpty) ...[
               '-isysroot',
               macosSysroot,
@@ -605,8 +628,18 @@ Map<String, Object?> _gnPin(Map<String, Object?> dependencies, Host host) {
 /// Every file under [sdk], by its `/`-separated relative path, with its hash
 /// and whether it is executable.
 Map<String, Object?> _hostDartRecord(Directory sdk) {
-  final files = sdk.listSync(recursive: true).whereType<File>().toList()
-    ..sort((left, right) => left.path.compareTo(right.path));
+  final files = <File>[];
+  for (final entity in sdk.listSync(recursive: true, followLinks: false)) {
+    switch (entity) {
+      case Directory():
+        break;
+      case File():
+        files.add(entity);
+      case _:
+        throw PrecompilerFailure('unexpected link in host SDK: ${entity.path}');
+    }
+  }
+  files.sort((left, right) => left.path.compareTo(right.path));
   return {
     for (final file in files)
       p.relative(file.path, from: sdk.path).replaceAll(r'\', '/'): {
@@ -617,7 +650,7 @@ Map<String, Object?> _hostDartRecord(Directory sdk) {
 }
 
 void _copyDirectory(Directory from, Directory to) {
-  for (final entity in from.listSync(recursive: true)) {
+  for (final entity in from.listSync(recursive: true, followLinks: false)) {
     final target = p.join(to.path, p.relative(entity.path, from: from.path));
     switch (entity) {
       case Directory():

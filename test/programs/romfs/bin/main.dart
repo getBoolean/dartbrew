@@ -36,4 +36,18 @@ void main() {
   } on FileSystemException catch (error) {
     print('write:error:${error.osError?.errorCode}');
   }
+
+  // A cross-device rename fails. It must preserve an existing destination.
+  final temp = Directory.systemTemp.createTempSync('ctr_rename_');
+  try {
+    final dest = File('${temp.path}/saved.txt')..writeAsStringSync('original');
+    try {
+      hello.renameSync(dest.path);
+      print('cross-device:renamed');
+    } on FileSystemException {
+      print('cross-device:${dest.readAsStringSync()}:${hello.existsSync()}');
+    }
+  } finally {
+    temp.deleteSync(recursive: true);
+  }
 }

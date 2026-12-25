@@ -1,5 +1,8 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+
+import 'package:crypto/crypto.dart';
 
 import '../errors.dart';
 import 'run_identity.dart';
@@ -68,11 +71,14 @@ final class RunDeadlines {
 final class RunResult {
   final Verdict verdict;
 
+  /// The host observation when the device stopped sending records.
+  final StreamEnd streamEnd;
+
   /// The exit code and message for [verdict] and how the stream ended (see
   /// [exitFor]).
   final RunExit exit;
 
-  const RunResult(this.verdict, this.exit);
+  const RunResult(this.verdict, this.exit, this.streamEnd);
 }
 
 /// Launches [app] on [device] and streams its records from the first
@@ -80,9 +86,9 @@ final class RunResult {
 /// deadline passes.
 ///
 /// When [device] is a [JournalingDevice] and no connection arrives within
-/// the connect deadline, records are read from its journal instead, filtered
-/// by run ID, until the current run's terminal record, a rule violation,
-/// the journal's end or a deadline.
+/// the connect deadline or an authenticated stream ends early, records are
+/// read from its journal. The current run's records must match every record
+/// the socket already delivered before any new records can be accepted.
 ///
 /// [listener] must already be bound, so a fast app cannot miss it. Each
 /// accepted output record's text goes to [onOutput] as it arrives.
@@ -141,6 +147,7 @@ Future<RunResult> runOnDevice({
         result = RunResult(
           Verdict(Outcome.incomplete, reason, observed.verdict.output),
           RunExit(1, reason),
+          observed.streamEnd,
         );
       }
     }
@@ -158,6 +165,22 @@ final class _PendingPeer {
   _PendingPeer(this.socket, this.parser);
 }
 
+/// A bounded digest of the complete records already delivered to the user.
+/// The launcher writes each record to the journal before trying the socket.
+/// A journal can take over only after replaying the exact same prefix.
+final class _RecordPrefix {
+  int count = 0;
+  Digest? digest;
+
+  void add(RuntimeRecord line) {
+    digest = sha256.convert([
+      ...?digest?.bytes,
+      ...utf8.encode(jsonEncode(line.fields)),
+    ]);
+    count++;
+  }
+}
+
 final class _DeviceSession {
   static const _maxPendingPeers = 8;
   static const _maxPreAuthBytes = RuntimeLineParser.maxLineLength;
@@ -173,6 +196,9 @@ final class _DeviceSession {
 
   final VerdictAccumulator _accumulator;
   final _ended = Completer<StreamEnd>();
+  final _delivered = _RecordPrefix();
+  bool _recovering = false;
+  bool _launched = false;
   final _pending = <Socket, _PendingPeer>{};
 
   RuntimeLineParser? _parser;
@@ -200,6 +226,10 @@ final class _DeviceSession {
     _accepting = listener.listen(_onSocket, onError: (Object _) {});
     try {
       await device.launch(app, identity, listener.port);
+      _launched = true;
+      if (_recovering && !_ended.isCompleted) {
+        _readJournal(device as JournalingDevice);
+      }
       if (_connection == null && !_ended.isCompleted) {
         _connect = Timer(deadlines.connect, _onConnectTimeout);
       }
@@ -211,7 +241,11 @@ final class _DeviceSession {
         _feed(_parser!.close());
       }
       final verdict = _accumulator.finish();
-      return RunResult(verdict, exitFor(verdict, reason, port: listener.port));
+      return RunResult(
+        verdict,
+        exitFor(verdict, reason, port: listener.port),
+        reason,
+      );
     } finally {
       await _dispose();
     }
@@ -224,6 +258,12 @@ final class _DeviceSession {
   void _feed(List<RuntimeLine> lines) {
     for (final line in lines) {
       final record = _accumulator.addRecord(line);
+      if (_parser != null &&
+          device is JournalingDevice &&
+          _accumulator.hasBegun &&
+          line is RuntimeRecord) {
+        _delivered.add(line);
+      }
       if (record == null) continue;
       if (record.stream == OutputStream.stderr && onError != null) {
         onError!(record.text);
@@ -243,6 +283,7 @@ final class _DeviceSession {
     if (!expected ||
         _connection != null ||
         _journal != null ||
+        _recovering ||
         _ended.isCompleted) {
       socket.destroy();
       return;
@@ -268,17 +309,17 @@ final class _DeviceSession {
   }
 
   void _onChunk(_PendingPeer peer, List<int> chunk) {
-    if (_ended.isCompleted) return;
+    if (_ended.isCompleted || _recovering) return;
     if (_connection == peer.socket) {
       _resetIdle();
       _feed(_parser!.feed(chunk));
+      if (_accumulator.error != null) _end(StreamEnd.closed);
       return;
     }
     peer.bytesRead += chunk.length;
     final lines = peer.parser.feed(chunk);
     final authenticates = lines.any(
-      (line) =>
-          line is RuntimeRecord && line.fields['run_id'] == identity.runId,
+      (line) => line is RuntimeRecord && _accumulator.acceptsBegin(line),
     );
     if (!authenticates) {
       if (peer.bytesRead > _maxPreAuthBytes) _dropPending(peer.socket);
@@ -296,14 +337,37 @@ final class _DeviceSession {
     _parser = peer.parser;
     _resetIdle();
     _feed(lines);
+    if (_accumulator.error != null) {
+      _end(StreamEnd.closed);
+      return;
+    }
     if (_accumulator.hasBegun && !_ended.isCompleted) {
       _attachInput(peer.socket);
     }
   }
 
+  void _connectionLost(StreamEnd reason) {
+    if (_ended.isCompleted || _recovering) return;
+    final source = device;
+    if (source is! JournalingDevice ||
+        !_accumulator.hasBegun ||
+        _accumulator.hasTerminal ||
+        _accumulator.error != null) {
+      _end(reason);
+      return;
+    }
+    _idle?.cancel();
+    _recovering = true;
+    // A chunk may end mid-record or even mid-character. Only complete
+    // records have been presented. The journal will supply the next one.
+    _parser = null;
+    _connection?.destroy();
+    if (_launched) _readJournal(source);
+  }
+
   void _onPeerClosed(_PendingPeer peer) {
     if (_connection == peer.socket) {
-      _end(StreamEnd.closed);
+      _connectionLost(StreamEnd.closed);
     } else {
       _dropPending(peer.socket);
     }
@@ -328,7 +392,7 @@ final class _DeviceSession {
 
   void _resetIdle() {
     _idle?.cancel();
-    _idle = Timer(deadlines.idle, () => _end(StreamEnd.idleTimeout));
+    _idle = Timer(deadlines.idle, () => _connectionLost(StreamEnd.idleTimeout));
   }
 
   void _attachInput(Socket socket) {
@@ -374,8 +438,28 @@ final class _DeviceSession {
 
   void _readJournal(JournalingDevice journaling) {
     final journalParser = RuntimeLineParser(expectedRunId: identity.runId);
+    final prefix = _RecordPrefix();
     void feedJournal(List<RuntimeLine> lines) {
-      _feed(lines);
+      var firstNew = 0;
+      while (prefix.count < _delivered.count && firstNew < lines.length) {
+        final line = lines[firstNew++];
+        if (prefix.count == 0 &&
+            (line is! RuntimeRecord ||
+                line.fields['run_id'] != identity.runId)) {
+          continue; // Old records before this launch.
+        }
+        if (line is! RuntimeRecord) {
+          _end(StreamEnd.closed);
+          return;
+        }
+        prefix.add(line);
+        if (prefix.count == _delivered.count &&
+            prefix.digest != _delivered.digest) {
+          _end(StreamEnd.closed);
+          return;
+        }
+      }
+      _feed(lines.sublist(firstNew));
       final terminal = lines.any(
         (line) =>
             line is RuntimeRecord &&

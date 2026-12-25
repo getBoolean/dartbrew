@@ -26,6 +26,12 @@ std::string Absolute(const char* cwd, const char* path) {
 }  // namespace
 
 int main() {
+  using dart::bin::CtrSameAbsolutePath;
+  assert(CtrSameAbsolutePath("/3ds/Hello.txt", "/3DS/HELLO.TXT"));
+  assert(!CtrSameAbsolutePath("/3ds/hello", "/3ds/other"));
+  assert(CtrSameAbsolutePath("romfs:/A", "romfs:/A"));
+  assert(!CtrSameAbsolutePath("romfs:/A", "romfs:/a"));
+  assert(!CtrSameAbsolutePath("/a", "romfs:/a"));
   // "/" is the SD card root; relative and device paths are left to newlib.
   assert(Native("/3ds/app") == "sdmc:/3ds/app");
   assert(Native("/") == "sdmc:/");

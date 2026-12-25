@@ -1,0 +1,120 @@
+diff --git a/runtime/vm/heap/scavenger.h b/runtime/vm/heap/scavenger.h
+--- a/runtime/vm/heap/scavenger.h
++++ b/runtime/vm/heap/scavenger.h
+@@ -236,7 +236,14 @@
+     // mutator threads to run at the same time.
+     const intptr_t max_parallel_tlab_usage =
+         (FLAG_new_gen_semi_max_size * MB) / Scavenger::kTLABSize;
++#if defined(DART_HOST_OS_CTR)
++    // The embedder can hold a slot between messages. A 4 MiB semi-space
++    // must admit the root and two busy isolates together. Let active TLABs
++    // use at most half the semi-space without raising the heap limit.
++    const intptr_t max_pool_size = max_parallel_tlab_usage / 2;
++#else
+     const intptr_t max_pool_size = max_parallel_tlab_usage / 4;
++#endif
+     return max_pool_size > 0 ? max_pool_size : 1;
+   }
+ 
+diff --git a/runtime/vm/os_thread.h b/runtime/vm/os_thread.h
+--- a/runtime/vm/os_thread.h
++++ b/runtime/vm/os_thread.h
+@@ -236,6 +236,13 @@
+   // Called at VM startup and shutdown.
+   static void Init();
+ #if defined(DART_HOST_OS_CTR)
++  // Prefer a separate processor for the application. Fall back to core 0
++  // when the title has no access to that processor.
++  DART_WARN_UNUSED_RESULT static int TryStartOnProcessor(
++      const char* name,
++      ThreadStartFunction function,
++      uword parameter,
++      int preferred_processor);
+   static void CleanupCurrentThread();
+ #endif
+ 
+diff --git a/runtime/vm/os_thread_ctr.cc b/runtime/vm/os_thread_ctr.cc
+--- a/runtime/vm/os_thread_ctr.cc
++++ b/runtime/vm/os_thread_ctr.cc
+@@ -88,12 +88,16 @@
+ }
+ 
+ static void Tick(void*) {
+-  const int64_t kQuantumNanos = 10 * 1000 * 1000;
+-  while (LightEvent_WaitTimeout(&stop_ticks, kQuantumNanos) != 0) {
++  constexpr int64_t kQuantumNanos = 3 * 1000 * 1000;
++  for (;;) {
++    // Azahar can return the timeout code even when a signal woke the waiter.
++    // Keep stop_ticks sticky so CleanupCtrThreads() cannot hang joining Tick().
++    LightEvent_WaitTimeout(&stop_ticks, kQuantumNanos);
++    if (LightEvent_TryWait(&stop_ticks) != 0) return;
+     LightLock_Lock(&mutator_lock);
+     for (auto* item = mutators; item != nullptr; item = item->next) {
+       item->thread->ScheduleInterrupts(Thread::kVMInterrupt);
+     }
+     LightLock_Unlock(&mutator_lock);
+   }
+ }
+@@ -151,8 +155,8 @@
+   reaper = threadCreate(Reap, nullptr, 32 * KB, ctr::kApplicationPriority, 0, false);
+   if (reaper == nullptr) FATAL("CTR native thread reaper could not start");
+   reaper_handle = threadGetHandle(reaper);
+   LightLock_Init(&mutator_lock);
+-  LightEvent_Init(&stop_ticks, RESET_ONESHOT);
++  LightEvent_Init(&stop_ticks, RESET_STICKY);
+   ticker = threadCreate(Tick, nullptr, 16 * KB, ctr::kServicePriority, 0, false);
+   if (ticker == nullptr) FATAL("CTR mutator timer could not start");
+   ticker_handle = threadGetHandle(ticker);
+@@ -343,6 +347,13 @@
+ int OSThread::TryStart(const char* name,
+                        ThreadStartFunction function,
+                        uword parameter) {
++  return TryStartOnProcessor(name, function, parameter, 0);
++}
++
++int OSThread::TryStartOnProcessor(const char* name,
++                                  ThreadStartFunction function,
++                                  uword parameter,
++                                  int preferred_processor) {
+   LightLock_Lock(&reap_lock);
+   const bool can_start = reaper != nullptr && !stopping;
+   // Reserve ownership before releasing the lock: shutdown may start while
+@@ -355,8 +362,13 @@
+   data->parameter = parameter;
+   data->name = Utils::StrDup(name);
+   LightEvent_Init(&data->ready, RESET_ONESHOT);
+-  data->native =
+-      threadCreate(ThreadStart, data, GetMaxStackSize(), ctr::kApplicationPriority, 0, false);
++  data->native = threadCreate(ThreadStart, data, GetMaxStackSize(),
++                              ctr::kApplicationPriority, preferred_processor,
++                              false);
++  if (data->native == nullptr && preferred_processor != 0) {
++    data->native = threadCreate(ThreadStart, data, GetMaxStackSize(),
++                                ctr::kApplicationPriority, 0, false);
++  }
+   if (data->native == nullptr) {
+     free(data->name);
+     delete data;
+diff --git a/runtime/vm/thread.cc b/runtime/vm/thread.cc
+--- a/runtime/vm/thread.cc
++++ b/runtime/vm/thread.cc
+@@ -909,8 +909,17 @@
+     }
+     heap()->CheckFinalizeMarking(this);
+ #if defined(DART_HOST_OS_CTR)
+-    // Yield to runnable peers after the VM has serviced its safepoint.
+-    if (IsDartMutatorThread()) OS::SleepMicros(0);
++    // The timer also interrupts mutators waiting to resume. If each one
++    // yields immediately on return, they can cycle without executing Dart.
++    // Defer only the voluntary yield, never the safepoint or GC work above.
++    if (IsDartMutatorThread()) {
++      constexpr int64_t kMinRunMicros = 500;
++      static thread_local int64_t resumed_at = 0;
++      if (OS::GetCurrentMonotonicMicros() - resumed_at >= kMinRunMicros) {
++        OS::SleepMicros(0);
++        resumed_at = OS::GetCurrentMonotonicMicros();
++      }
++    }
+ #endif
+ 
+ #if !defined(PRODUCT) || defined(FORCE_INCLUDE_SAMPLING_HEAP_PROFILER)

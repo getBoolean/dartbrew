@@ -1,0 +1,77 @@
+diff --git a/runtime/bin/file.cc b/runtime/bin/file.cc
+--- a/runtime/bin/file.cc
++++ b/runtime/bin/file.cc
+@@ -15,6 +15,11 @@
+ #include "include/dart_api.h"
+ #include "include/dart_tools_api.h"
+ #include "platform/globals.h"
++
++#if defined(DART_HOST_OS_CTR)
++#include <sys/stat.h>  // NOLINT
++#include <unistd.h>    // NOLINT
++#endif
+ 
+ namespace dart {
+ namespace bin {
+@@ -171,12 +176,39 @@
+   }
+ }
+ 
++// The synchronous API returns a view on short reads, keeping the whole
++// allocation alive. Avoid allocating and clearing a large buffer for a tiny
++// tail on CTR. Leave normal stream blocks and non-regular descriptors alone.
++static int64_t ReadBufferLength(File* file, int64_t requested) {
++#if defined(DART_HOST_OS_CTR)
++  if (requested > kIntptrMax) return -1;
++  constexpr int64_t kStreamBlockSize = 64 * 1024;  // dart:io file_impl.dart
++  if (requested > kStreamBlockSize && file->GetFD() > STDERR_FILENO) {
++    struct stat info;
++    if (fstat(file->GetFD(), &info) == 0 && S_ISREG(info.st_mode)) {
++      const int64_t position = file->Position();
++      if (position >= 0) {
++        // Another handle may have appended data since this size was
++        // recorded. Only a read can establish EOF.
++        if (position >= info.st_size) return kStreamBlockSize;
++        const int64_t remaining = info.st_size - position;
++        if (remaining < requested) return remaining;
++      }
++    }
++  }
++#endif
++  return requested;
++}
++
+ void FUNCTION_NAME(File_Read)(Dart_NativeArguments args) {
+   File* file = GetFile(args);
+   ASSERT(file != nullptr);
+   Dart_Handle length_object = Dart_GetNativeArgument(args, 1);
+-  int64_t length = 0;
+-  if (!DartUtils::GetInt64Value(length_object, &length) || (length < 0)) {
++  int64_t requested = 0;
++  const int64_t length = DartUtils::GetInt64Value(length_object, &requested)
++                             ? ReadBufferLength(file, requested)
++                             : -1;
++  if (length < 0) {
+     OSError os_error(-1, "Invalid argument", OSError::kUnknown);
+     Dart_SetReturnValue(args, DartUtils::NewDartOSError(&os_error));
+     return;
+@@ -1150,7 +1182,8 @@
+   if (file->IsClosed()) {
+     return CObject::FileClosedError();
+   }
+-  const int64_t length = CObjectInt32OrInt64ToInt64(request[1]);
++  const int64_t length =
++      ReadBufferLength(file, CObjectInt32OrInt64ToInt64(request[1]));
+   Dart_CObject* io_buffer = CObject::NewIOBuffer(length);
+   if (io_buffer == nullptr) {
+     return CObject::NewOSError();
+@@ -1186,7 +1219,8 @@
+   if (file->IsClosed()) {
+     return CObject::FileClosedError();
+   }
+-  const int64_t length = CObjectInt32OrInt64ToInt64(request[1]);
++  const int64_t length =
++      ReadBufferLength(file, CObjectInt32OrInt64ToInt64(request[1]));
+   Dart_CObject* io_buffer = CObject::NewIOBuffer(length);
+   if (io_buffer == nullptr) {
+     return CObject::NewOSError();

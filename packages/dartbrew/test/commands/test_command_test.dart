@@ -303,6 +303,54 @@ void main() {
     expect(source, contains('"int, really",'));
   });
 
+  test(
+    '--verdict records the device identity without corrupting reporter events',
+    () async {
+      for (final fail in [false, true]) {
+        final project = _project({'test/a_test.dart': _testFile});
+        final console = await _console(
+          fail
+              ? RecordedStream.unsupportedProcess()
+              : RecordedStream.passing(2),
+        );
+        final r = await _test(project, [
+          '--reporter',
+          'json',
+          '--verdict',
+        ], console: console);
+        expect(r.code, fail ? 1 : 0, reason: r.err);
+        final events = const LineSplitter()
+            .convert(r.out)
+            .map((line) => jsonDecode(line) as Map<String, Object?>);
+        expect(events.every((event) => event.containsKey('type')), isTrue);
+        expect(events.last['type'], 'done');
+        expect(events.last['success'], !fail);
+        final dir = p.join(
+          project,
+          '.dart_tool',
+          'dartbrew',
+          'test',
+          'ctr',
+          'jit',
+        );
+        Map<String, Object?> load(String name) =>
+            jsonDecode(File(p.join(dir, name)).readAsStringSync())
+                as Map<String, Object?>;
+        final id = load('run.json');
+        final verdict = load('verdict.json');
+        expect(verdict['cleanup'], 'pass');
+        expect(verdict['test_exit_code'], r.code);
+        expect(verdict['run_id'], (await console.uploaded).identity('run_id'));
+        expect(verdict['run_id'], id['run_id']);
+        expect(verdict['artifact_sha256'], id['artifact_sha256']);
+        expect(
+          verdict['sdk_manifest_sha256'],
+          matches(RegExp(r'^[a-f0-9]{64}$')),
+        );
+      }
+    },
+  );
+
   test('--reporter json writes protocol events to stdout', () async {
     final project = _project({'test/a_test.dart': _testFile});
     final console = await _console(RecordedStream.passing(2));

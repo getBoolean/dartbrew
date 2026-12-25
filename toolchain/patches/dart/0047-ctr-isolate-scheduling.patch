@@ -1,0 +1,153 @@
+diff --git a/runtime/vm/os_thread_ctr.cc b/runtime/vm/os_thread_ctr.cc
+--- a/runtime/vm/os_thread_ctr.cc
++++ b/runtime/vm/os_thread_ctr.cc
+@@ -7,6 +7,7 @@
+ #include <pthread.h>
+ #include "ctr/runtime_hooks.h"
+ #include "vm/os_thread.h"
++#include "vm/thread.h"
+ 
+ extern "C" {
+ extern u32 __ctru_heap;
+@@ -15,7 +16,7 @@
+ }
+ namespace dart {
+ struct CtrNativeThread {
+-  Thread native = nullptr;
++  ::Thread native = nullptr;
+   Handle handle = 0;
+   LightEvent ready;
+   OSThread::ThreadStartFunction function;
+@@ -32,7 +33,7 @@
+ static LightLock reap_lock;
+ static LightEvent reap_event;
+ static CtrNativeThread* reap_head = nullptr;
+-static Thread reaper = nullptr;
++static ::Thread reaper = nullptr;
+ static Handle reaper_handle = 0;
+ static bool stopping = false;
+ // Counts started/starting VM workers until their native allocation is freed.
+@@ -51,7 +52,53 @@
+   }
+ 
+ }
+-static void JoinAndFree(Thread native, Handle handle) {
++// The CTR kernel does not time-slice peers on core 0. A busy Dart loop
++// would otherwise starve the isolate that needs to send it a control message.
++// Request a VM interrupt at the next stack check, never switch inside FFI or
++// while a mutator is holding VM locks. Use one allocation-free list node per
++// OS thread. Removal under the same lock precedes clearing the stack limit
++// and any recycling of the VM Thread.
++struct ScheduledMutator {
++  Thread* thread;
++  ScheduledMutator* next;
++};
++static thread_local ScheduledMutator scheduled;
++static ScheduledMutator* mutators = nullptr;
++static LightLock mutator_lock;
++static LightEvent stop_ticks;
++static ::Thread ticker = nullptr;
++static Handle ticker_handle = 0;
++
++void RegisterCtrMutator(Thread* thread) {
++  LightLock_Lock(&mutator_lock);
++  ASSERT(scheduled.thread == nullptr);
++  scheduled = {thread, mutators};
++  mutators = &scheduled;
++  LightLock_Unlock(&mutator_lock);
++}
++
++void UnregisterCtrMutator(Thread* thread) {
++  LightLock_Lock(&mutator_lock);
++  ASSERT(scheduled.thread == thread);
++  ScheduledMutator** link = &mutators;
++  while (*link != &scheduled) link = &(*link)->next;
++  *link = scheduled.next;
++  scheduled = {};
++  LightLock_Unlock(&mutator_lock);
++}
++
++static void Tick(void*) {
++  const int64_t kQuantumNanos = 10 * 1000 * 1000;
++  while (LightEvent_WaitTimeout(&stop_ticks, kQuantumNanos) != 0) {
++    LightLock_Lock(&mutator_lock);
++    for (auto* item = mutators; item != nullptr; item = item->next) {
++      item->thread->ScheduleInterrupts(Thread::kVMInterrupt);
++    }
++    LightLock_Unlock(&mutator_lock);
++  }
++}
++
++static void JoinAndFree(::Thread native, Handle handle) {
+   // libctru threadJoin returns early when its software 'finished' flag is
+   // set, BEFORE svcExitThread. Wait on the captured kernel handle instead.
+   Result result = svcWaitSynchronization(handle, U64_MAX);
+@@ -104,6 +151,11 @@
+   reaper = threadCreate(Reap, nullptr, 32 * KB, ctr::kApplicationPriority, 0, false);
+   if (reaper == nullptr) FATAL("CTR native thread reaper could not start");
+   reaper_handle = threadGetHandle(reaper);
++  LightLock_Init(&mutator_lock);
++  LightEvent_Init(&stop_ticks, RESET_ONESHOT);
++  ticker = threadCreate(Tick, nullptr, 16 * KB, ctr::kServicePriority, 0, false);
++  if (ticker == nullptr) FATAL("CTR mutator timer could not start");
++  ticker_handle = threadGetHandle(ticker);
+ }
+ void CleanupCtrThreads() {
+   RELEASE_ASSERT(platform::GetCurrentThreadId() == main_id);
+@@ -112,6 +164,10 @@
+   LightLock_Unlock(&reap_lock);
+   LightEvent_Signal(&reap_event);
+   JoinAndFree(reaper, reaper_handle);
++  LightEvent_Signal(&stop_ticks);
++  JoinAndFree(ticker, ticker_handle);
++  ticker = nullptr;
++  RELEASE_ASSERT(mutators == nullptr);
+   reaper = nullptr;
+   OSThread::CleanupCurrentThread();
+   stack_low = stack_high = 0;
+diff --git a/runtime/vm/thread.cc b/runtime/vm/thread.cc
+--- a/runtime/vm/thread.cc
++++ b/runtime/vm/thread.cc
+@@ -679,10 +679,16 @@
+ void Thread::ResumeDartMutatorThreadInternal(Thread* thread) {
+   ResumeThreadInternal(thread);
+   SetThreadStackLimit(thread);
++#if defined(DART_HOST_OS_CTR)
++  RegisterCtrMutator(thread);
++#endif
+ }
+ 
+ void Thread::SuspendDartMutatorThreadInternal(Thread* thread,
+                                               VMTag::VMTagId tag) {
++#if defined(DART_HOST_OS_CTR)
++  UnregisterCtrMutator(thread);
++#endif
+   thread->ClearStackLimit();
+   SuspendThreadInternal(thread, tag);
+ }
+@@ -902,6 +908,10 @@
+       heap()->CollectGarbage(this, GCType::kEvacuate, GCReason::kStoreBuffer);
+     }
+     heap()->CheckFinalizeMarking(this);
++#if defined(DART_HOST_OS_CTR)
++    // Yield to runnable peers after the VM has serviced its safepoint.
++    if (IsDartMutatorThread()) OS::SleepMicros(0);
++#endif
+ 
+ #if !defined(PRODUCT) || defined(FORCE_INCLUDE_SAMPLING_HEAP_PROFILER)
+     HeapProfileSampler& sampler = heap_sampler();
+diff --git a/runtime/vm/thread.h b/runtime/vm/thread.h
+--- a/runtime/vm/thread.h
++++ b/runtime/vm/thread.h
+@@ -1974,6 +1974,11 @@
+ };
+ #endif  // defined(DEBUG)
+ 
++#if defined(DART_HOST_OS_CTR)
++void RegisterCtrMutator(Thread* thread);
++void UnregisterCtrMutator(Thread* thread);
++#endif
++
+ }  // namespace dart
+ 
+ #endif  // RUNTIME_VM_THREAD_H_

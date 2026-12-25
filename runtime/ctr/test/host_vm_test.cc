@@ -45,6 +45,7 @@ int main(int argc, char** argv) {
   params.create_group = ctr::Embedder::CreateIsolateGroup;
   params.initialize_isolate = ctr::Embedder::InitializeChildIsolate;
   params.cleanup_isolate = ctr::Embedder::CleanupChildIsolate;
+  params.cleanup_group = ctr::Embedder::CleanupGroup;
   dart::bin::BootstrapDartIo();
   error = Dart_Initialize(&params);
   if (error) {

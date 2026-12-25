@@ -213,7 +213,24 @@ static void ConnectRefusalReportsPollErrorWithoutPollIn() {
   close(client);
 }
 
+static void SocEventsUseServiceBits() {
+  assert(CtrPollSet::ToSocEvents(POLLIN) == 0x01);
+  assert(CtrPollSet::ToSocEvents(POLLOUT) == 0x08);
+  assert(CtrPollSet::ToSocEvents(POLLIN | POLLOUT) == 0x09);
+  assert(CtrPollSet::FromSocEvents(0x09) == (POLLIN | POLLOUT));
+  assert(CtrPollSet::FromSocEvents(0x20) == POLLERR);
+  assert(CtrPollSet::FromSocEvents(0x40) == POLLHUP);
+  assert(CtrPollSet::FromSocEvents(0x80) == POLLNVAL);
+  // A loopback peer abandoned a queued 64 KiB write. A second poll after
+  // reading the error still reported the hangup and readiness.
+  assert(CtrPollSet::FromSocEvents(0x69) ==
+         (POLLIN | POLLOUT | POLLERR | POLLHUP));
+  assert(CtrPollSet::FromSocEvents(0x49) == (POLLIN | POLLOUT | POLLHUP));
+  assert(CtrPollSet::FromSocEvents(0) == 0);
+}
+
 int main() {
+  SocEventsUseServiceBits();
   ReadableSocketReportsOnceUntilRearmed();
   InterruptWakesBlockedWaitInOneCycle();
   TimerFiresOnceAndIsNotRearmed();

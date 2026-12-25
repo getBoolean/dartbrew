@@ -36,7 +36,15 @@ final class PlatformException implements Exception {
   final String? message;
   final Object? details;
 
-  const PlatformException({required this.code, this.message, this.details});
+  /// Optional stack trace provided by the native method handler.
+  final String? stacktrace;
+
+  const PlatformException({
+    required this.code,
+    this.message,
+    this.details,
+    this.stacktrace,
+  });
 
   @override
   String toString() => 'PlatformException($code, $message, $details)';

@@ -13,10 +13,11 @@ namespace dart {
 void Assert::Fail(const char *, ...) const { _exit(77); }
 } // namespace dart
 static bool clock_failure = false;
-extern "C" int __wrap_clock_gettime(clockid_t, struct timespec *now) {
-  if (clock_failure)
+static time_t wall_seconds = 1234;
+extern "C" int __wrap_clock_gettime(clockid_t clock, struct timespec *now) {
+  if (clock_failure || clock != CLOCK_REALTIME)
     return -1;
-  now->tv_sec = 1234;
+  now->tv_sec = wall_seconds;
   now->tv_nsec = 567000000;
   return 0;
 }
@@ -33,6 +34,17 @@ int main() {
   CHECK(OS::GetCurrentTimeMillis() == 1234567);
   fixture_ticks = 11 * SYSCLOCK_ARM11 + SYSCLOCK_ARM11 / 2;
   CHECK(OS::GetCurrentMonotonicMicros() == 11500000);
+  // Wall clock adjustments must not move Stopwatch or its frequency.
+  CHECK(std::strcmp(OS::GetTimeZoneName(wall_seconds), "UTC") == 0);
+  CHECK(OS::GetTimeZoneOffsetInSeconds(wall_seconds) == 0);
+  CHECK(OS::GetCurrentMonotonicFrequency() == SYSCLOCK_ARM11);
+  wall_seconds -= 1200;
+  CHECK(OS::GetCurrentTimeMillis() == 34567);
+  CHECK(OS::GetCurrentMonotonicMicros() == 11500000);
+  fixture_ticks += SYSCLOCK_ARM11;
+  wall_seconds += 86400;
+  CHECK(OS::GetCurrentTimeMillis() == 86434567);
+  CHECK(OS::GetCurrentMonotonicMicros() == 12500000);
   fixture_ticks = INT64_MAX;
   CHECK(OS::GetCurrentMonotonicMicros() > 0);
   uint8_t bytes[16] = {};

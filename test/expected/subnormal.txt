@@ -2,3 +2,5 @@ add:2
 subtract:1
 multiply:2
 divide:1
+simd:ok
+rounded:ok

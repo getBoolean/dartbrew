@@ -69,6 +69,29 @@ final class _FakeDevice implements RunDevice {
   }
 }
 
+final class _FakeJournalingDevice implements JournalingDevice {
+  final Future<void> Function(int hostPort) onLaunch;
+  final Stream<List<int>> Function() onJournal;
+
+  _FakeJournalingDevice({required this.onLaunch, required this.onJournal});
+
+  @override
+  RunEnvironment get environment => RunEnvironment.azahar;
+
+  @override
+  bool acceptsPeer(InternetAddress address) => address.isLoopback;
+
+  @override
+  Future<void> launch(File app, RunIdentity identity, int hostPort) =>
+      onLaunch(hostPort);
+
+  @override
+  Stream<List<int>> journal() => onJournal();
+
+  @override
+  Future<void> dispose() async {}
+}
+
 /// Whether the host closes [socket] within [within].
 Future<bool> _closedByHost(Socket socket, Duration within) => socket
     .drain<void>()
@@ -542,4 +565,200 @@ void main() {
       expect(result.verdict.output, ['hello']);
     },
   );
+
+  group('journal failover', () {
+    final beginRecord = _record({
+      'event': 'begin',
+      'schema': 2,
+      'fixture': 'hello',
+      'mode': 'jit',
+      'compatibility': 'ctr-jit-1',
+      'artifact_sha256': 'a',
+      'build_id': 'b',
+      'environment': 'hardware',
+    });
+    final outputRecord = _record({'event': 'output', 'text': 'hello'});
+    final cleanupRecord = _record({
+      'event': 'assert',
+      'name': 'cleanup',
+      'status': 'pass',
+    });
+    final terminalRecord = _record({
+      'event': 'terminal',
+      'outcome': 'pass',
+      'assertions': 1,
+    });
+
+    test(
+      'continues from the journal after matching delivered prefix',
+      () async {
+        final listener = await ServerSocket.bind(
+          InternetAddress.loopbackIPv4,
+          0,
+        );
+        addTearDown(listener.close);
+        final outputs = <String>[];
+        final device = _FakeJournalingDevice(
+          onLaunch: (port) async {
+            final app = await Socket.connect(
+              InternetAddress.loopbackIPv4,
+              port,
+            );
+            app.write(beginRecord + outputRecord);
+            await app.flush();
+            await app.close();
+          },
+          onJournal: () => Stream.fromIterable([
+            utf8.encode(
+              'CTR_RUNTIME {"event":"output","run_id":"old","text":"stale"}\n'
+              '$beginRecord$outputRecord$cleanupRecord$terminalRecord',
+            ),
+          ]),
+        );
+
+        final result = await runOnDevice(
+          device: device,
+          app: File('unused.3dsx'),
+          identity: _identity,
+          listener: listener,
+          onOutput: outputs.add,
+          deadlines: const RunDeadlines(
+            connect: Duration(seconds: 5),
+            idle: Duration(seconds: 5),
+          ),
+        );
+
+        expect(result.verdict.outcome, Outcome.pass);
+        expect(result.verdict.cleanup, 'pass');
+        expect(outputs, ['hello']);
+      },
+    );
+
+    test('rejects journal failover when prefix digest mismatches', () async {
+      final listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(listener.close);
+      final outputs = <String>[];
+      final tampered = _record({'event': 'output', 'text': 'tampered'});
+      final device = _FakeJournalingDevice(
+        onLaunch: (port) async {
+          final app = await Socket.connect(InternetAddress.loopbackIPv4, port);
+          app.write(beginRecord + outputRecord);
+          await app.flush();
+          await app.close();
+        },
+        onJournal: () => Stream.fromIterable([
+          utf8.encode('$beginRecord$tampered$cleanupRecord$terminalRecord'),
+        ]),
+      );
+
+      final result = await runOnDevice(
+        device: device,
+        app: File('unused.3dsx'),
+        identity: _identity,
+        listener: listener,
+        onOutput: outputs.add,
+        deadlines: const RunDeadlines(
+          connect: Duration(seconds: 5),
+          idle: Duration(seconds: 5),
+        ),
+      );
+
+      expect(result.verdict.outcome, Outcome.incomplete);
+      expect(result.streamEnd, StreamEnd.closed);
+      expect(outputs, ['hello']);
+    });
+  });
+
+  group('begin authentication and fast fail', () {
+    test(
+      'non-begin record with matching run_id cannot hijack pending slot',
+      () async {
+        final listener = await ServerSocket.bind(
+          InternetAddress.loopbackIPv4,
+          0,
+        );
+        addTearDown(listener.close);
+        final device = _FakeDevice(
+          accepts: (_) => true,
+          onLaunch: (port) async {
+            final rogue = await Socket.connect(
+              InternetAddress.loopbackIPv4,
+              port,
+            );
+            rogue.write(_record({'event': 'output', 'text': 'spoofed'}));
+            await rogue.flush();
+            await Future<void>.delayed(const Duration(milliseconds: 50));
+
+            final app = await Socket.connect(
+              InternetAddress.loopbackIPv4,
+              port,
+            );
+            app.write(_passingRun());
+            await app.flush();
+            await app.close();
+            rogue.destroy();
+          },
+        );
+        final result = await runOnDevice(
+          device: device,
+          app: File('unused.3dsx'),
+          identity: _identity,
+          listener: listener,
+          deadlines: const RunDeadlines(
+            connect: Duration(seconds: 5),
+            idle: Duration(seconds: 5),
+          ),
+        );
+        expect(result.verdict.outcome, Outcome.pass);
+        expect(result.verdict.output, ['hello']);
+      },
+    );
+
+    test(
+      'fails fast when an accepted connection violates the protocol',
+      () async {
+        final listener = await ServerSocket.bind(
+          InternetAddress.loopbackIPv4,
+          0,
+        );
+        addTearDown(listener.close);
+        Socket? openApp;
+        addTearDown(() => openApp?.destroy());
+        final watch = Stopwatch()..start();
+        final device = _FakeDevice(
+          accepts: (_) => true,
+          onLaunch: (port) async {
+            openApp = await Socket.connect(InternetAddress.loopbackIPv4, port);
+            openApp!.write(
+              _record({
+                'event': 'begin',
+                'schema': 2,
+                'fixture': 'hello',
+                'mode': 'jit',
+                'compatibility': 'ctr-jit-1',
+                'artifact_sha256': 'a',
+                'build_id': 'b',
+                'environment': 'hardware',
+              }),
+            );
+            openApp!.write(_record({'event': 'bogus'}));
+            await openApp!.flush();
+          },
+        );
+        final result = await runOnDevice(
+          device: device,
+          app: File('unused.3dsx'),
+          identity: _identity,
+          listener: listener,
+          deadlines: const RunDeadlines(
+            connect: Duration(seconds: 5),
+            idle: Duration(seconds: 5),
+          ),
+        );
+        expect(result.verdict.outcome, Outcome.incomplete);
+        expect(result.verdict.reason, 'unknown event');
+        expect(watch.elapsed, lessThan(const Duration(seconds: 2)));
+      },
+    );
+  });
 }

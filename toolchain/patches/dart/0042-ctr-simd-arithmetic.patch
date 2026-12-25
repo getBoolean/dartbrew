@@ -1,0 +1,615 @@
+diff --git a/runtime/vm/ctr_double_helpers.h b/runtime/vm/ctr_double_helpers.h
+--- a/runtime/vm/ctr_double_helpers.h
++++ b/runtime/vm/ctr_double_helpers.h
+@@ -39,6 +39,15 @@
+ // Returns -1, 0 or 1 for ordered operands; 2 means unordered (a NaN).
+ extern "C" int CtrDoubleCompare(double left, double right);
+ 
++#if defined(__3DS__)
++float CtrFloatAdd(float a, float b);
++float CtrFloatSub(float a, float b);
++float CtrFloatMul(float a, float b);
++float CtrFloatDiv(float a, float b);
++float CtrNarrowDouble(double value);
++double CtrWidenFloat(float value);
++#endif
++
+ // Converts an eight-byte scratch slot in place; narrowing writes its low word.
+ extern "C" void CtrFloatConvert(uint32_t* words, intptr_t narrow);
+ 
+diff --git a/runtime/vm/ctr_double_helpers.cc b/runtime/vm/ctr_double_helpers.cc
+--- a/runtime/vm/ctr_double_helpers.cc
++++ b/runtime/vm/ctr_double_helpers.cc
+@@ -15,9 +15,20 @@
+ double __aeabi_dsub(double, double) __attribute__((pcs("aapcs")));
+ double __aeabi_dmul(double, double) __attribute__((pcs("aapcs")));
+ double __aeabi_ddiv(double, double) __attribute__((pcs("aapcs")));
++float __aeabi_fadd(float, float) __attribute__((pcs("aapcs")));
++float __aeabi_fsub(float, float) __attribute__((pcs("aapcs")));
++float __aeabi_fmul(float, float) __attribute__((pcs("aapcs")));
++float __aeabi_fdiv(float, float) __attribute__((pcs("aapcs")));
+ float __aeabi_d2f(double) __attribute__((pcs("aapcs")));
+ double __aeabi_f2d(float) __attribute__((pcs("aapcs")));
+ }
++
++float CtrFloatAdd(float a, float b) { return __aeabi_fadd(a, b); }
++float CtrFloatSub(float a, float b) { return __aeabi_fsub(a, b); }
++float CtrFloatMul(float a, float b) { return __aeabi_fmul(a, b); }
++float CtrFloatDiv(float a, float b) { return __aeabi_fdiv(a, b); }
++float CtrNarrowDouble(double value) { return __aeabi_d2f(value); }
++double CtrWidenFloat(float value) { return __aeabi_f2d(value); }
+ 
+ extern "C" double CtrDoubleAdd(double left, double right) {
+   return __aeabi_dadd(left, right);
+@@ -58,7 +69,7 @@
+     double value;
+     __builtin_memcpy(&value, words, sizeof(value));
+ #if defined(__3DS__)
+-    const float result = __aeabi_d2f(value);
++    const float result = CtrNarrowDouble(value);
+ #else
+     const float result = static_cast<float>(value);
+ #endif
+@@ -67,7 +78,7 @@
+     float value;
+     __builtin_memcpy(&value, words, sizeof(value));
+ #if defined(__3DS__)
+-    const double result = __aeabi_f2d(value);
++    const double result = CtrWidenFloat(value);
+ #else
+     const double result = static_cast<double>(value);
+ #endif
+diff --git a/runtime/lib/typed_data.cc b/runtime/lib/typed_data.cc
+--- a/runtime/lib/typed_data.cc
++++ b/runtime/lib/typed_data.cc
+@@ -10,6 +10,10 @@
+ #include "vm/native_entry.h"
+ #include "vm/object.h"
+ #include "vm/object_store.h"
++
++#if defined(DART_HOST_OS_CTR)
++#include "vm/ctr_double_helpers.h"
++#endif
+ 
+ namespace dart {
+ 
+@@ -186,7 +190,24 @@
+   TYPED_DATA_GETTER(Get##type_name, object, ctor)                              \
+   TYPED_DATA_SETTER(Set##type_name, object, get_object_value, access_type)
+ 
++#if defined(DART_HOST_OS_CTR)
++// Non-intrinsified typed-data accesses must preserve subnormals too.
++DEFINE_NATIVE_ENTRY(TypedData_GetFloat32, 0, 2) {
++  GET_NON_NULL_NATIVE_ARGUMENT(TypedDataBase, array, arguments->NativeArgAt(0));
++  GET_NON_NULL_NATIVE_ARGUMENT(Smi, offset, arguments->NativeArgAt(1));
++  return Double::New(CtrWidenFloat(array.GetFloat32(offset.Value())));
++}
++
++DEFINE_NATIVE_ENTRY(TypedData_SetFloat32, 0, 3) {
++  GET_NON_NULL_NATIVE_ARGUMENT(TypedDataBase, array, arguments->NativeArgAt(0));
++  GET_NON_NULL_NATIVE_ARGUMENT(Smi, offset, arguments->NativeArgAt(1));
++  GET_NON_NULL_NATIVE_ARGUMENT(Double, value, arguments->NativeArgAt(2));
++  array.SetFloat32(offset.Value(), CtrNarrowDouble(value.value()));
++  return Object::null();
++}
++#else
+ TYPED_DATA_NATIVES(Float32, Double, New, value, float)
++#endif
+ TYPED_DATA_NATIVES(Float64, Double, New, value, double)
+ TYPED_DATA_NATIVES(Float32x4, Float32x4, New, value, simd128_value_t)
+ TYPED_DATA_NATIVES(Int32x4, Int32x4, New, value, simd128_value_t)
+diff --git a/runtime/lib/simd128.cc b/runtime/lib/simd128.cc
+--- a/runtime/lib/simd128.cc
++++ b/runtime/lib/simd128.cc
+@@ -9,37 +9,81 @@
+ #include "vm/object.h"
+ #include "vm/symbols.h"
+ 
++#if defined(DART_HOST_OS_CTR)
++#include "vm/ctr_double_helpers.h"
++#endif
++
+ namespace dart {
++
++// The ARM11 VFP runs in flush-to-zero mode. Lane conversion, arithmetic and
++// comparison must take the same software path as scalar operations.
++#if defined(DART_HOST_OS_CTR)
++static float NarrowLane(double x) { return CtrNarrowDouble(x); }
++static double WidenLane(float x) { return CtrWidenFloat(x); }
++static float LaneAdd(float a, float b) { return CtrFloatAdd(a, b); }
++static double LaneAdd(double a, double b) { return CtrDoubleAdd(a, b); }
++static float LaneSub(float a, float b) { return CtrFloatSub(a, b); }
++static double LaneSub(double a, double b) { return CtrDoubleSub(a, b); }
++static float LaneMul(float a, float b) { return CtrFloatMul(a, b); }
++static double LaneMul(double a, double b) { return CtrDoubleMul(a, b); }
++static float LaneDiv(float a, float b) { return CtrFloatDiv(a, b); }
++static double LaneDiv(double a, double b) { return CtrDoubleDiv(a, b); }
++static float LaneSqrt(float a) { return NarrowLane(CtrDoubleSqrt(WidenLane(a))); }
++static double LaneSqrt(double a) { return CtrDoubleSqrt(a); }
++static int LaneCompare(float a, float b) {
++  return CtrDoubleCompare(WidenLane(a), WidenLane(b));
++}
++static int LaneCompare(double a, double b) { return CtrDoubleCompare(a, b); }
++#else
++static float NarrowLane(double x) { return static_cast<float>(x); }
++static double WidenLane(float x) { return static_cast<double>(x); }
++template <typename T>
++static T LaneAdd(T a, T b) { return a + b; }
++template <typename T>
++static T LaneSub(T a, T b) { return a - b; }
++template <typename T>
++static T LaneMul(T a, T b) { return a * b; }
++template <typename T>
++static T LaneDiv(T a, T b) { return Utils::DivideAllowZero(a, b); }
++static float LaneSqrt(float a) { return sqrtf(a); }
++static double LaneSqrt(double a) { return sqrt(a); }
++template <typename T>
++static int LaneCompare(T a, T b) {
++  if (a < b) return -1;
++  if (a > b) return 1;
++  return a == b ? 0 : 2;  // 2 denotes unordered.
++}
++#endif
+ 
+ static float IeeeMinF(float a, float b) {
+   if (isnan(a)) return a;
+   if (isnan(b)) return b;
+   float ab = bit_cast<float>(bit_cast<uint32_t>(a) | bit_cast<uint32_t>(b));
+-  if (ab == 0.0f) return ab;
+-  return a < b ? a : b;
++  if (LaneCompare(ab, 0.0f) == 0) return ab;
++  return LaneCompare(a, b) == -1 ? a : b;
+ }
+ static float IeeeMaxF(float a, float b) {
+   if (isnan(a)) return a;
+   if (isnan(b)) return b;
+-  if (a == 0.0f && b == 0.0f) {
++  if (LaneCompare(a, 0.0f) == 0 && LaneCompare(b, 0.0f) == 0) {
+     return bit_cast<float>(bit_cast<uint32_t>(a) & bit_cast<uint32_t>(b));
+   }
+-  return a > b ? a : b;
++  return LaneCompare(a, b) == 1 ? a : b;
+ }
+ static double IeeeMinD(double a, double b) {
+   if (isnan(a)) return a;
+   if (isnan(b)) return b;
+   double ab = bit_cast<double>(bit_cast<uint64_t>(a) | bit_cast<uint64_t>(b));
+-  if (ab == 0.0) return ab;
+-  return a < b ? a : b;
++  if (LaneCompare(ab, 0.0) == 0) return ab;
++  return LaneCompare(a, b) == -1 ? a : b;
+ }
+ static double IeeeMaxD(double a, double b) {
+   if (isnan(a)) return a;
+   if (isnan(b)) return b;
+-  if (a == 0.0 && b == 0.0) {
++  if (LaneCompare(a, 0.0) == 0 && LaneCompare(b, 0.0) == 0) {
+     return bit_cast<double>(bit_cast<uint64_t>(a) & bit_cast<uint64_t>(b));
+   }
+-  return a > b ? a : b;
++  return LaneCompare(a, b) == 1 ? a : b;
+ }
+ 
+ static void ThrowMaskRangeException(int64_t m) {
+@@ -54,16 +98,16 @@
+   GET_NON_NULL_NATIVE_ARGUMENT(Double, y, arguments->NativeArgAt(1));
+   GET_NON_NULL_NATIVE_ARGUMENT(Double, z, arguments->NativeArgAt(2));
+   GET_NON_NULL_NATIVE_ARGUMENT(Double, w, arguments->NativeArgAt(3));
+-  float _x = static_cast<float>(x.value());
+-  float _y = static_cast<float>(y.value());
+-  float _z = static_cast<float>(z.value());
+-  float _w = static_cast<float>(w.value());
++  float _x = NarrowLane(x.value());
++  float _y = NarrowLane(y.value());
++  float _z = NarrowLane(z.value());
++  float _w = NarrowLane(w.value());
+   return Float32x4::New(_x, _y, _z, _w);
+ }
+ 
+ DEFINE_NATIVE_ENTRY(Float32x4_splat, 0, 1) {
+   GET_NON_NULL_NATIVE_ARGUMENT(Double, v, arguments->NativeArgAt(0));
+-  float _v = v.value();
++  float _v = NarrowLane(v.value());
+   return Float32x4::New(_v, _v, _v, _v);
+ }
+ 
+@@ -78,18 +122,18 @@
+ 
+ DEFINE_NATIVE_ENTRY(Float32x4_fromFloat64x2, 0, 1) {
+   GET_NON_NULL_NATIVE_ARGUMENT(Float64x2, v, arguments->NativeArgAt(0));
+-  float _x = static_cast<float>(v.x());
+-  float _y = static_cast<float>(v.y());
++  float _x = NarrowLane(v.x());
++  float _y = NarrowLane(v.y());
+   return Float32x4::New(_x, _y, 0.0f, 0.0f);
+ }
+ 
+ DEFINE_NATIVE_ENTRY(Float32x4_add, 0, 2) {
+   GET_NON_NULL_NATIVE_ARGUMENT(Float32x4, self, arguments->NativeArgAt(0));
+   GET_NON_NULL_NATIVE_ARGUMENT(Float32x4, other, arguments->NativeArgAt(1));
+-  float _x = self.x() + other.x();
+-  float _y = self.y() + other.y();
+-  float _z = self.z() + other.z();
+-  float _w = self.w() + other.w();
++  float _x = LaneAdd(self.x(), other.x());
++  float _y = LaneAdd(self.y(), other.y());
++  float _z = LaneAdd(self.z(), other.z());
++  float _w = LaneAdd(self.w(), other.w());
+   return Float32x4::New(_x, _y, _z, _w);
+ }
+ 
+@@ -105,101 +149,101 @@
+ DEFINE_NATIVE_ENTRY(Float32x4_sub, 0, 2) {
+   GET_NON_NULL_NATIVE_ARGUMENT(Float32x4, self, arguments->NativeArgAt(0));
+   GET_NON_NULL_NATIVE_ARGUMENT(Float32x4, other, arguments->NativeArgAt(1));
+-  float _x = self.x() - other.x();
+-  float _y = self.y() - other.y();
+-  float _z = self.z() - other.z();
+-  float _w = self.w() - other.w();
++  float _x = LaneSub(self.x(), other.x());
++  float _y = LaneSub(self.y(), other.y());
++  float _z = LaneSub(self.z(), other.z());
++  float _w = LaneSub(self.w(), other.w());
+   return Float32x4::New(_x, _y, _z, _w);
+ }
+ 
+ DEFINE_NATIVE_ENTRY(Float32x4_mul, 0, 2) {
+   GET_NON_NULL_NATIVE_ARGUMENT(Float32x4, self, arguments->NativeArgAt(0));
+   GET_NON_NULL_NATIVE_ARGUMENT(Float32x4, other, arguments->NativeArgAt(1));
+-  float _x = self.x() * other.x();
+-  float _y = self.y() * other.y();
+-  float _z = self.z() * other.z();
+-  float _w = self.w() * other.w();
++  float _x = LaneMul(self.x(), other.x());
++  float _y = LaneMul(self.y(), other.y());
++  float _z = LaneMul(self.z(), other.z());
++  float _w = LaneMul(self.w(), other.w());
+   return Float32x4::New(_x, _y, _z, _w);
+ }
+ 
+ DEFINE_NATIVE_ENTRY(Float32x4_div, 0, 2) {
+   GET_NON_NULL_NATIVE_ARGUMENT(Float32x4, self, arguments->NativeArgAt(0));
+   GET_NON_NULL_NATIVE_ARGUMENT(Float32x4, other, arguments->NativeArgAt(1));
+-  float _x = Utils::DivideAllowZero(self.x(), other.x());
+-  float _y = Utils::DivideAllowZero(self.y(), other.y());
+-  float _z = Utils::DivideAllowZero(self.z(), other.z());
+-  float _w = Utils::DivideAllowZero(self.w(), other.w());
++  float _x = LaneDiv(self.x(), other.x());
++  float _y = LaneDiv(self.y(), other.y());
++  float _z = LaneDiv(self.z(), other.z());
++  float _w = LaneDiv(self.w(), other.w());
+   return Float32x4::New(_x, _y, _z, _w);
+ }
+ 
+ DEFINE_NATIVE_ENTRY(Float32x4_cmplt, 0, 2) {
+   GET_NON_NULL_NATIVE_ARGUMENT(Float32x4, a, arguments->NativeArgAt(0));
+   GET_NON_NULL_NATIVE_ARGUMENT(Float32x4, b, arguments->NativeArgAt(1));
+-  uint32_t _x = a.x() < b.x() ? 0xFFFFFFFF : 0x0;
+-  uint32_t _y = a.y() < b.y() ? 0xFFFFFFFF : 0x0;
+-  uint32_t _z = a.z() < b.z() ? 0xFFFFFFFF : 0x0;
+-  uint32_t _w = a.w() < b.w() ? 0xFFFFFFFF : 0x0;
++  uint32_t _x = LaneCompare(a.x(), b.x()) == -1 ? 0xFFFFFFFF : 0x0;
++  uint32_t _y = LaneCompare(a.y(), b.y()) == -1 ? 0xFFFFFFFF : 0x0;
++  uint32_t _z = LaneCompare(a.z(), b.z()) == -1 ? 0xFFFFFFFF : 0x0;
++  uint32_t _w = LaneCompare(a.w(), b.w()) == -1 ? 0xFFFFFFFF : 0x0;
+   return Int32x4::New(_x, _y, _z, _w);
+ }
+ 
+ DEFINE_NATIVE_ENTRY(Float32x4_cmplte, 0, 2) {
+   GET_NON_NULL_NATIVE_ARGUMENT(Float32x4, a, arguments->NativeArgAt(0));
+   GET_NON_NULL_NATIVE_ARGUMENT(Float32x4, b, arguments->NativeArgAt(1));
+-  uint32_t _x = a.x() <= b.x() ? 0xFFFFFFFF : 0x0;
+-  uint32_t _y = a.y() <= b.y() ? 0xFFFFFFFF : 0x0;
+-  uint32_t _z = a.z() <= b.z() ? 0xFFFFFFFF : 0x0;
+-  uint32_t _w = a.w() <= b.w() ? 0xFFFFFFFF : 0x0;
++  uint32_t _x = LaneCompare(a.x(), b.x()) <= 0 ? 0xFFFFFFFF : 0x0;
++  uint32_t _y = LaneCompare(a.y(), b.y()) <= 0 ? 0xFFFFFFFF : 0x0;
++  uint32_t _z = LaneCompare(a.z(), b.z()) <= 0 ? 0xFFFFFFFF : 0x0;
++  uint32_t _w = LaneCompare(a.w(), b.w()) <= 0 ? 0xFFFFFFFF : 0x0;
+   return Int32x4::New(_x, _y, _z, _w);
+ }
+ 
+ DEFINE_NATIVE_ENTRY(Float32x4_cmpgt, 0, 2) {
+   GET_NON_NULL_NATIVE_ARGUMENT(Float32x4, a, arguments->NativeArgAt(0));
+   GET_NON_NULL_NATIVE_ARGUMENT(Float32x4, b, arguments->NativeArgAt(1));
+-  uint32_t _x = a.x() > b.x() ? 0xFFFFFFFF : 0x0;
+-  uint32_t _y = a.y() > b.y() ? 0xFFFFFFFF : 0x0;
+-  uint32_t _z = a.z() > b.z() ? 0xFFFFFFFF : 0x0;
+-  uint32_t _w = a.w() > b.w() ? 0xFFFFFFFF : 0x0;
++  uint32_t _x = LaneCompare(a.x(), b.x()) == 1 ? 0xFFFFFFFF : 0x0;
++  uint32_t _y = LaneCompare(a.y(), b.y()) == 1 ? 0xFFFFFFFF : 0x0;
++  uint32_t _z = LaneCompare(a.z(), b.z()) == 1 ? 0xFFFFFFFF : 0x0;
++  uint32_t _w = LaneCompare(a.w(), b.w()) == 1 ? 0xFFFFFFFF : 0x0;
+   return Int32x4::New(_x, _y, _z, _w);
+ }
+ 
+ DEFINE_NATIVE_ENTRY(Float32x4_cmpgte, 0, 2) {
+   GET_NON_NULL_NATIVE_ARGUMENT(Float32x4, a, arguments->NativeArgAt(0));
+   GET_NON_NULL_NATIVE_ARGUMENT(Float32x4, b, arguments->NativeArgAt(1));
+-  uint32_t _x = a.x() >= b.x() ? 0xFFFFFFFF : 0x0;
+-  uint32_t _y = a.y() >= b.y() ? 0xFFFFFFFF : 0x0;
+-  uint32_t _z = a.z() >= b.z() ? 0xFFFFFFFF : 0x0;
+-  uint32_t _w = a.w() >= b.w() ? 0xFFFFFFFF : 0x0;
++  uint32_t _x = LaneCompare(b.x(), a.x()) <= 0 ? 0xFFFFFFFF : 0x0;
++  uint32_t _y = LaneCompare(b.y(), a.y()) <= 0 ? 0xFFFFFFFF : 0x0;
++  uint32_t _z = LaneCompare(b.z(), a.z()) <= 0 ? 0xFFFFFFFF : 0x0;
++  uint32_t _w = LaneCompare(b.w(), a.w()) <= 0 ? 0xFFFFFFFF : 0x0;
+   return Int32x4::New(_x, _y, _z, _w);
+ }
+ 
+ DEFINE_NATIVE_ENTRY(Float32x4_cmpequal, 0, 2) {
+   GET_NON_NULL_NATIVE_ARGUMENT(Float32x4, a, arguments->NativeArgAt(0));
+   GET_NON_NULL_NATIVE_ARGUMENT(Float32x4, b, arguments->NativeArgAt(1));
+-  uint32_t _x = a.x() == b.x() ? 0xFFFFFFFF : 0x0;
+-  uint32_t _y = a.y() == b.y() ? 0xFFFFFFFF : 0x0;
+-  uint32_t _z = a.z() == b.z() ? 0xFFFFFFFF : 0x0;
+-  uint32_t _w = a.w() == b.w() ? 0xFFFFFFFF : 0x0;
++  uint32_t _x = LaneCompare(a.x(), b.x()) == 0 ? 0xFFFFFFFF : 0x0;
++  uint32_t _y = LaneCompare(a.y(), b.y()) == 0 ? 0xFFFFFFFF : 0x0;
++  uint32_t _z = LaneCompare(a.z(), b.z()) == 0 ? 0xFFFFFFFF : 0x0;
++  uint32_t _w = LaneCompare(a.w(), b.w()) == 0 ? 0xFFFFFFFF : 0x0;
+   return Int32x4::New(_x, _y, _z, _w);
+ }
+ 
+ DEFINE_NATIVE_ENTRY(Float32x4_cmpnequal, 0, 2) {
+   GET_NON_NULL_NATIVE_ARGUMENT(Float32x4, a, arguments->NativeArgAt(0));
+   GET_NON_NULL_NATIVE_ARGUMENT(Float32x4, b, arguments->NativeArgAt(1));
+-  uint32_t _x = a.x() != b.x() ? 0xFFFFFFFF : 0x0;
+-  uint32_t _y = a.y() != b.y() ? 0xFFFFFFFF : 0x0;
+-  uint32_t _z = a.z() != b.z() ? 0xFFFFFFFF : 0x0;
+-  uint32_t _w = a.w() != b.w() ? 0xFFFFFFFF : 0x0;
++  uint32_t _x = LaneCompare(a.x(), b.x()) != 0 ? 0xFFFFFFFF : 0x0;
++  uint32_t _y = LaneCompare(a.y(), b.y()) != 0 ? 0xFFFFFFFF : 0x0;
++  uint32_t _z = LaneCompare(a.z(), b.z()) != 0 ? 0xFFFFFFFF : 0x0;
++  uint32_t _w = LaneCompare(a.w(), b.w()) != 0 ? 0xFFFFFFFF : 0x0;
+   return Int32x4::New(_x, _y, _z, _w);
+ }
+ 
+ DEFINE_NATIVE_ENTRY(Float32x4_scale, 0, 2) {
+   GET_NON_NULL_NATIVE_ARGUMENT(Float32x4, self, arguments->NativeArgAt(0));
+   GET_NON_NULL_NATIVE_ARGUMENT(Double, scale, arguments->NativeArgAt(1));
+-  float _s = static_cast<float>(scale.value());
+-  float _x = self.x() * _s;
+-  float _y = self.y() * _s;
+-  float _z = self.z() * _s;
+-  float _w = self.w() * _s;
++  float _s = NarrowLane(scale.value());
++  float _x = LaneMul(self.x(), _s);
++  float _y = LaneMul(self.y(), _s);
++  float _z = LaneMul(self.z(), _s);
++  float _w = LaneMul(self.w(), _s);
+   return Float32x4::New(_x, _y, _z, _w);
+ }
+ 
+@@ -214,22 +258,22 @@
+ 
+ #if defined(TARGET_ARCH_ARM64) || defined(TARGET_ARCH_ARM)
+ static float vminf(float f1, float f2) {
+-  if (f1 == f2) {
++  if (LaneCompare(f1, f2) == 0) {
+     // take care of (-0.0) < 0.0, (they are equal according to minss)
+     auto result = signbit(f1) ? f1 : f2;
+     return result;
+   }
+-  auto result = f1 > f2 ? f2 : f1;
++  auto result = LaneCompare(f1, f2) == 1 ? f2 : f1;
+   return result;
+ }
+ 
+ static float vmaxf(float f1, float f2) {
+-  if (f1 == f2) {
++  if (LaneCompare(f1, f2) == 0) {
+     // take care of (-0.0) < 0.0, (they are equal according to minss)
+     auto result = signbit(f1) ? f2 : f1;
+     return result;
+   }
+-  auto result = f1 < f2 ? f2 : f1;
++  auto result = LaneCompare(f1, f2) == -1 ? f2 : f1;
+   return result;
+ }
+ #endif
+@@ -281,25 +325,25 @@
+ 
+ DEFINE_NATIVE_ENTRY(Float32x4_getX, 0, 1) {
+   GET_NON_NULL_NATIVE_ARGUMENT(Float32x4, self, arguments->NativeArgAt(0));
+-  double value = static_cast<double>(self.x());
++  double value = WidenLane(self.x());
+   return Double::New(value);
+ }
+ 
+ DEFINE_NATIVE_ENTRY(Float32x4_getY, 0, 1) {
+   GET_NON_NULL_NATIVE_ARGUMENT(Float32x4, self, arguments->NativeArgAt(0));
+-  double value = static_cast<double>(self.y());
++  double value = WidenLane(self.y());
+   return Double::New(value);
+ }
+ 
+ DEFINE_NATIVE_ENTRY(Float32x4_getZ, 0, 1) {
+   GET_NON_NULL_NATIVE_ARGUMENT(Float32x4, self, arguments->NativeArgAt(0));
+-  double value = static_cast<double>(self.z());
++  double value = WidenLane(self.z());
+   return Double::New(value);
+ }
+ 
+ DEFINE_NATIVE_ENTRY(Float32x4_getW, 0, 1) {
+   GET_NON_NULL_NATIVE_ARGUMENT(Float32x4, self, arguments->NativeArgAt(0));
+-  double value = static_cast<double>(self.w());
++  double value = WidenLane(self.w());
+   return Double::New(value);
+ }
+ 
+@@ -344,7 +388,7 @@
+ DEFINE_NATIVE_ENTRY(Float32x4_setX, 0, 2) {
+   GET_NON_NULL_NATIVE_ARGUMENT(Float32x4, self, arguments->NativeArgAt(0));
+   GET_NON_NULL_NATIVE_ARGUMENT(Double, x, arguments->NativeArgAt(1));
+-  float _x = static_cast<float>(x.value());
++  float _x = NarrowLane(x.value());
+   float _y = self.y();
+   float _z = self.z();
+   float _w = self.w();
+@@ -355,7 +399,7 @@
+   GET_NON_NULL_NATIVE_ARGUMENT(Float32x4, self, arguments->NativeArgAt(0));
+   GET_NON_NULL_NATIVE_ARGUMENT(Double, y, arguments->NativeArgAt(1));
+   float _x = self.x();
+-  float _y = static_cast<float>(y.value());
++  float _y = NarrowLane(y.value());
+   float _z = self.z();
+   float _w = self.w();
+   return Float32x4::New(_x, _y, _z, _w);
+@@ -366,7 +410,7 @@
+   GET_NON_NULL_NATIVE_ARGUMENT(Double, z, arguments->NativeArgAt(1));
+   float _x = self.x();
+   float _y = self.y();
+-  float _z = static_cast<float>(z.value());
++  float _z = NarrowLane(z.value());
+   float _w = self.w();
+   return Float32x4::New(_x, _y, _z, _w);
+ }
+@@ -377,7 +421,7 @@
+   float _x = self.x();
+   float _y = self.y();
+   float _z = self.z();
+-  float _w = static_cast<float>(w.value());
++  float _w = NarrowLane(w.value());
+   return Float32x4::New(_x, _y, _z, _w);
+ }
+ 
+@@ -403,28 +447,28 @@
+ 
+ DEFINE_NATIVE_ENTRY(Float32x4_sqrt, 0, 1) {
+   GET_NON_NULL_NATIVE_ARGUMENT(Float32x4, self, arguments->NativeArgAt(0));
+-  float _x = sqrtf(self.x());
+-  float _y = sqrtf(self.y());
+-  float _z = sqrtf(self.z());
+-  float _w = sqrtf(self.w());
++  float _x = LaneSqrt(self.x());
++  float _y = LaneSqrt(self.y());
++  float _z = LaneSqrt(self.z());
++  float _w = LaneSqrt(self.w());
+   return Float32x4::New(_x, _y, _z, _w);
+ }
+ 
+ DEFINE_NATIVE_ENTRY(Float32x4_reciprocal, 0, 1) {
+   GET_NON_NULL_NATIVE_ARGUMENT(Float32x4, self, arguments->NativeArgAt(0));
+-  float _x = Utils::DivideAllowZero(1.0f, self.x());
+-  float _y = Utils::DivideAllowZero(1.0f, self.y());
+-  float _z = Utils::DivideAllowZero(1.0f, self.z());
+-  float _w = Utils::DivideAllowZero(1.0f, self.w());
++  float _x = LaneDiv(1.0f, self.x());
++  float _y = LaneDiv(1.0f, self.y());
++  float _z = LaneDiv(1.0f, self.z());
++  float _w = LaneDiv(1.0f, self.w());
+   return Float32x4::New(_x, _y, _z, _w);
+ }
+ 
+ DEFINE_NATIVE_ENTRY(Float32x4_reciprocalSqrt, 0, 1) {
+   GET_NON_NULL_NATIVE_ARGUMENT(Float32x4, self, arguments->NativeArgAt(0));
+-  float _x = sqrtf(Utils::DivideAllowZero(1.0f, self.x()));
+-  float _y = sqrtf(Utils::DivideAllowZero(1.0f, self.y()));
+-  float _z = sqrtf(Utils::DivideAllowZero(1.0f, self.z()));
+-  float _w = sqrtf(Utils::DivideAllowZero(1.0f, self.w()));
++  float _x = LaneSqrt(LaneDiv(1.0f, self.x()));
++  float _y = LaneSqrt(LaneDiv(1.0f, self.y()));
++  float _z = LaneSqrt(LaneDiv(1.0f, self.z()));
++  float _w = LaneSqrt(LaneDiv(1.0f, self.w()));
+   return Float32x4::New(_x, _y, _z, _w);
+ }
+ 
+@@ -520,16 +564,16 @@
+ 
+ DEFINE_NATIVE_ENTRY(Float64x2_fromFloat32x4, 0, 1) {
+   GET_NON_NULL_NATIVE_ARGUMENT(Float32x4, v, arguments->NativeArgAt(0));
+-  double _x = v.x();
+-  double _y = v.y();
++  double _x = WidenLane(v.x());
++  double _y = WidenLane(v.y());
+   return Float64x2::New(_x, _y);
+ }
+ 
+ DEFINE_NATIVE_ENTRY(Float64x2_add, 0, 2) {
+   GET_NON_NULL_NATIVE_ARGUMENT(Float64x2, self, arguments->NativeArgAt(0));
+   GET_NON_NULL_NATIVE_ARGUMENT(Float64x2, other, arguments->NativeArgAt(1));
+-  double _x = self.x() + other.x();
+-  double _y = self.y() + other.y();
++  double _x = LaneAdd(self.x(), other.x());
++  double _y = LaneAdd(self.y(), other.y());
+   return Float64x2::New(_x, _y);
+ }
+ 
+@@ -543,24 +587,24 @@
+ DEFINE_NATIVE_ENTRY(Float64x2_sub, 0, 2) {
+   GET_NON_NULL_NATIVE_ARGUMENT(Float64x2, self, arguments->NativeArgAt(0));
+   GET_NON_NULL_NATIVE_ARGUMENT(Float64x2, other, arguments->NativeArgAt(1));
+-  double _x = self.x() - other.x();
+-  double _y = self.y() - other.y();
++  double _x = LaneSub(self.x(), other.x());
++  double _y = LaneSub(self.y(), other.y());
+   return Float64x2::New(_x, _y);
+ }
+ 
+ DEFINE_NATIVE_ENTRY(Float64x2_mul, 0, 2) {
+   GET_NON_NULL_NATIVE_ARGUMENT(Float64x2, self, arguments->NativeArgAt(0));
+   GET_NON_NULL_NATIVE_ARGUMENT(Float64x2, other, arguments->NativeArgAt(1));
+-  double _x = self.x() * other.x();
+-  double _y = self.y() * other.y();
++  double _x = LaneMul(self.x(), other.x());
++  double _y = LaneMul(self.y(), other.y());
+   return Float64x2::New(_x, _y);
+ }
+ 
+ DEFINE_NATIVE_ENTRY(Float64x2_div, 0, 2) {
+   GET_NON_NULL_NATIVE_ARGUMENT(Float64x2, self, arguments->NativeArgAt(0));
+   GET_NON_NULL_NATIVE_ARGUMENT(Float64x2, other, arguments->NativeArgAt(1));
+-  double _x = Utils::DivideAllowZero(self.x(), other.x());
+-  double _y = Utils::DivideAllowZero(self.y(), other.y());
++  double _x = LaneDiv(self.x(), other.x());
++  double _y = LaneDiv(self.y(), other.y());
+   return Float64x2::New(_x, _y);
+ }
+ 
+@@ -568,8 +612,8 @@
+   GET_NON_NULL_NATIVE_ARGUMENT(Float64x2, self, arguments->NativeArgAt(0));
+   GET_NON_NULL_NATIVE_ARGUMENT(Double, scale, arguments->NativeArgAt(1));
+   double _s = scale.value();
+-  double _x = self.x() * _s;
+-  double _y = self.y() * _s;
++  double _x = LaneMul(self.x(), _s);
++  double _y = LaneMul(self.y(), _s);
+   return Float64x2::New(_x, _y);
+ }
+ 
+@@ -582,19 +626,19 @@
+ 
+ #if defined(TARGET_ARCH_ARM64) || defined(TARGET_ARCH_ARM)
+ static double vmind(double f1, double f2) {
+-  if (f1 == f2) {
++  if (LaneCompare(f1, f2) == 0) {
+     // take care of (-0.0) < 0.0, (they are equal according to minss)
+     return signbit(f1) ? f1 : f2;
+   }
+-  return f1 > f2 ? f2 : f1;
++  return LaneCompare(f1, f2) == 1 ? f2 : f1;
+ }
+ 
+ static double vmaxd(double f1, double f2) {
+-  if (f1 == f2) {
++  if (LaneCompare(f1, f2) == 0) {
+     // take care of (-0.0) < 0.0, (they are equal according to minss)
+     return signbit(f1) ? f2 : f1;
+   }
+-  return f1 < f2 ? f2 : f1;
++  return LaneCompare(f1, f2) == -1 ? f2 : f1;
+ }
+ #endif
+ 
+@@ -682,8 +726,8 @@
+ 
+ DEFINE_NATIVE_ENTRY(Float64x2_sqrt, 0, 1) {
+   GET_NON_NULL_NATIVE_ARGUMENT(Float64x2, self, arguments->NativeArgAt(0));
+-  double _x = sqrt(self.x());
+-  double _y = sqrt(self.y());
++  double _x = LaneSqrt(self.x());
++  double _y = LaneSqrt(self.y());
+   return Float64x2::New(_x, _y);
+ }
+ 

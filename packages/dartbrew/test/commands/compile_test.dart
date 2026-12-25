@@ -24,12 +24,15 @@ class _Project {
 }
 
 _Project _project({String? pubspec}) {
-  final owner = Directory.systemTemp.createTempSync('dartbrew-compile-');
-  addTearDown(() => owner.deleteSync(recursive: true));
   // The CLI resolves symlinks in the project path (macOS's TMPDIR is
   // /var/folders/..., a symlink to /private/var/...), so expectations must too.
-  final root = Directory(p.join(owner.resolveSymbolicLinksSync(), 'project'))
-    ..createSync();
+  final owner = Directory(
+    Directory.systemTemp
+        .createTempSync('dartbrew-compile-')
+        .resolveSymbolicLinksSync(),
+  );
+  addTearDown(() => owner.deleteSync(recursive: true));
+  final root = Directory(p.join(owner.path, 'project'))..createSync();
   if (pubspec != null) {
     File(p.join(root.path, 'pubspec.yaml')).writeAsStringSync(pubspec);
   }
@@ -969,6 +972,88 @@ void main() {
     });
   });
 
+  group('compile kernel', () {
+    test('builds a child before its parent asset exists', () async {
+      final sdk = ctrBuildSdk();
+      final project = _project(
+        pubspec: 'name: parent\ndartbrew:\n  assets:\n    - data/child.dill\n',
+      );
+      final file = File(p.join(project.root, 'data', 'child.dill'));
+      final message = await _compile(sdk, [
+        'kernel',
+        '--offline',
+        '-Dflag=a=b',
+        '--enable-asserts',
+        '-o',
+        file.path,
+        project.entry,
+      ]);
+      expect(message, contains('Built ${file.path}'));
+      expect(file.readAsStringSync(), 'kernel bytes');
+      expect(file.parent.listSync().map((e) => e.path), [file.path]);
+      expect(
+        File(
+          p.join(project.root, '.dart_tool', 'package_config.json'),
+        ).existsSync(),
+        isTrue,
+      );
+    });
+
+    test('only replaces an existing kernel on explicit request', () async {
+      final sdk = ctrBuildSdk();
+      final project = _project();
+      final output = File('${project.output}.dill')..writeAsStringSync('safe');
+      final args = ['kernel', '-o', output.path, project.entry];
+      await expectLater(
+        _compile(sdk, ['--force', ...args]),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(output.readAsStringSync(), 'safe');
+      output.writeAsBytesSync([0x90, 0xab, 0xcd, 0xef, 0]);
+      await expectLater(
+        _compile(sdk, args),
+        throwsA(isA<FileSystemException>()),
+      );
+      await _compile(sdk, ['--force', ...args]);
+      expect(output.readAsStringSync(), 'kernel bytes');
+    });
+
+    test('rejects incompatible settings and protected output paths', () async {
+      final sdk = ctrBuildSdk();
+      final project = _project();
+      for (final options in [
+        ['--mode=aot'],
+        ['--vm-option=--deterministic'],
+        ['--fixture=other'],
+      ]) {
+        await expectLater(
+          _compile(sdk, [
+            'kernel',
+            ...options,
+            '-o',
+            '${project.output}.dill',
+            project.entry,
+          ]),
+          throwsA(isA<UsageException>()),
+        );
+      }
+      await expectLater(
+        _compile(sdk, ['kernel', '-o', project.entry, project.entry]),
+        throwsA(isA<UsageException>()),
+      );
+      await expectLater(
+        _compile(sdk, [
+          'kernel',
+          '-o',
+          p.join(sdk.root.path, 'x.dill'),
+          project.entry,
+        ]),
+        throwsA(isA<FormatException>()),
+      );
+      expect(File(project.entry).readAsStringSync(), 'void main() {}');
+    });
+  });
+
   group('Phase 1 CLI parity options', () {
     test('compile exe builds identically to compile', () async {
       final sdk = ctrBuildSdk();
@@ -1009,6 +1094,97 @@ void main() {
         isNot(_json(p.join(outNoAsserts, 'artifact.json'))['build_id']),
       );
     });
+
+    test(
+      'VM options reach the launcher and applicable snapshot stages',
+      () async {
+        final sdk = ctrBuildSdk();
+        final project = _project();
+        final plain = p.join(project.owner.path, 'plain');
+        await _compile(sdk, ['-o', plain, project.entry]);
+        const threshold = '--optimization_counter_threshold=10';
+        const optimization = '--no-intrinsify';
+        const passes = '--compiler-passes=-Inlining';
+        const io = '--short_socket_write';
+        const exit = '--disable-exit';
+        const traces = '--dwarf_stack_traces';
+        const debug = r'--save-debugging-info=$TEST_COMPILATION_DIR/debug.so';
+        await _compile(sdk, [
+          '--vm-option=$optimization',
+          '--vm-option=$passes',
+          '--vm-option=$threshold',
+          '--vm-option=$io',
+          '--vm-option=$exit',
+          '--vm-option=$traces',
+          '--vm-option=$debug',
+          '--enable-experiment=augmentations,enhanced-parts',
+          '-o',
+          project.output,
+          project.entry,
+        ]);
+        final snapshot = sdk.calls('snapshot').last;
+        const experiment = '--enable-experiment=augmentations,enhanced-parts';
+        expect(sdk.calls('kernel').last, contains(experiment));
+        expect(snapshot, isNot(contains(experiment)));
+        expect(snapshot, contains(optimization));
+        expect(snapshot, contains(passes));
+        expect(snapshot, isNot(contains(threshold)));
+        expect(snapshot, isNot(contains(io)));
+        expect(snapshot, isNot(contains(exit)));
+        expect(snapshot, contains(traces));
+        final debugFile = File(p.join(project.output, 'work', 'debug.so'));
+        expect(debugFile.readAsStringSync(), 'debug data');
+        expect(snapshot, isNot(contains(debug)));
+        expect(snapshot, contains(startsWith('--save-debugging-info=')));
+        expect(
+          File(p.join(project.output, 'work', 'program.S')).readAsStringSync(),
+          contains(
+            'ctr_vm_options:\n.asciz "$threshold"\n.asciz "$io"\n'
+            '.asciz "$exit"\n.byte 0',
+          ),
+        );
+        expect(
+          _json(p.join(project.output, 'artifact.json'))['build_id'],
+          isNot(_json(p.join(plain, 'artifact.json'))['build_id']),
+        );
+      },
+    );
+
+    test(
+      'unsafe VM options are rejected before invoking the toolchain',
+      () async {
+        final sdk = ctrBuildSdk();
+        final project = _project();
+        for (final flag in [
+          '--old_gen_heap_size=500',
+          '--old_gen_heap_size=0',
+          '--old-gen-heap-size=25',
+          '--optimization-filter=unsafe"\n.byte 99',
+          '--new-gen-semi-max-size=16',
+          '__inline_alloc',
+          '--marker_tasks=256',
+          '--scavenger_tasks=8',
+          '--experimental-shared-data',
+          '--no-intrinsify"\n.word 1',
+          '--optimization-counter-threshold=1000000000',
+          '--optimization-counter-threshold=-2',
+          '--enable-vm-service',
+          '--save-debugging-info=../overwrite.so',
+        ]) {
+          await expectLater(
+            _compile(sdk, [
+              '--vm-option=$flag',
+              '-o',
+              project.output,
+              project.entry,
+            ]),
+            throwsA(isA<UsageException>()),
+            reason: flag,
+          );
+        }
+        expect(sdk.calls('kernel'), isEmpty);
+      },
+    );
 
     test(
       '-p/--packages skips dart pub get and passes explicit file to kernel',

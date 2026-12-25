@@ -1,0 +1,6 @@
+SQLite 3.55.0
+https://www.sqlite.org/2026/sqlite-amalgamation-3550000.zip
+
+SQLite's authors have dedicated the source code to the public domain.
+The bundled sqlite3.c includes the authors' original notices.
+https://www.sqlite.org/copyright.html

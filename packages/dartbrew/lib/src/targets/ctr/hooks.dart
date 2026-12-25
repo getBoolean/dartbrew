@@ -57,6 +57,7 @@ Future<CtrHookResult> runCtrBuildHooks({
   required NativeSdk sdk,
   required CtrToolchainConfig toolchain,
   required File packageConfig,
+  required Directory projectRoot,
   required CtrNativeConfig nativeConfig,
   required Directory work,
   required SdkStageRunner run,
@@ -107,6 +108,7 @@ Future<CtrHookResult> runCtrBuildHooks({
     final inputJson = buildHookInputJson(
       packageName: pkg.name,
       packageRoot: Directory(pkg.rootPath),
+      projectRoot: projectRoot,
       outDirShared: outDirShared,
       outFile: outputFile,
       linkMode: nativeConfig.linkMode,
@@ -119,8 +121,12 @@ Future<CtrHookResult> runCtrBuildHooks({
     await run(
       'dart',
       [
-        'run',
+        // Use the application's resolved packages. Running pub in the hook
+        // package can change its dependency versions and run host hooks.
         '--packages=${absPackageConfig.path}',
+        // The hooks schema has no CTR OS value. Keep a real Linux ARM
+        // host distinguishable from a CTR cross build.
+        '-Ddartbrew.target=ctr',
         buildHook.path,
         '--config=${inputFile.path}',
       ],
@@ -243,6 +249,7 @@ Future<CtrHookResult> runCtrBuildHooks({
 Map<String, Object?> buildHookInputJson({
   required String packageName,
   required Directory packageRoot,
+  required Directory projectRoot,
   required Directory outDirShared,
   required File outFile,
   required NativeLinkMode linkMode,
@@ -255,7 +262,14 @@ Map<String, Object?> buildHookInputJson({
   'out_file': outFile.path,
   'package_name': packageName,
   'package_root': packageRoot.path,
-  if (userDefines.isNotEmpty) 'user_defines': userDefines,
+  if (userDefines.isNotEmpty)
+    'user_defines': {
+      'workspace_pubspec': {
+        // hooks v2 resolves relative source paths against the directory URI.
+        'base_path': projectRoot.absolute.uri.toFilePath(),
+        'defines': userDefines,
+      },
+    },
   'config': {
     'build_asset_types': const ['code_assets/code'],
     'linking_enabled': false,
@@ -334,22 +348,10 @@ Future<({File cc, File ld, File ar})> _stageCompilerWrappers({
     p.join(directory.path, 'toolchain.cfg'),
   ).writeAsStringSync('${cfgLines.join('\n')}\n');
 
-  Future<File> copyTool(String name) async {
-    final dest = File(p.join(directory.path, '$name$suffix'));
-    await sourceWrapper.copy(dest.path);
-    if (!Platform.isWindows) {
-      final result = await Process.run('chmod', ['755', dest.path]);
-      if (result.exitCode != 0) {
-        throw ProcessException(
-          'chmod',
-          ['755', dest.path],
-          result.stderr.toString(),
-          result.exitCode,
-        );
-      }
-    }
-    return dest;
-  }
+  // The archive marks the wrapper executable. File.copy preserves that bit
+  // on Unix, including when the host has no system utilities on PATH.
+  Future<File> copyTool(String name) =>
+      sourceWrapper.copy(p.join(directory.path, '$name$suffix'));
 
   // Names deliberately contain `-gcc`, `-ld`, and `-gcc-ar` so
   // `native_toolchain_c`'s recognizers identify GNU GCC/LD/AR tools.
@@ -483,7 +485,12 @@ List<_ParsedCodeAsset> _parseHookOutput({
   }
   final result = <_ParsedCodeAsset>[];
   for (final raw in rawAssets) {
-    if (raw is! Map<String, Object?>) continue;
+    if (raw is! Map<String, Object?>) {
+      throw FormatException(
+        'Hook output `assets` entries from package "$packageName" must be '
+        'JSON objects.',
+      );
+    }
     if (raw['type'] != 'code_assets/code') continue;
     final encoding = raw['encoding'];
     if (encoding is! Map<String, Object?>) {

@@ -15,7 +15,7 @@ SOURCES = source/embedder.cc source/lifecycle.cc source/report.cc source/link.cc
 SDK_FIXTURES = ../../toolchain/test
 SDK_VM_FLAGS = -std=c++20 -D__3DS__ -DDEBUG
 # Instructions the ARM11 cannot execute or that the runtime must not emit.
-BANNED_MNEMONICS = sdiv|udiv|movw|movt|dmb|dsb|isb
+BANNED_MNEMONICS = sdiv|udiv|movw|movt|dmb|dsb|isb|ubfx|sbfx|bfi|bfc|rbit
 # The ARM11 data memory barrier: mcr p15, 0, Rt, c7, c10, 5.
 CP15_DMB = mcr[[:space:]]+15,[[:space:]]*0,[[:space:]]*r[0-9]+,[[:space:]]*cr7,[[:space:]]*cr10,[[:space:]]*\{5\}
 
@@ -48,6 +48,9 @@ host-test: build-dir
 # Host tests of launcher and SDK sources that need the patched SDK checkout.
 sdk-host-test: check-sdk build-dir
 	$(CXX) $(HOST_FLAGS) -I"$(SDK)/runtime/include" -c source/embedder.cc -o "$(BUILD)/embedder.o"
+	$(CXX) $(HOST_FLAGS) -O2 -I"$(SDK)/runtime" test/rounded_addition_test.cc \
+	  "$(SDK)/runtime/vm/ctr_double_helpers.cc" -o "$(BUILD)/rounded_addition_test"
+	$(TEST_TIMEOUT) "$(BUILD)/rounded_addition_test"
 	# The dart:io event handler's poll set.
 	$(CXX) $(HOST_FLAGS) -DDART_CTR_POLL_HOST_TEST -I"$(SDK)/runtime" test/eventhandler_host_test.cc \
 	  "$(SDK)/runtime/bin/eventhandler_ctr_poll.cc" -o "$(BUILD)/eventhandler_host_test"
@@ -76,12 +79,14 @@ sdk-host-test: check-sdk build-dir
 	$(TEST_TIMEOUT) "$(BUILD)/tls_test"
 	# Thread ownership; an unsupported TLS alignment must abort at the TLS boundary.
 	$(CXX) $(SDK_VM_FLAGS) -pthread -DDART_DISABLE_TIMELINE -no-pie \
+	  -I$(SDK_FIXTURES)/ctr_thread_host/stubs \
 	  -I$(SDK_FIXTURES)/ctr_thread_host -I$(SDK_FIXTURES)/ctr_sync_host -I"$(SDK)/runtime" -I"$(SDK)/runtime/include" \
 	  "$(SDK)/runtime/vm/os_thread_ctr.cc" "$(SDK)/runtime/platform/synchronization_ctr.cc" \
 	  $(SDK_FIXTURES)/ctr_thread_host/test.cc -o "$(BUILD)/thread_test"
 	$(TEST_TIMEOUT) "$(BUILD)/thread_test"
 	$(TEST_TIMEOUT) "$(BUILD)/thread_test" creation-failure
 	$(CXX) $(SDK_VM_FLAGS) -pthread -DDART_DISABLE_TIMELINE -no-pie -DCTR_TEST_TLS_ALIGNMENT=16 \
+	  -I$(SDK_FIXTURES)/ctr_thread_host/stubs \
 	  -I$(SDK_FIXTURES)/ctr_thread_host -I$(SDK_FIXTURES)/ctr_sync_host -I"$(SDK)/runtime" -I"$(SDK)/runtime/include" \
 	  "$(SDK)/runtime/vm/os_thread_ctr.cc" "$(SDK)/runtime/platform/synchronization_ctr.cc" \
 	  $(SDK_FIXTURES)/ctr_thread_host/test.cc -o "$(BUILD)/thread_tls_alignment_test"

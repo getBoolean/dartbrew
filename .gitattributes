@@ -6,6 +6,7 @@ toolchain/patches/dart/*.patch text eol=lf whitespace=-blank-at-eol
 toolchain/patches/icu/*.patch text eol=lf whitespace=-blank-at-eol
 toolchain/patches/boringssl/*.patch text eol=lf whitespace=-blank-at-eol
 toolchain/*.specs text eol=lf
+test/projects/snake/test/io_test.dart text eol=lf
 
 # Preserve upstream distribution notices byte for byte.
 release/licenses/*.LICENSE -text whitespace=-blank-at-eol

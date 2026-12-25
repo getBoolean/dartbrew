@@ -1,0 +1,16 @@
+diff --git a/runtime/vm/exceptions.cc b/runtime/vm/exceptions.cc
+--- a/runtime/vm/exceptions.cc
++++ b/runtime/vm/exceptions.cc
+@@ -56,6 +56,12 @@ class StackTraceBuilder : public ValueObject {
+ };
+ 
+ void StackTraceBuilder::AddFrame(const Object& code, uword pc_offset) {
++#if defined(DART_HOST_OS_CTR)
++  // Sliding the preallocated trace calls StackTrace accessors that allocate
++  // handles. Retaining those handles for every frame of a deep stack can
++  // exhaust the native heap while throwing the preallocated StackOverflowError.
++  HANDLESCOPE(Thread::Current());
++#endif
+   if (cur_index_ >= StackTrace::kFixedOOMStackdepth) {
+     // The number of frames is overflowing the preallocated stack trace object.
+     Object& frame_code = Object::Handle();

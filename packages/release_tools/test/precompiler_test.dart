@@ -84,6 +84,17 @@ void main() {
   });
 
   group('generated identity', () {
+    test('a revision-only change invalidates the generated source', () {
+      final version = File(p.join(root.path, 'gen', 'runtime', 'version.cc'));
+      invalidateStaleVersion(root, _head);
+      version.parent.createSync(recursive: true);
+      version.writeAsStringSync(_versionSource);
+      invalidateStaleVersion(root, _head);
+      expect(version.readAsStringSync(), _versionSource);
+      invalidateStaleVersion(root, '0' * 40);
+      expect(version.existsSync(), isFalse);
+    });
+
     test('is extracted from version.cc', () {
       expect(generatedIdentity(_versionSource, _head), {
         'snapshot_hash': _snapshotHash,
@@ -201,6 +212,15 @@ void main() {
       );
       expect(graph.readAsStringSync(), 'foreign edit');
       expect(helper.existsSync(), isTrue);
+    });
+
+    test('depotToolsEnvironment treats empty GIT_CONFIG_COUNT as zero', () {
+      final env = depotToolsEnvironment('/depot', const {
+        'GIT_CONFIG_COUNT': '',
+      });
+      expect(env['GIT_CONFIG_COUNT'], '1');
+      expect(env['GIT_CONFIG_KEY_0'], 'core.autocrlf');
+      expect(env['GIT_CONFIG_VALUE_0'], 'false');
     });
   });
 

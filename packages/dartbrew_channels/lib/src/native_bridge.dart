@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
+import 'dart:io' show Platform;
 import 'dart:isolate';
 import 'dart:typed_data';
 
@@ -8,6 +9,8 @@ import 'channels.dart';
 
 const _kindReplyToDart = 1;
 const _kindMessageToDart = 2;
+const _maxChannelNameBytes = 256;
+const _maxMessageBytes = 4 * 1024 * 1024;
 
 @Native<Int32 Function(Pointer<Void>, Int64)>(symbol: 'dartbrew_channel_init')
 external int _nativeInit(Pointer<Void> apiData, int dartPort);
@@ -68,7 +71,12 @@ final class FfiBinaryMessenger implements BinaryMessenger {
 
   /// Creates and initializes an [FfiBinaryMessenger] connected to the native
   /// `dartbrew_channel` C runtime linked into the application.
-  factory FfiBinaryMessenger() => FfiBinaryMessenger._();
+  factory FfiBinaryMessenger() {
+    if (Platform.operatingSystem != 'ctr') {
+      throw UnsupportedError('FfiBinaryMessenger requires the CTR runtime.');
+    }
+    return FfiBinaryMessenger._();
+  }
 
   @override
   Future<Uint8List?> send(String channel, Uint8List? message) {
@@ -77,11 +85,31 @@ final class FfiBinaryMessenger implements BinaryMessenger {
         StateError('FfiBinaryMessenger has been closed.'),
       );
     }
+    final channelBytes = utf8.encode(channel);
+    if (channelBytes.isEmpty ||
+        channelBytes.length > _maxChannelNameBytes ||
+        channelBytes.contains(0)) {
+      return Future<Uint8List?>.error(
+        ArgumentError.value(
+          channel,
+          'channel',
+          'Channel name must be 1..$_maxChannelNameBytes UTF-8 bytes without NUL.',
+        ),
+      );
+    }
+    if (message != null && message.length > _maxMessageBytes) {
+      return Future<Uint8List?>.error(
+        ArgumentError.value(
+          message.length,
+          'message',
+          'Channel message exceeds $_maxMessageBytes bytes.',
+        ),
+      );
+    }
     final replyId = _nextReplyId++;
     final completer = Completer<Uint8List?>();
     _pendingReplies[replyId] = completer;
 
-    final channelBytes = utf8.encode(channel);
     Pointer<Uint8> channelPtr = nullptr.cast<Uint8>();
     Pointer<Uint8> dataPtr = nullptr.cast<Uint8>();
     try {
@@ -205,6 +233,13 @@ final class FfiBinaryMessenger implements BinaryMessenger {
   }
 
   Pointer<Uint8> _copyToNative(List<int> bytes) {
+    if (bytes.length > _maxMessageBytes) {
+      throw ArgumentError.value(
+        bytes.length,
+        'bytes',
+        'Channel payload exceeds $_maxMessageBytes bytes.',
+      );
+    }
     final len = bytes.isEmpty ? 1 : bytes.length;
     final ptr = _nativeAlloc(len);
     if (ptr == nullptr) {

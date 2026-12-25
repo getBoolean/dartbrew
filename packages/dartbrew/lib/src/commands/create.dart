@@ -5,6 +5,7 @@ import 'package:path/path.dart' as p;
 
 import '../process/process.dart';
 import '../sdk/sdk.dart';
+import '../targets/ctr/channel_template.dart';
 import '../targets/ctr/project_pubspec.dart';
 import '../targets/ctr/templates.dart';
 import 'target_option.dart';
@@ -118,8 +119,11 @@ class CreateCommand extends Command<int> {
         'template',
         abbr: 't',
         help: 'The project template to use.',
-        allowed: ['console'],
-        allowedHelp: {'console': 'A command-line application.'},
+        allowed: ['console', 'channel'],
+        allowedHelp: {
+          'console': 'A command-line application.',
+          'channel': 'A Dart app with a native C echo handler.',
+        },
         defaultsTo: 'console',
       )
       ..addFlag(
@@ -180,16 +184,30 @@ class CreateCommand extends Command<int> {
         directory.path,
       );
     }
-    final files = ctrTemplate(name);
-    for (final path in files.keys) {
-      ensureSafeProjectPath(directory.path, path.split('/'), expectFile: true);
-    }
-    for (final MapEntry(key: path, value: contents) in files.entries) {
-      final targetPath = ensureSafeProjectPath(
-        directory.path,
-        path.split('/'),
-        expectFile: true,
+    final channel = args.option('template') == 'channel';
+    if (channel && (name == 'dartbrew_channels' || name == 'test')) {
+      throw UsageException(
+        'The package name "$name" conflicts with a dependency.',
+        usage,
       );
+    }
+    String sdkPath() => _sdkDir?.call() ?? sdkDirectory(args, globalResults);
+    final channelSdk = channel ? await NativeSdk.load(sdkPath()) : null;
+    final files = channelSdk == null
+        ? ctrTemplate(name)
+        : channelTemplate(name, channelSdk);
+    final validatedFiles = <(String, String)>[
+      for (final MapEntry(key: path, value: contents) in files.entries)
+        (
+          ensureSafeProjectPath(
+            directory.path,
+            path.split('/'),
+            expectFile: true,
+          ),
+          contents,
+        ),
+    ];
+    for (final (targetPath, contents) in validatedFiles) {
       final file = File(targetPath);
       file.parent.createSync(recursive: true);
       file.writeAsStringSync(contents);
@@ -197,10 +215,7 @@ class CreateCommand extends Command<int> {
     stdout.writeln('Created $name in ${directory.path}');
     if (!args.flag('pub')) return 0;
     validateSafePubProject(directory.path);
-    final sdk = await NativeSdk.load(
-      _sdkDir?.call() ?? sdkDirectory(args, globalResults),
-      quick: true,
-    );
+    final sdk = channelSdk ?? await NativeSdk.load(sdkPath(), quick: true);
     final process = await _start(
       sdk.tool('dart'),
       ['pub', 'get', if (args.flag('offline')) '--offline'],

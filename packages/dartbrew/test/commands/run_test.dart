@@ -8,6 +8,7 @@ import 'package:dartbrew/src/commands/devices.dart';
 import 'package:dartbrew/src/commands/run.dart';
 import 'package:dartbrew/src/device/device.dart';
 import 'package:dartbrew/src/device/transport.dart';
+import 'package:dartbrew/src/process/process.dart';
 import 'package:dartbrew/src/targets/ctr/azahar.dart';
 import 'package:dartbrew/src/targets/ctr/netloader.dart';
 import 'package:path/path.dart' as p;
@@ -72,6 +73,7 @@ Future<_Run> _run(
   DeviceTransport transport,
   List<String> args, {
   String? project,
+  ProcessStarter start = startBuildStub,
 }) async {
   final sdk = ctrBuildSdk();
   final root = project ?? _project();
@@ -82,7 +84,7 @@ Future<_Run> _run(
     ..addCommand(
       runCommand(
         environment: sdk.environment,
-        start: startBuildStub,
+        start: start,
         transport: () => transport,
         listenAddress: InternetAddress.loopbackIPv4,
         deadlines: _deadlines,
@@ -190,6 +192,59 @@ final class _FixedDiscovery implements DeviceTransport {
 }
 
 void main() {
+  test('overlapping runs keep the first build directory intact', () async {
+    final project = _project();
+    final a = await _console(_passing);
+    final b = await _console(_passing);
+    final entered = Completer<void>();
+    final release = Completer<void>();
+    final marker = File(
+      p.join(project, '.dart_tool/dartbrew/run/ctr/jit/work/active'),
+    );
+    final first = _run(
+      _loopbackClient(port: a.port),
+      ['-d', '127.0.0.1'],
+      project: project,
+      start:
+          (
+            tool,
+            args, {
+            workingDirectory,
+            environment,
+            mode = ProcessStartMode.normal,
+          }) async {
+            if (!entered.isCompleted && marker.parent.existsSync()) {
+              marker.writeAsStringSync('unpublished kernel');
+              entered.complete();
+              await release.future;
+              expect(marker.readAsStringSync(), 'unpublished kernel');
+            }
+            return startBuildStub(
+              tool,
+              args,
+              workingDirectory: workingDirectory,
+              environment: environment,
+              mode: mode,
+            );
+          },
+    );
+    await entered.future.timeout(const Duration(seconds: 10));
+    final second = _run(_loopbackClient(port: b.port), [
+      '-d',
+      '127.0.0.1',
+    ], project: project);
+    try {
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      expect(marker.existsSync(), isTrue);
+    } finally {
+      release.complete();
+    }
+    for (final run in await Future.wait([first, second])) {
+      expect(run.code, 0, reason: run.err);
+    }
+    expect(marker.existsSync(), isFalse);
+  });
+
   test('a passing program prints its output and exits 0; the upload carries '
       'the identity, the host port and a stable name; JIT skips the '
       'snapshot stage', () async {
@@ -348,10 +403,20 @@ void main() {
       '127.0.0.1',
       '--timeout',
       '1',
+      '--verdict',
     ]);
 
     expect(r.code, 1);
     expect(r.err, contains('timed out'));
+    final verdict =
+        jsonDecode(const LineSplitter().convert(r.out).last)
+            as Map<String, Object?>;
+    expect(verdict['outcome'], 'incomplete');
+    expect(verdict['stream_end'], 'userTimeout');
+    expect(
+      jsonDecode(File(p.join(r.output, 'verdict.json')).readAsStringSync()),
+      {...verdict, 'cleanup': null},
+    );
   });
 
   test('AE5: no console answering within --wait exits 1 with guidance to '
@@ -520,6 +585,10 @@ void main() {
     final lines = const LineSplitter().convert(r.out);
     expect(lines.first, 'hello:42');
     final verdict = jsonDecode(lines.last) as Map<String, Object?>;
+    expect(
+      jsonDecode(File(p.join(r.output, 'verdict.json')).readAsStringSync()),
+      {...verdict, 'cleanup': 'pass'},
+    );
     final upload = await console.uploaded;
     final app = File(p.join(r.output, 'dartbrew-hello-jit.3dsx'));
     expect(verdict, {
@@ -527,6 +596,7 @@ void main() {
       'reason': null,
       'run_id': upload.identity('run_id'),
       'artifact_sha256': sha256.convert(app.readAsBytesSync()).toString(),
+      'sdk_manifest_sha256': matches(RegExp(r'^[a-f0-9]{64}$')),
     });
     final identity =
         jsonDecode(File(p.join(r.output, 'run.json')).readAsStringSync())
@@ -582,6 +652,31 @@ void main() {
     final kernel =
         commands.singleWhere((c) => (c as Map)['stage'] == 'kernel') as Map;
     expect(kernel['arguments'], contains('-DLABEL=beta'));
+  });
+
+  test('one optional delimiter separates the program arguments', () async {
+    final console = await _console(_passing);
+    final root = _project();
+    final r = await _run(_loopbackClient(port: console.port), [
+      '-d',
+      '127.0.0.1',
+      p.join(root, 'bin', 'main.dart'),
+      '--',
+      '--',
+      'é雪',
+      '',
+      '--ctr-host-port=9',
+      'two words',
+    ], project: root);
+    expect(r.code, 0, reason: r.err);
+    final token = (await console.uploaded).argv.singleWhere(
+      (arg) => arg.startsWith('--ctr-args='),
+    );
+    final payload = token.substring('--ctr-args='.length);
+    expect(
+      jsonDecode(utf8.decode(base64Url.decode(base64Url.normalize(payload)))),
+      ['--', 'é雪', '', '--ctr-host-port=9', 'two words'],
+    );
   });
 
   test('omits --ctr-args= when no program arguments are passed', () async {

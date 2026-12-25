@@ -1,0 +1,15 @@
+diff --git a/runtime/bin/process_ctr.cc b/runtime/bin/process_ctr.cc
+--- a/runtime/bin/process_ctr.cc
++++ b/runtime/bin/process_ctr.cc
+@@ -95,7 +95,10 @@ intptr_t Process::CurrentProcessId() {
+ 
+ int64_t Process::CurrentRSS() {
+   s64 used = 0;
+-  Result result = svcGetProcessInfo(&used, CUR_PROCESS_HANDLE, 0x1);
++  // Query process memory, including code, data and the regular heap.
++  // Type 1 only counts kernel overhead and misses the Dart heap.
++  constexpr u32 kProcessMemory = 0;
++  Result result = svcGetProcessInfo(&used, CUR_PROCESS_HANDLE, kProcessMemory);
+   if (R_FAILED(result) || used < 0) {
+     errno = EIO;
+     return -1;

@@ -27,8 +27,26 @@ final ctrHookDefaults = <String, CtrHookDefault>{
   'sqlite3': CtrHookDefault(
     userDefines: (sdk) => {
       'source': 'source',
-      if (sdk.manifest.files.containsKey(ctrBundledSqlite3SourceAsset))
+      if (sdk.manifest.files.containsKey(ctrBundledSqlite3SourceAsset)) ...{
         'path': sdk.asset(ctrBundledSqlite3SourceAsset),
+        'defines': {
+          'default_options': false,
+          'defines': {
+            'SQLITE_THREADSAFE': '1',
+            'SQLITE_OMIT_LOAD_EXTENSION': '1',
+            'SQLITE_TEMP_STORE': '3',
+            'SQLITE_OS_UNIX': '1',
+            'SQLITE_DISABLE_LFS': '1',
+            'SQLITE_OMIT_WAL': '1',
+            'SQLITE_OMIT_SHARED_CACHE': '1',
+            // SQLite's portable Unix VFS omits owner and symlink syscalls
+            // unavailable on the console, and uses dot-file locks.
+            'SQLITE_WASI': '1',
+          },
+        },
+        // Bundled libraries import newlib symbols from the app at load time.
+        'additional_flags': ['-Os', '-Wl,-z,undefs'],
+      },
     },
     sourceBuildHint:
         'Configure `hooks.user_defines.sqlite3.source: source` in pubspec.yaml '

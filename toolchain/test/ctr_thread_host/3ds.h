@@ -2,16 +2,19 @@
 // Synthetic stack/FPSCR values permit ownership tests; they prove no ARM ABI.
 #pragma once
 #include "../ctr_sync_host/3ds.h"
+#include <chrono>
 #include <map>
 #include <thread>
 #include <vector>
 
 constexpr u64 U64_MAX = UINT64_MAX;
 constexpr int RESET_ONESHOT = 0;
+constexpr int RESET_STICKY = 1;
 struct LightEvent {
   std::mutex mutex;
   std::condition_variable cv;
   bool signaled = false;
+  bool sticky = false;
 };
 struct FixtureThread {
   Handle handle;
@@ -30,7 +33,10 @@ inline bool fixture_reaper_exited = false;
 inline bool fixture_worker_clearing = false;
 inline bool fixture_release_worker = false;
 inline bool fixture_fail_creation = false;
-inline void LightEvent_Init(LightEvent* event, int) { event->signaled = false; }
+inline void LightEvent_Init(LightEvent* event, int reset_type) {
+  event->signaled = false;
+  event->sticky = (reset_type == RESET_STICKY);
+}
 inline void LightEvent_Signal(LightEvent* event) {
   std::lock_guard lock(event->mutex);
   event->signaled = true;
@@ -45,6 +51,21 @@ inline void LightEvent_Wait(LightEvent* event) {
   std::unique_lock lock(event->mutex);
   event->cv.wait(lock, [&] { return event->signaled; });
   event->signaled = false;
+}
+inline int LightEvent_WaitTimeout(LightEvent* event, s64 timeout_ns) {
+  std::unique_lock lock(event->mutex);
+  if (!event->cv.wait_for(lock, std::chrono::nanoseconds(timeout_ns),
+                          [&] { return event->signaled; })) {
+    return 1;
+  }
+  if (!event->sticky) event->signaled = false;
+  return 0;
+}
+inline int LightEvent_TryWait(LightEvent* event) {
+  std::lock_guard lock(event->mutex);
+  if (!event->signaled) return 0;
+  if (!event->sticky) event->signaled = false;
+  return 1;
 }
 inline Thread threadCreate(void (*entry)(void*), void* parameter, size_t,
                            int, int, bool detached) {

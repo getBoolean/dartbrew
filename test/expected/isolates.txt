@@ -4,6 +4,7 @@ exit:42
 transfer:55
 pause-resume:resumed
 kill:ok
+kill-busy:ok
 on-error:true
 fan-out:0,1,4,9,16,25
 spawn-uri:unsupported

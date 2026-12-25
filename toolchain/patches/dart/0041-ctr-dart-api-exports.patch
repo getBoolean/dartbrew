@@ -1,0 +1,70 @@
+diff --git a/runtime/lib/ffi.cc b/runtime/lib/ffi.cc
+--- a/runtime/lib/ffi.cc
++++ b/runtime/lib/ffi.cc
+@@ -20,6 +20,7 @@
+ #include "vm/symbols.h"
+ #if defined(DART_HOST_OS_CTR)
+ #include "include/ctr/runtime_hooks.h"
++#include "lib/ffi_dynamic_library.h"
+ #endif
+ 
+ #if !defined(DART_PRECOMPILED_RUNTIME)
+@@ -384,6 +385,20 @@
+ #undef ENTRY
+         DartApiEntry{nullptr, nullptr}};
+ 
++#if defined(DART_HOST_OS_CTR)
++// CTR has no system dynamic linker. Reuse the VM's own public DL table
++// for lookups in the executable without retaining private VM symbols.
++void* LookupCtrDartApi(const char* name) {
++  for (const DartApiEntry* entry = dart_api_entries; entry->name != nullptr;
++       ++entry) {
++    if (strcmp(entry->name, name) == 0) {
++      return reinterpret_cast<void*>(entry->function);
++    }
++  }
++  return nullptr;
++}
++#endif
++
+ static const DartApi dart_api_data = {
+     DART_API_DL_MAJOR_VERSION, DART_API_DL_MINOR_VERSION, dart_api_entries};
+ 
+diff --git a/runtime/lib/ffi_dynamic_library.cc b/runtime/lib/ffi_dynamic_library.cc
+--- a/runtime/lib/ffi_dynamic_library.cc
++++ b/runtime/lib/ffi_dynamic_library.cc
+@@ -141,6 +141,10 @@
+ #if defined(DART_HOST_OS_WINDOWS)
+   if (handle == kWindowsDynamicLibraryProcessPtr) {
+     return LookupSymbolInProcess(symbol, error);
++  }
++#elif defined(DART_HOST_OS_CTR)
++  if (handle == nullptr && strncmp(symbol, "Dart_", 5) == 0) {
++    if (void* api = LookupCtrDartApi(symbol)) return api;
+   }
+ #endif
+   return Utils::ResolveSymbolInDynamicLibrary(handle, symbol, error);
+@@ -626,8 +630,7 @@
+ 
+   // Resolution in current process.
+ #if defined(DART_HOST_OS_CTR)
+-  void* const result = Utils::ResolveSymbolInDynamicLibrary(
+-      nullptr, symbol.ToCString(), error);
++  void* const result = ResolveSymbol(nullptr, symbol.ToCString(), error);
+ #elif !defined(DART_HOST_OS_WINDOWS)
+   void* const result = Utils::ResolveSymbolInDynamicLibrary(
+       RTLD_DEFAULT, symbol.ToCString(), error);
+diff --git a/runtime/lib/ffi_dynamic_library.h b/runtime/lib/ffi_dynamic_library.h
+--- a/runtime/lib/ffi_dynamic_library.h
++++ b/runtime/lib/ffi_dynamic_library.h
+@@ -9,6 +9,10 @@
+ 
+ namespace dart {
+ 
++#if defined(DART_HOST_OS_CTR)
++void* LookupCtrDartApi(const char* name);
++#endif
++
+ intptr_t FfiResolveInternal(const String& asset,
+                             const String& symbol,
+                             uintptr_t args_n,

@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:args/args.dart';
 import 'package:args/command_runner.dart';
 import 'package:path/path.dart' as p;
 
+import '../cache/cache_lock.dart';
 import '../commands/build_options.dart';
 import '../commands/target_option.dart';
 import '../errors.dart';
@@ -158,7 +160,9 @@ final class DeviceRunSettings {
       if (value == null ||
           !value.isFinite ||
           value < 0 ||
-          (value == 0 && !allowZero)) {
+          (value == 0 && !allowZero) ||
+          value > 86400 * 365 ||
+          !(value * 1000).isFinite) {
         throw UsageException('--$option must be a number of seconds.', usage);
       }
       return Duration(milliseconds: (value * 1000).round());
@@ -228,6 +232,25 @@ final class DeviceRun {
   final RunResult result;
 
   const DeviceRun(this.build, this.output, this.identity, this.result);
+
+  /// Save the identity and device verdict without mixing them into the
+  /// package:test event stream. A clean program exit can include failed tests.
+  String writeVerdict({int? testExitCode}) {
+    final fields = {
+      'outcome': result.verdict.outcome.name,
+      'reason': result.verdict.reason,
+      if (result.verdict.noTerminal) 'stream_end': result.streamEnd.name,
+      'run_id': identity.runId,
+      'artifact_sha256': identity.artifactSha256,
+      'sdk_manifest_sha256': build.sdkManifestSha256,
+      'exit_code': ?result.verdict.exitCode,
+      'test_exit_code': ?testExitCode,
+    };
+    identity.writeRunRecord(output.path);
+    final receipt = jsonEncode({...fields, 'cleanup': result.verdict.cleanup});
+    File(p.join(output.path, 'verdict.json')).writeAsStringSync('$receipt\n');
+    return jsonEncode(fields);
+  }
 }
 
 /// Builds an entrypoint, starts it on a device and streams its records.
@@ -292,7 +315,8 @@ final class DeviceRunner {
   /// (emptied first), binds the host listener, chooses the device, then
   /// launches and streams the app, passing each output record's text to
   /// [onOutput]. Each command passes its own [buildDirectory] (`run`,
-  /// `test`) so one command's build never deletes another's.
+  /// `test`) so one command's build never deletes another's. Runs using
+  /// the same directory and mode serialize through the end of the launch.
   ///
   /// The application is named `dartbrew-<fixture>-<mode>.3dsx` so repeated
   /// runs overwrite it on the SD card. [fixture] defaults to [fixtureFor].
@@ -343,111 +367,152 @@ final class DeviceRunner {
         placeholder.launcherArguments(settings.hostPort),
       );
     }
-    final outputPath = ensureSafeProjectPath(project, [
-      '.dart_tool',
-      'dartbrew',
-      buildDirectory,
-      'ctr',
-      mode.name,
-    ]);
-    final output = Directory(outputPath);
-    if (output.existsSync()) output.deleteSync(recursive: true);
-    final work = Directory(p.join(output.path, 'work'))
-      ..createSync(recursive: true);
-    final build = await buildCtrApplication(
-      CtrBuildRequest(
-        sdk: sdk,
-        project: project,
-        entry: entry,
-        mode: mode,
-        fixture: name,
-        work: work,
-        application: File(
-          p.join(output.path, 'dartbrew-$name-${mode.name}.3dsx'),
-        ),
-        offline: settings.offline,
-        buildOptions: settings.buildOptions,
-        start: start,
-        warnings: err,
-        environment: environment,
-        processes: buildProcesses,
-      ),
-    );
-    buildProcesses?.check();
-
-    final ServerSocket listener;
-    try {
-      listener = await ServerSocket.bind(
-        listenAddressFor(settings),
-        settings.hostPort,
-      );
-    } on SocketException catch (error) {
-      throw DartbrewException(
-        1,
-        'Could not listen on TCP port ${settings.hostPort} '
-        '(${error.osError?.message ?? error.message}). Close the program '
-        'using it or choose another port with --host-port.',
-      );
-    }
-    try {
-      final appName = p.basename(build.application.path);
-      final RunDevice device;
-      final selectedTransport = settings.paired ? linkTransport() : transport();
-      switch (settings.device) {
-        case Azahar():
-          device = emulator!;
-          err.writeln('Starting $appName in Azahar (${emulator.executable}).');
-        case ConsoleAt(:final address):
-          device = ConsoleDevice(selectedTransport, address);
-          err.writeln('Sending $appName to ${address.address}.');
-        case DiscoverConsole():
-          final console = await _discover(selectedTransport, settings, err);
-          device = console;
-          err.writeln('Sending $appName to ${console.address.address}.');
+    final parent = ['.dart_tool', 'dartbrew', buildDirectory, 'ctr'];
+    // Work files and the uploaded artifact have stable names. Keep the
+    // lock outside the directory that gets cleared on each run.
+    ensureSafeProjectPath(project, [
+      ...parent,
+      '${mode.name}.lock',
+    ], expectFile: true);
+    final projectRoot = p.normalize(p.absolute(project));
+    var current = projectRoot;
+    for (final segment in parent) {
+      current = p.join(current, segment);
+      final before = FileSystemEntity.typeSync(current, followLinks: false);
+      if (before == FileSystemEntityType.link) {
+        throw FileSystemException(
+          'Refusing to follow symbolic link or junction in project build path',
+          current,
+        );
       }
-      buildProcesses?.check();
-      final identity = RunIdentity.ofBuild(
-        build,
-        schema: 2,
-        environment: device.environment,
-        arguments: appArguments,
-      );
-      Future<DeviceRun> launch() async {
-        final result = await runOnDevice(
-          device: device,
-          app: build.application,
-          identity: identity,
-          listener: listener,
-          deadlines: RunDeadlines(
-            connect: deadlines.connect,
-            idle: deadlines.idle,
-            timeout: settings.timeout,
+      if (before == FileSystemEntityType.notFound) {
+        Directory(current).createSync();
+      }
+      final after = FileSystemEntity.typeSync(current, followLinks: false);
+      if (after != FileSystemEntityType.directory) {
+        throw FileSystemException(
+          after == FileSystemEntityType.link
+              ? 'Refusing to follow symbolic link or junction in project build path'
+              : 'Expected a directory in project build path',
+          current,
+        );
+      }
+    }
+    return withCacheLock(
+      Directory(projectRoot),
+      [...parent, '${mode.name}.lock'],
+      buildProcesses?.check,
+      await buildProcesses?.windowsJobName(),
+      () async {
+        final output = Directory(
+          ensureSafeProjectPath(project, [...parent, mode.name]),
+        );
+        if (output.existsSync()) output.deleteSync(recursive: true);
+        final work = Directory(p.join(output.path, 'work'))
+          ..createSync(recursive: true);
+        final build = await buildCtrApplication(
+          CtrBuildRequest(
+            sdk: sdk,
+            project: project,
+            entry: entry,
+            mode: mode,
+            fixture: name,
+            work: work,
+            application: File(
+              p.join(output.path, 'dartbrew-$name-${mode.name}.3dsx'),
+            ),
+            offline: settings.offline,
+            buildOptions: settings.buildOptions,
+            start: start,
+            warnings: err,
+            environment: environment,
+            processes: buildProcesses,
           ),
-          onOutput: onOutput,
-          onError: onError,
-          onCleanupError: err.writeln,
-          input: input,
-          cancelled: buildProcesses?.cancelled,
         );
-        return DeviceRun(build, output, identity, result);
-      }
+        buildProcesses?.check();
 
-      if (emulator != null && buildProcesses != null) {
-        return await BuildProcesses.scoped(
-          start,
-          (_) => launch(),
-          parent: buildProcesses,
-        );
-      }
-      return await launch();
-    } on ProcessException catch (error) {
-      throw DartbrewException(
-        1,
-        'Could not start Azahar at ${error.executable}: ${error.message}',
-      );
-    } finally {
-      await listener.close();
-    }
+        final ServerSocket listener;
+        try {
+          listener = await ServerSocket.bind(
+            listenAddressFor(settings),
+            settings.hostPort,
+          );
+        } on SocketException catch (error) {
+          throw DartbrewException(
+            1,
+            'Could not listen on TCP port ${settings.hostPort} '
+            '(${error.osError?.message ?? error.message}). Close the program '
+            'using it or choose another port with --host-port.',
+          );
+        }
+        try {
+          final appName = p.basename(build.application.path);
+          final RunDevice device;
+          switch (settings.device) {
+            case Azahar():
+              device = emulator!;
+              err.writeln(
+                'Starting $appName in Azahar (${emulator.executable}).',
+              );
+            case ConsoleAt(:final address):
+              final selectedTransport = settings.paired
+                  ? linkTransport()
+                  : transport();
+              device = ConsoleDevice(selectedTransport, address);
+              err.writeln('Sending $appName to ${address.address}.');
+            case DiscoverConsole():
+              final selectedTransport = settings.paired
+                  ? linkTransport()
+                  : transport();
+              final console = await _discover(selectedTransport, settings, err);
+              device = console;
+              err.writeln('Sending $appName to ${console.address.address}.');
+          }
+          buildProcesses?.check();
+          final identity = RunIdentity.ofBuild(
+            build,
+            schema: 2,
+            environment: device.environment,
+            arguments: appArguments,
+          );
+          Future<DeviceRun> launch() async {
+            final result = await runOnDevice(
+              device: device,
+              app: build.application,
+              identity: identity,
+              listener: listener,
+              deadlines: RunDeadlines(
+                connect: deadlines.connect,
+                idle: deadlines.idle,
+                timeout: settings.timeout,
+              ),
+              onOutput: onOutput,
+              onError: onError,
+              onCleanupError: err.writeln,
+              input: input,
+              cancelled: buildProcesses?.cancelled,
+            );
+            return DeviceRun(build, output, identity, result);
+          }
+
+          if (buildProcesses != null) {
+            return await BuildProcesses.scoped(
+              start,
+              (_) => launch(),
+              parent: buildProcesses,
+            );
+          }
+          return await launch();
+        } on ProcessException catch (error) {
+          throw DartbrewException(
+            1,
+            'Could not start Azahar at ${error.executable}: ${error.message}',
+          );
+        } finally {
+          await listener.close();
+        }
+      },
+    );
   }
 
   /// Azahar at [executablePath], or where it is installed on [azaharHost].

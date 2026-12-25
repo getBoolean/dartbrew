@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <optional>
+#include <string_view>
 
 namespace ctr {
 
@@ -17,10 +18,12 @@ inline constexpr int kMaxLiveChildIsolates = 32;
 // --old_gen_heap_size so exhaustion raises a catchable OutOfMemoryError before
 // libc/Horizon OS runs out of application heap.
 inline constexpr int kMinOldGenHeapMb = 8;
-inline constexpr int kMaxOldGenHeapMb = 36;
+// The free gaps between aligned pages can satisfy small native allocations
+// but not another full page. Keep headroom for GC during OOM recovery.
+inline constexpr int kMaxOldGenHeapMb = 24;
 
 // Fallback old-gen caps when the C heap span cannot be queried.
-inline constexpr int kFallbackAotOldGenMb = 28;
+inline constexpr int kFallbackAotOldGenMb = 24;
 inline constexpr int kFallbackJitOldGenMb = 20;
 
 // New-gen semi-space sizes (in MiB) and available-heap threshold selecting
@@ -33,11 +36,6 @@ inline constexpr int64_t kLargeNewGenThresholdMb = 48;
 // BoringSSL buffers, soc:U, dart:io, and loaded shared objects.
 inline constexpr int kAotNativeReserveMb = 20;
 inline constexpr int kJitNativeReserveMb = 28;
-
-// VirtualMemory::AllocateAligned allocates (size + alignment - page_size) from
-// newlib's heap without trimming sub-segments, so aligned 512 KiB Dart heap
-// pages require roughly 2x backing space in the C heap.
-inline constexpr int kVirtualMemoryBackingFactor = 2;
 
 struct HeapBudget {
   int old_gen_mb = kFallbackAotOldGenMb;
@@ -65,12 +63,9 @@ inline HeapBudget ComputeHeapBudget(
                                       : kSmallNewGenSemiMb;
   const int64_t reserve_mb =
       precompiled ? kAotNativeReserveMb : kJitNativeReserveMb;
-  // Two semi-spaces each need kVirtualMemoryBackingFactor backing space.
-  const int64_t new_gen_backing_mb =
-      2 * kVirtualMemoryBackingFactor * new_gen_semi_mb;
-  const int64_t remaining_mb = avail_mb - reserve_mb - new_gen_backing_mb;
-  int64_t old_gen_mb =
-      remaining_mb > 0 ? remaining_mb / kVirtualMemoryBackingFactor : 0;
+  // libc owns the alignment padding and can reuse it for native allocations.
+  const int64_t new_gen_backing_mb = 2 * new_gen_semi_mb;
+  int64_t old_gen_mb = avail_mb - reserve_mb - new_gen_backing_mb;
   if (old_gen_mb < kMinOldGenHeapMb) old_gen_mb = kMinOldGenHeapMb;
   if (old_gen_mb > kMaxOldGenHeapMb) old_gen_mb = kMaxOldGenHeapMb;
   return HeapBudget{
@@ -86,6 +81,35 @@ inline HeapFlagStrings FormatHeapFlags(const HeapBudget& budget) {
   std::snprintf(out.new_gen, sizeof(out.new_gen), "--new_gen_semi_max_size=%d",
                 budget.new_gen_semi_mb);
   return out;
+}
+
+// A test can request less memory than the default. Reject a variant that
+// needs more than this particular launch can supply, even if the SDK accepts
+// it on machines with a larger C heap. Dart treats '-' and '_' identically.
+inline bool FitsHeapBudget(std::string_view flag, const HeapBudget& budget) {
+  if (flag.substr(0, 2) != "--") return true;
+  flag.remove_prefix(2);
+  const auto equals = flag.find('=');
+  const auto name = flag.substr(0, equals);
+  const auto matches = [name](std::string_view key) {
+    if (name.size() != key.size()) return false;
+    for (size_t i = 0; i < name.size(); ++i) {
+      if ((name[i] == '-' ? '_' : name[i]) != key[i]) return false;
+    }
+    return true;
+  };
+  const bool old = matches("old_gen_heap_size");
+  if (!old && !matches("new_gen_semi_max_size")) return true;
+  if (equals == std::string_view::npos) return false;
+  const auto number = flag.substr(equals + 1);
+  if (number.empty() || number.size() > 2) return false;
+  int mb = 0;
+  for (char digit : number) {
+    if (digit < '0' || digit > '9') return false;
+    mb = 10 * mb + digit - '0';
+  }
+  return old ? mb >= kMinOldGenHeapMb && mb <= budget.old_gen_mb
+             : mb > 0 && mb <= budget.new_gen_semi_mb;
 }
 
 }  // namespace ctr

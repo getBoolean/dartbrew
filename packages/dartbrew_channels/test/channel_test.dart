@@ -34,6 +34,10 @@ final class _InMemoryMessenger implements BinaryMessenger {
 }
 
 void main() {
+  test('host programs get an explicit error before opening a native port', () {
+    expect(FfiBinaryMessenger.new, throwsUnsupportedError);
+  });
+
   group('MethodChannel & BasicMessageChannel', () {
     test('invokes native method and returns decoded result', () async {
       final messenger = _InMemoryMessenger();

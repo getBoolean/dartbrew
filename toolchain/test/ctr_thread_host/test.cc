@@ -1,6 +1,7 @@
 // Execute real native ownership/reaper code with host threads. The VM object
 // boundary stalls TLS cleanup to expose shutdown ordering, not target behavior.
 #include "vm/os_thread.h"
+#include "vm/thread.h"
 #include <3ds.h>
 #include <cstdio>
 #include <cstdlib>
@@ -51,10 +52,22 @@ int main(int argc, char**) {
     if (OSThread::TryStart("failed creation test", Callback, 0) == 0) return 2;
     dart::CleanupCtrThreads();
     std::lock_guard lock(fixture_state_lock);
-    if (!fixture_threads.empty() || fixture_freed != 1) return 1;
+    if (!fixture_threads.empty() || fixture_freed != 2) return 1;
     puts("CTR native ownership adapter: failed creation releases reservation");
     return 0;
   }
+  // A suspended mutator must be removed before the VM can reuse its Thread.
+  dart::Thread first;
+  dart::Thread next;
+  dart::RegisterCtrMutator(&first);
+  while (first.interrupts == 0) std::this_thread::yield();
+  dart::UnregisterCtrMutator(&first);
+  const int count = first.interrupts;
+  dart::RegisterCtrMutator(&next);
+  while (next.interrupts == 0) std::this_thread::yield();
+  dart::UnregisterCtrMutator(&next);
+  if (first.interrupts != count) std::abort();
+
   if (OSThread::TryStart("detached ownership test", Callback, 0)) return 2;
   {
     std::unique_lock lock(fixture_state_lock);
@@ -75,10 +88,10 @@ int main(int argc, char**) {
   bool released;
   {
     std::lock_guard lock(fixture_state_lock);
-    released = fixture_threads.empty() && fixture_freed == 2;
+    released = fixture_threads.empty() && fixture_freed == 3;
   }
   if (stopped_early || !released) {
-    fprintf(stderr, "reaper stopped before TLS cleanup: early=%d freed=%d/2\n",
+    fprintf(stderr, "reaper stopped before TLS cleanup: early=%d freed=%d/3\n",
             stopped_early, fixture_freed);
     FixtureDrainLeaks();
     return 1;

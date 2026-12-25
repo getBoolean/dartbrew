@@ -1,6 +1,8 @@
 #ifndef CTR_ISOLATE_CONTEXT_H_
 #define CTR_ISOLATE_CONTEXT_H_
 #include <atomic>
+#include <memory>
+#include <string>
 #include "report.h"
 #include "resource_limits.h"
 namespace ctr {
@@ -11,6 +13,21 @@ struct IsolateGroupContext {
 
   Report* report = nullptr;
   const char* script = nullptr;
+  Runner* runner = nullptr;
+  // The VM passes the spawning isolate's data to the group creator even
+  // when it runs on a worker thread with no current isolate.
+  struct CallbackData {
+    IsolateGroupContext* group;
+  };
+  CallbackData primary{this};
+  CallbackData lightweight{this};
+  IsolateGroupContext* application = this;
+  // Set once on the application before starting the VM. New groups and
+  // lightweight children inherit the same standalone launcher settings.
+  bool disable_exit = false;
+  bool compile_all = false;
+  std::string kernel_uri;
+  std::unique_ptr<uint8_t[]> kernel;
   std::atomic<int> live_children{0};
   std::atomic<bool> shutting_down{false};
 

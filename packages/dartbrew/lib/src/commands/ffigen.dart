@@ -22,9 +22,8 @@ Command<int> ffigenCommand({
 /// Generates Dart FFI bindings for CTR using the project's `package:ffigen`
 /// with the locally installed LLVM/libclang and CTR target compiler options.
 ///
-/// Never modifies the user's `pubspec.yaml` or `--config` file; writes a
-/// unique temporary merged configuration under `.dart_tool/dartbrew/ffigen/`
-/// and deletes it when finished.
+/// FFIgen resolves headers, glob patterns and outputs relative to its config.
+/// Give it a temporary sibling so the user's original paths keep their meaning.
 class FfigenCommand extends Command<int> {
   @override
   String get name => 'ffigen';
@@ -82,6 +81,7 @@ class FfigenCommand extends Command<int> {
 
     final configOption = args.option('config');
     final Map<String, Object?> baseConfig;
+    final Directory configDirectory;
     if (configOption != null) {
       final configFile = File(
         p.isAbsolute(configOption)
@@ -89,6 +89,7 @@ class FfigenCommand extends Command<int> {
             : p.normalize(p.join(project, configOption)),
       );
       baseConfig = _readFfigenConfigFile(configFile);
+      configDirectory = configFile.parent;
     } else {
       final (:file, :root, dartbrew: _) = readDartbrewPubspec(project);
       final raw = root['ffigen'];
@@ -100,6 +101,7 @@ class FfigenCommand extends Command<int> {
         );
       }
       baseConfig = yamlMapToPlain(raw);
+      configDirectory = file.parent;
     }
 
     final merged = mergeFfigenConfig(
@@ -108,23 +110,12 @@ class FfigenCommand extends Command<int> {
       llvmPath: llvmPath,
     );
 
-    final tempDirPath = ensureSafeProjectPath(project, const [
-      '.dart_tool',
-      'dartbrew',
-      'ffigen',
-    ]);
-    Directory(tempDirPath).createSync(recursive: true);
     final uniqueName =
-        'ctr_config_${pid}_${DateTime.now().microsecondsSinceEpoch}.yaml';
-    final tempConfigPath = ensureSafeProjectPath(project, [
-      '.dart_tool',
-      'dartbrew',
-      'ffigen',
-      uniqueName,
-    ], expectFile: true);
-    final tempConfigFile = File(tempConfigPath);
-    tempConfigFile.writeAsStringSync('${jsonEncode(merged)}\n');
+        '.dartbrew_ffigen_${pid}_${DateTime.now().microsecondsSinceEpoch}.yaml';
+    final tempConfigFile = File(p.join(configDirectory.path, uniqueName))
+      ..createSync(exclusive: true);
     try {
+      tempConfigFile.writeAsStringSync('${jsonEncode(merged)}\n');
       final process = await _start(
         sdk.tool('dart'),
         ['run', 'ffigen', '--config', tempConfigFile.path, ...args.rest],
@@ -215,11 +206,26 @@ Map<String, Object?> mergeFfigenConfig({
       '`compiler-opts` in ffigen config must be a string or list of strings.',
     ),
   };
-  merged['compiler-opts'] = <String>[...ctrCompilerOpts, ...existingOpts];
+  // FFIgen tokenizes even individual list entries as command lines.
+  // Each generated flag is one argument. Keep user-supplied groups intact.
+  merged['compiler-opts'] = <String>[
+    for (final option in ctrCompilerOpts) _quoteCompilerOption(option),
+    ...existingOpts,
+  ];
   if (!merged.containsKey('llvm-path') && llvmPath != null) {
     merged['llvm-path'] = <String>[llvmPath];
   }
   return merged;
+}
+
+String _quoteCompilerOption(String option) {
+  final needsQuotes = option.isEmpty || RegExp(r'[\s"]').hasMatch(option);
+  if (!needsQuotes) return option;
+  final escaped = option.replaceAllMapped(RegExp(r'(\\*)"|(\\+)$'), (match) {
+    if (match[1] != null) return '${match[1]! * 2}\\"';
+    return match[2]! * 2;
+  });
+  return '"$escaped"';
 }
 
 Map<String, Object?> _readFfigenConfigFile(File file) {
