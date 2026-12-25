@@ -83,11 +83,18 @@ Layout:
 | Path | Contents |
 | --- | --- |
 | `packages/dartbrew` | The `dartbrew` command-line tool. |
+| [`apps/dartbrew-link`](apps/dartbrew-link/) | Experimental FTP server, verified homebrew launcher and host client. |
 | `toolchain` | Dart SDK pins, the CTR patch queue and the SDK build scripts. |
 | `runtime/ctr` | The launcher that embeds the Dart VM on the console. |
 | `packages/release_tools` | SDK build, packaging and qualification commands. |
 | `release` | Preview version, host toolchain requirements and third-party notices. |
 | `test/programs` | Sample programs used for hardware checks. |
+
+Inside the Compose toolchain, `make test-link` builds and tests `dartbrew-link`.
+For unattended hardware runs, [pair dartbrew-link](apps/dartbrew-link/README.md)
+and use `dartbrew devices --link`, `dartbrew run --link` or
+`dartbrew test --link`. Paired runs verify the uploaded file, stream the SDK
+results and check that the console returned with the same run ID.
 
 ## License and credits
 

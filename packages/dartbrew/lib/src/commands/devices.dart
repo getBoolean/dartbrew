@@ -6,6 +6,7 @@ import '../device/transport.dart';
 import '../errors.dart';
 import '../targets/ctr/azahar.dart';
 import '../targets/ctr/netloader.dart';
+import '../targets/ctr/paired_link.dart';
 import 'target_option.dart';
 
 /// The `devices` command, ready for `CommandRunner.addCommand`.
@@ -16,11 +17,13 @@ import 'target_option.dart';
 /// defaulting to stdout and stderr.
 Command<int> devicesCommand({
   DeviceTransport Function() transport = NetloaderClient.new,
+  DeviceTransport Function() linkTransport = PairedLink.new,
   AzaharHost? azaharHost,
   StringSink? out,
   StringSink? err,
 }) => _DevicesCommand(
   transport,
+  linkTransport,
   azaharHost ?? AzaharHost.current(),
   out ?? stdout,
   err ?? stderr,
@@ -31,12 +34,24 @@ typedef _Device = ({String kind, String id});
 
 class _DevicesCommand extends Command<int> {
   final DeviceTransport Function() _transport;
+  final DeviceTransport Function() _linkTransport;
   final AzaharHost _azaharHost;
   final StringSink _out;
   final StringSink _err;
 
-  _DevicesCommand(this._transport, this._azaharHost, this._out, this._err) {
+  _DevicesCommand(
+    this._transport,
+    this._linkTransport,
+    this._azaharHost,
+    this._out,
+    this._err,
+  ) {
     addTargetOption(argParser);
+    argParser.addFlag(
+      'link',
+      negatable: false,
+      help: 'Find paired dartbrew-link consoles.',
+    );
     argParser.addOption(
       'wait',
       help: 'Seconds to wait for consoles to answer.',
@@ -62,20 +77,26 @@ class _DevicesCommand extends Command<int> {
     }
     final wait = Duration(milliseconds: (seconds * 1000).round());
 
+    final paired = args.flag('link');
+    final selected = paired ? _linkTransport() : _transport();
     final List<InternetAddress> consoles;
     try {
-      consoles = await _transport().discover(wait).toList();
+      consoles = await selected.discover(wait).toList();
     } on DartbrewException catch (error) {
       _err.writeln(error.message);
       return error.exitCode;
     }
-    final azahar = findAzahar(_azaharHost);
+    final azahar = paired ? null : findAzahar(_azaharHost);
     final devices = <_Device>[
       for (final console in consoles) (kind: 'console', id: console.address),
       if (azahar != null) (kind: 'azahar', id: azahar),
     ];
 
     if (devices.isEmpty) {
+      if (selected case final ReturningTransport returning) {
+        _out.writeln(returning.notFoundMessage(wait));
+        return 0;
+      }
       _out.writeln(
         'No devices found.\n'
         'To use a console, open Homebrew Launcher and press Y to start the '

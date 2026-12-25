@@ -14,6 +14,7 @@ import '../targets/ctr/azahar.dart';
 import '../targets/ctr/azahar_device.dart';
 import '../targets/ctr/console_device.dart';
 import '../targets/ctr/netloader.dart';
+import '../targets/ctr/paired_link.dart';
 import '../targets/ctr/pipeline.dart';
 import '../targets/ctr/project_pubspec.dart';
 import 'device.dart';
@@ -36,6 +37,11 @@ void addDeviceRunOptions(
 }) {
   addTargetOption(parser);
   parser
+    ..addFlag(
+      'link',
+      negatable: false,
+      help: 'Upload to a paired dartbrew-link console.',
+    )
     ..addOption(
       'mode',
       help:
@@ -97,6 +103,7 @@ void addDeviceRunOptions(
 final class DeviceRunSettings {
   final BuildMode mode;
   final DeviceChoice device;
+  final bool paired;
 
   /// How long discovery waits for a console to answer.
   final Duration wait;
@@ -112,6 +119,7 @@ final class DeviceRunSettings {
   const DeviceRunSettings({
     required this.mode,
     required this.device,
+    this.paired = false,
     required this.wait,
     required this.timeout,
     required this.hostPort,
@@ -125,6 +133,7 @@ final class DeviceRunSettings {
   DeviceRunSettings withProject(String project) => DeviceRunSettings(
     mode: mode,
     device: device,
+    paired: paired,
     wait: wait,
     timeout: timeout,
     hostPort: hostPort,
@@ -187,7 +196,11 @@ final class DeviceRunSettings {
         usage,
       );
     }
+    if (args.flag('link') && device is Azahar) {
+      throw UsageException('--link needs a console.', usage);
+    }
     return DeviceRunSettings(
+      paired: args.flag('link'),
       mode: mode,
       device: device,
       wait: seconds('wait', allowZero: true)!,
@@ -225,6 +238,9 @@ final class DeviceRunner {
   /// Creates the network transport that finds consoles and sends apps.
   final DeviceTransport Function() transport;
 
+  /// Creates the transport for paired `--link` runs.
+  final DeviceTransport Function() linkTransport;
+
   /// Where the host listener binds, or null for the default (see
   /// [listenAddressFor]).
   final InternetAddress? listenAddress;
@@ -250,6 +266,7 @@ final class DeviceRunner {
     this.start = startProcess,
     this.environment,
     this.transport = NetloaderClient.new,
+    this.linkTransport = PairedLink.new,
     this.listenAddress,
     this.deadlines = const RunDeadlines(),
     this.settle = const Duration(seconds: 1),
@@ -310,6 +327,22 @@ final class DeviceRunner {
     final sdk = _sdk = await NativeSdk.load(settings.sdkPath);
     final mode = settings.mode;
     final name = fixture ?? fixtureFor(project, entry);
+    if (settings.paired) {
+      final placeholder = RunIdentity(
+        schema: 2,
+        runId: '0' * 32,
+        fixture: name,
+        mode: mode,
+        compatibility: '0' * 64,
+        artifactSha256: '0' * 64,
+        buildId: '0' * 64,
+        environment: RunEnvironment.hardware,
+        arguments: appArguments,
+      );
+      validateRosalinaArguments(
+        placeholder.launcherArguments(settings.hostPort),
+      );
+    }
     final outputPath = ensureSafeProjectPath(project, [
       '.dart_tool',
       'dartbrew',
@@ -359,15 +392,16 @@ final class DeviceRunner {
     try {
       final appName = p.basename(build.application.path);
       final RunDevice device;
+      final selectedTransport = settings.paired ? linkTransport() : transport();
       switch (settings.device) {
         case Azahar():
           device = emulator!;
           err.writeln('Starting $appName in Azahar (${emulator.executable}).');
         case ConsoleAt(:final address):
-          device = ConsoleDevice(transport(), address);
+          device = ConsoleDevice(selectedTransport, address);
           err.writeln('Sending $appName to ${address.address}.');
         case DiscoverConsole():
-          final console = await _discover(settings, err);
+          final console = await _discover(selectedTransport, settings, err);
           device = console;
           err.writeln('Sending $appName to ${console.address.address}.');
       }
@@ -378,37 +412,34 @@ final class DeviceRunner {
         environment: device.environment,
         arguments: appArguments,
       );
-      Future<DeviceRun> launchAndDispose() async {
-        try {
-          final result = await runOnDevice(
-            device: device,
-            app: build.application,
-            identity: identity,
-            listener: listener,
-            deadlines: RunDeadlines(
-              connect: deadlines.connect,
-              idle: deadlines.idle,
-              timeout: settings.timeout,
-            ),
-            onOutput: onOutput,
-            onError: onError,
-            input: input,
-            cancelled: buildProcesses?.cancelled,
-          );
-          return DeviceRun(build, output, identity, result);
-        } finally {
-          await device.dispose();
-        }
+      Future<DeviceRun> launch() async {
+        final result = await runOnDevice(
+          device: device,
+          app: build.application,
+          identity: identity,
+          listener: listener,
+          deadlines: RunDeadlines(
+            connect: deadlines.connect,
+            idle: deadlines.idle,
+            timeout: settings.timeout,
+          ),
+          onOutput: onOutput,
+          onError: onError,
+          onCleanupError: err.writeln,
+          input: input,
+          cancelled: buildProcesses?.cancelled,
+        );
+        return DeviceRun(build, output, identity, result);
       }
 
       if (emulator != null && buildProcesses != null) {
         return await BuildProcesses.scoped(
           start,
-          (_) => launchAndDispose(),
+          (_) => launch(),
           parent: buildProcesses,
         );
       }
-      return await launchAndDispose();
+      return await launch();
     } on ProcessException catch (error) {
       throw DartbrewException(
         1,
@@ -441,14 +472,14 @@ final class DeviceRunner {
 
   /// The one console that answers discovery within the settings' wait.
   Future<ConsoleDevice> _discover(
+    DeviceTransport selectedTransport,
     DeviceRunSettings settings,
     StringSink prompt,
   ) async {
-    final transport = this.transport();
     return ConsoleDevice(
-      transport,
+      selectedTransport,
       await discoverConsole(
-        transport,
+        selectedTransport,
         wait: settings.wait,
         settle: settle,
         prompt: prompt,

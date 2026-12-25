@@ -12,6 +12,7 @@ import '../errors.dart';
 import '../process/process.dart';
 import '../targets/ctr/azahar.dart';
 import '../targets/ctr/netloader.dart';
+import '../targets/ctr/paired_link.dart';
 import 'run_target.dart';
 
 export '../device/device_runner.dart'
@@ -32,6 +33,7 @@ Command<int> runCommand({
   Map<String, String>? environment,
   ProcessStarter start = startProcess,
   DeviceTransport Function() transport = NetloaderClient.new,
+  DeviceTransport Function() linkTransport = PairedLink.new,
   InternetAddress? listenAddress,
   RunDeadlines deadlines = const RunDeadlines(),
   Duration settle = const Duration(seconds: 1),
@@ -44,6 +46,7 @@ Command<int> runCommand({
     start: start,
     environment: environment,
     transport: transport,
+    linkTransport: linkTransport,
     listenAddress: listenAddress,
     deadlines: deadlines,
     settle: settle,

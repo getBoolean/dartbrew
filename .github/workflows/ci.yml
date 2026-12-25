@@ -19,8 +19,10 @@ jobs:
         run: |
           docker compose config
           docker compose up -d toolchain
+      - name: Build and test dartbrew-link
+        run: docker compose exec -T toolchain make test-link
       - name: Test source locking and build configuration
-        run: docker compose exec -T toolchain python3 -m unittest discover -s toolchain/test -v
+        run: docker compose exec -T toolchain make test-toolchain
       - name: Stop toolchain
         if: always()
         run: docker compose down
@@ -29,25 +31,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Test the launcher on the host
-        run: make -C runtime/ctr host-test
+        run: make test-runtime
   dart:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        package: [dartbrew, release_tools]
-    defaults:
-      run:
-        working-directory: packages/${{ matrix.package }}
+        package: [dartbrew, dartbrew_channels, release_tools]
     steps:
       - uses: actions/checkout@v4
       - name: Read the shipped host Dart SDK version
-        working-directory: .
         run: python3 -c 'import json; print("DART_VERSION=" + json.load(open("release/preview.json"))["host_sdk"])' >> "$GITHUB_ENV"
       - uses: dart-lang/setup-dart@v1
         with:
           sdk: ${{ env.DART_VERSION }}
-      - run: dart pub get --enforce-lockfile
-      - run: dart analyze
-      - run: dart format --output=none --set-exit-if-changed .
-      - run: dart test
+      - run: make check-${{ matrix.package }}

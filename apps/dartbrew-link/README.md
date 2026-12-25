@@ -1,0 +1,105 @@
+# dartbrew-link
+
+An experimental native CTR app for transferring files and starting homebrew
+from a PC. It uses passive FTP with custom SITE commands. Use the included
+Python client for launch and resume. Stock 3dslink uses a different protocol.
+
+## Unattended hardware check
+
+1. In the repository's running Compose toolchain, run `make test-link` at
+   the repository root. From Windows you can use
+   `docker exec ctr-dart-toolchain make test-link`.
+2. Use ftpd or an SD reader to copy `out/dartbrew-link/dartbrew-link.3dsx`
+   to `/3ds/dartbrew-link/dartbrew-link.3dsx` on the SD card. Keep this
+   exact path so the return probe can find the app.
+3. With the SD card mounted, run
+   `python apps/dartbrew-link/client.py HOST pair SD_ROOT`. Replace HOST with
+   the console IPv4 address and SD_ROOT with the drive root. The command
+   provisions `~/.dartbrew-link/HOST.key` and `/3ds/dartbrew-link/pair.key`.
+   Keep both private. Remove the SD key and restart link to revoke access.
+4. Start dartbrew-link under Rosalina. Check for "Paired launches are automatic".
+   Run these commands from the repository root with Python 3.11 or newer.
+
+   ```sh
+   python apps/dartbrew-link/client.py HOST status
+   python apps/dartbrew-link/client.py HOST probe --interrupt
+   python apps/dartbrew-link/client.py HOST probe
+   ```
+
+The first probe deliberately exits early. It checks that the loader comes
+back with `interrupted:<run_id>` and can accept another launch. The second
+probe checks argument delivery, requests a return and passes a unique
+receipt to the new link process. The client reconnects and checks `SITE LAST`
+for that receipt. It never repeats an ambiguous launch. Use `run FILE [args...]`
+to launch another app automatically. Other apps must request their own return.
+
+Paired sessions use `USER auto <client_nonce>` and mutual HMAC-SHA256 over
+fresh nonces for login, `SITE LAST` return receipts, and launches. Launch
+signatures cover the digest and encoded arguments. Any holder of the key can
+launch code without a button press. Keep backups private and only run trusted
+homebrew. For interactive use, run
+`python apps/dartbrew-link/client.py HOST --manual run FILE`, enter the
+displayed code, compare the digest and launch arguments, and press A to approve
+or B to decline. START exits normally.
+
+## Recovery
+
+For paired runs, the Dart launcher sets a one-use return to dartbrew-link
+before starting the VM. It replaces the interruption marker with the run
+ID after normal teardown. The CLI requires a separate terminal result and
+a matching return receipt. An interrupted run cannot count as a pass.
+
+The app also retries network startup while Wi-Fi reconnects. It reopens
+the listener after a network address change. Use X to reconnect immediately
+and START to exit. Check the address on the console if DHCP changed it.
+
+Rosalina starts one homebrew application at a time. Recovery depends on
+the application exiting and the system loading the next target. A system
+exception, a frozen app, a power cut or a failure before the return target
+is set can still require a manual restart. Launch dartbrew-link again from
+Homebrew and check the journal with `client.py HOST log` before rerunning
+an interrupted command.
+
+## Dart SDK
+
+Use a CLI and native SDK built from this checkout. Earlier SDKs lack the return
+path. Allow the console to reach the PC on TCP 17491 for live program output
+and stdin. Select another listener with `--host-port` if needed.
+
+```sh
+dartbrew devices --link
+dartbrew run --link -d HOST --mode aot test/programs/sockets.dart
+dartbrew test --link -d HOST --mode jit
+```
+
+Without `-d`, the CLI checks the addresses in the pairing directory and selects
+a single responding console. The CLI verifies the returned run ID. Omit
+`--link` for Homebrew Launcher. A crash or forced exit can prevent return.
+
+## Transfers
+
+Use `push FILE` to upload without launching, `list` to inspect files, or
+`log` to stream the SDK journal from `sdmc:/ctr-runtime.log`. The client
+retries interrupted uploads twice. Rerun the command after a longer outage.
+Launch requests are sent once. X restarts networking and changes the code.
+
+Use a trusted private LAN. FTP sends the code and data in clear text. One
+client can connect at a time as `link` on TCP 17501, with passive data ports
+17502–17517. Disconnect your FTP client before using the Python client.
+The FTP root is the flat `/3ds/dartbrew-link/files/` inbox. Ordinary uploads
+need a new filename under 64 characters. Use letters, digits, dots, hyphens
+and underscores. Hidden names and double dots are rejected. Use FTP DELE to
+remove stale builds or partial files. The root journal alias is read-only.
+
+The app reserves 1 MiB of free space and caps each upload at 128 MiB.
+`SITE PUT <sha256> <bytes>` returns the resume offset or `ready`.
+REST and STOR write `<sha256>.part`. `SITE COMMIT` checks length, the 3DSX layout and
+the digest of the closed file before renaming it to `<sha256>.3dsx`.
+`SITE RUN <sha256> [hex]` checks the digest again. Arguments are hex-encoded
+NUL-terminated UTF-8 strings. The 1024-byte loader block includes argc and
+the executable path. A matching digest verifies transfer integrity only.
+Approve only builds you trust.
+
+The Linux loopback tests use the built probe as input, simulate SD space
+and record the loader block. They do not exercise console Wi-Fi, SD writes,
+Rosalina or the return path. The app runs separately from the SDK CLI.

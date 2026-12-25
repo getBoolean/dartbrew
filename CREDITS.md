@@ -6,6 +6,10 @@ toolchain, patch and dependency pins are in `toolchain/versions.json`.
 
 ## Software and tools used
 
+- **[Mbed TLS](https://github.com/Mbed-TLS/mbedtls)** provides SHA-256 for
+  dartbrew-link through devkitPro portlibs. The Linux test harness uses OpenSSL.
+  The launcher follows the [Rosalina loader interface](https://github.com/devkitPro/3ds-hbmenu/blob/v2.4.4/source/loaders/rosalina.c).
+
 - **Dart SDK, the Dart project authors:** compiler, VM, core libraries and test
   sources used as the port's upstream foundation. The CTR changes are preserved
   as an ordered patch queue. [Dart SDK](https://github.com/dart-lang/sdk),
