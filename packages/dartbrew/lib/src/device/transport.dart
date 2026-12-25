@@ -22,3 +22,16 @@ abstract interface class DeviceTransport {
     void Function(int sent, int total)? onProgress,
   });
 }
+
+/// A [DeviceTransport] that owns paired discovery messages and verifies that
+/// a launched app returned to its loader with the same run ID.
+abstract interface class ReturningTransport implements DeviceTransport {
+  /// Message written while discovering paired devices within [wait].
+  String discoveryPrompt(Duration wait);
+
+  /// Message reported when no paired device answers within [wait].
+  String notFoundMessage(Duration wait);
+
+  /// Waits for [device] to report that [runId] returned to the loader.
+  Future<void> waitForReturn(InternetAddress device, String runId);
+}

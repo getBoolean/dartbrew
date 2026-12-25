@@ -7,7 +7,7 @@ import '../../device/transport.dart';
 import '../../errors.dart';
 import 'netloader.dart';
 
-/// A console reached through its netloader at [address].
+/// A console reached through the selected upload transport at [address].
 final class ConsoleDevice implements RunDevice {
   final DeviceTransport transport;
   final InternetAddress address;
@@ -26,18 +26,19 @@ final class ConsoleDevice implements RunDevice {
       address.type == this.address.type &&
       address.address == this.address.address;
 
-  /// Uploads [app] under its own file name, so the console saves it as
-  /// `sdmc:/3ds/<name>` and repeated runs overwrite it. The argv carries
-  /// the identity's launcher tokens, including the optional linked values,
-  /// which always equal the values linked into the uploaded app.
+  /// Sends the run identity and remembers it for paired return verification.
   @override
-  Future<void> launch(File app, RunIdentity identity, int hostPort) =>
-      transport.upload(
-        address,
-        app,
-        arguments: identity.launcherArguments(hostPort),
-        onProgress: _reportProgress(),
-      );
+  Future<void> launch(File app, RunIdentity identity, int hostPort) async {
+    await transport.upload(
+      address,
+      app,
+      arguments: identity.launcherArguments(hostPort),
+      onProgress: _reportProgress(),
+    );
+    _runId = identity.runId;
+  }
+
+  String? _runId;
 
   /// Reports each further tenth of the upload, since a large app can take
   /// minutes on console Wi-Fi.
@@ -55,7 +56,13 @@ final class ConsoleDevice implements RunDevice {
   }
 
   @override
-  Future<void> dispose() async {}
+  Future<void> dispose() async {
+    if (transport case final ReturningTransport returning) {
+      if (_runId case final runId?) {
+        await returning.waitForReturn(address, runId);
+      }
+    }
+  }
 }
 
 /// Finds the one console whose netloader answers within [wait].
@@ -70,10 +77,14 @@ Future<InternetAddress> discoverConsole(
   Duration settle = const Duration(seconds: 1),
   required StringSink prompt,
 }) async {
-  prompt.writeln(
-    'Waiting up to ${_seconds(wait)} for a console. Open the netloader in '
-    'Homebrew Launcher on the console (press Y).',
-  );
+  if (transport case final ReturningTransport returning) {
+    prompt.writeln(returning.discoveryPrompt(wait));
+  } else {
+    prompt.writeln(
+      'Waiting up to ${_seconds(wait)} for a console. Open the netloader in '
+      'Homebrew Launcher on the console (press Y).',
+    );
+  }
   final found = <InternetAddress>[];
   final done = Completer<void>();
   Timer? settling;
@@ -102,6 +113,10 @@ Future<InternetAddress> discoverConsole(
     await subscription.cancel();
   }
   if (found.isEmpty) {
+    if (transport case final ReturningTransport returning) {
+      throw DartbrewException(1, returning.notFoundMessage(wait));
+    }
+
     throw DartbrewException(
       1,
       'No console answered within ${_seconds(wait)}. Open Homebrew Launcher '

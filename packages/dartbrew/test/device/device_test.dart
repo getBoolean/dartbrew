@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:dartbrew/src/commands/run.dart';
+import 'package:dartbrew/src/errors.dart';
 import 'package:dartbrew/src/targets/ctr/azahar_device.dart';
 import 'package:dartbrew/src/targets/ctr/console_device.dart';
 import 'package:dartbrew/src/device/device.dart';
@@ -48,8 +49,9 @@ String _passingRun() => [
 final class _FakeDevice implements RunDevice {
   final bool Function(InternetAddress address) accepts;
   final Future<void> Function(int hostPort) onLaunch;
+  final void Function()? onDispose;
 
-  _FakeDevice({required this.accepts, required this.onLaunch});
+  _FakeDevice({required this.accepts, required this.onLaunch, this.onDispose});
 
   @override
   RunEnvironment get environment => RunEnvironment.hardware;
@@ -62,7 +64,9 @@ final class _FakeDevice implements RunDevice {
       onLaunch(hostPort);
 
   @override
-  Future<void> dispose() async {}
+  Future<void> dispose() async {
+    onDispose?.call();
+  }
 }
 
 /// Whether the host closes [socket] within [within].
@@ -84,6 +88,74 @@ DeviceRunSettings _settings(DeviceChoice device) => DeviceRunSettings(
 
 void main() {
   group('host listener', () {
+    test(
+      'keeps the stream failure and refuses a run when the loader does not return',
+      () async {
+        final listener = await ServerSocket.bind(
+          InternetAddress.loopbackIPv4,
+          0,
+        );
+        addTearDown(listener.close);
+        var disposals = 0;
+        final result = await runOnDevice(
+          device: _FakeDevice(
+            accepts: (_) => true,
+            onLaunch: (_) async {},
+            onDispose: () {
+              disposals++;
+              throw const DartbrewException(1, 'Loader did not return');
+            },
+          ),
+          app: File('unused.3dsx'),
+          identity: _identity,
+          listener: listener,
+          deadlines: const RunDeadlines(connect: Duration(milliseconds: 10)),
+        );
+        expect(disposals, 1);
+        expect(result.exit.code, 1);
+        expect(result.verdict.outcome, Outcome.incomplete);
+        expect(result.verdict.reason, contains('never connected back'));
+        expect(result.verdict.reason, contains('Loader did not return'));
+        expect(result.verdict.reason, isNot(contains('.. ')));
+      },
+    );
+    test(
+      'routes dispose errors on launch failure to onCleanupError, not onError',
+      () async {
+        final listener = await ServerSocket.bind(
+          InternetAddress.loopbackIPv4,
+          0,
+        );
+        addTearDown(listener.close);
+        final programErrors = <String>[];
+        final cleanupErrors = <String>[];
+        await expectLater(
+          runOnDevice(
+            device: _FakeDevice(
+              accepts: (_) => true,
+              onLaunch: (_) async =>
+                  throw const DartbrewException(1, 'upload failed'),
+              onDispose: () =>
+                  throw const DartbrewException(1, 'cleanup failed'),
+            ),
+            app: File('unused.3dsx'),
+            identity: _identity,
+            listener: listener,
+            onError: programErrors.add,
+            onCleanupError: cleanupErrors.add,
+          ),
+          throwsA(
+            isA<DartbrewException>().having(
+              (e) => e.message,
+              'message',
+              'upload failed',
+            ),
+          ),
+        );
+        expect(programErrors, isEmpty);
+        expect(cleanupErrors, ['cleanup failed']);
+      },
+    );
     test('closes a connection from a peer the device rejects and streams '
         'the expected peer instead', () async {
       final listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);

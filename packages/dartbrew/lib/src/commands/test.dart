@@ -12,6 +12,7 @@ import '../process/process.dart';
 import '../process/stage_runner.dart';
 import '../targets/ctr/azahar.dart';
 import '../targets/ctr/netloader.dart';
+import '../targets/ctr/paired_link.dart';
 import '../targets/ctr/pipeline.dart';
 import '../targets/ctr/project_pubspec.dart';
 import '../targets/ctr/test_entrypoint.dart';
@@ -37,6 +38,7 @@ Command<int> testCommand({
   Map<String, String>? environment,
   ProcessStarter start = startProcess,
   DeviceTransport Function() transport = NetloaderClient.new,
+  DeviceTransport Function() linkTransport = PairedLink.new,
   InternetAddress? listenAddress,
   RunDeadlines deadlines = const RunDeadlines(),
   Duration settle = const Duration(seconds: 1),
@@ -51,6 +53,7 @@ Command<int> testCommand({
     start: start,
     environment: environment,
     transport: transport,
+    linkTransport: linkTransport,
     listenAddress: listenAddress,
     deadlines: deadlines,
     settle: settle,

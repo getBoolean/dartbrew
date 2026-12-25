@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import '../errors.dart';
 import 'run_identity.dart';
 import 'stream.dart';
 import 'verdict.dart';
@@ -93,8 +94,8 @@ final class RunResult {
 /// Without [input] the host sends nothing and keeps its side open.
 /// Connections from peers [RunDevice.acceptsPeer] rejects are closed without
 /// affecting the run, and connections after the first accepted one are
-/// refused. The listener is left open for the caller to close, and [device]
-/// is not disposed.
+/// refused. The caller owns the listener. This operation owns [device]
+/// through its return handshake, including on launch failure.
 ///
 /// Throws whatever [RunDevice.launch] throws, such as a
 /// `DartbrewException` for a failed upload.
@@ -106,17 +107,46 @@ Future<RunResult> runOnDevice({
   RunDeadlines deadlines = const RunDeadlines(),
   void Function(String text)? onOutput,
   void Function(String text)? onError,
+  void Function(String text)? onCleanupError,
   Stream<List<int>> Function()? input,
   Future<void>? cancelled,
-}) => _DeviceSession(
-  device: device,
-  identity: identity,
-  listener: listener,
-  deadlines: deadlines,
-  onOutput: onOutput,
-  onError: onError,
-  input: input,
-).run(app, cancelled: cancelled);
+}) async {
+  RunResult? result;
+  try {
+    result = await _DeviceSession(
+      device: device,
+      identity: identity,
+      listener: listener,
+      deadlines: deadlines,
+      onOutput: onOutput,
+      onError: onError,
+      input: input,
+    ).run(app, cancelled: cancelled);
+  } finally {
+    try {
+      await device.dispose();
+    } on DartbrewException catch (error) {
+      final observed = result;
+      if (observed == null) {
+        // The launch error remains the primary failure; keep cleanup errors
+        // out of program stdout/stderr (e.g. test --reporter json).
+        onCleanupError?.call(error.message);
+      } else {
+        final primary =
+            (observed.exit.message ??
+                    observed.verdict.reason ??
+                    'App reported ${observed.verdict.outcome.name}')
+                .replaceFirst(RegExp(r'\.+$'), '');
+        final reason = '$primary. ${error.message}';
+        result = RunResult(
+          Verdict(Outcome.incomplete, reason, observed.verdict.output),
+          RunExit(1, reason),
+        );
+      }
+    }
+  }
+  return result!;
+}
 
 final class _PendingPeer {
   final Socket socket;

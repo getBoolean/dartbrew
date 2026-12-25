@@ -18,6 +18,16 @@ If your project uses a different entrypoint, pass its path. The output directory
 
 For a live console run, open Homebrew Launcher, press **Y** to start its netloader, and run `dartbrew run` in your project directory. Use `dartbrew devices` to see available devices, or select a console by IPv4 address with `-d`. Open UDP and TCP port 17491 on the host for discovery and output. Use `--host-port` to select another output port.
 
+For repeated runs on a trusted LAN, follow the [dartbrew-link pairing guide](../apps/dartbrew-link/README.md) once. Keep the key private. Start the paired app on the console, then use the following commands when a single paired device is online.
+
+```sh
+dartbrew devices --link
+dartbrew run --link --mode aot --verdict bin/main.dart
+dartbrew test --link --mode jit
+```
+
+The app requests a return to dartbrew-link after each normal exit. The CLI checks the returned run ID. If the return cannot be confirmed, check the console before launching again. A complete upload alone does not prove that the program ran.
+
 To pass command-line arguments to the program's `main(List<String> arguments)`, pass them after the entrypoint path just as with `dart run`:
 
 ```sh

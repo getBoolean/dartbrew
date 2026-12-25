@@ -17,6 +17,7 @@
 #include "link.h"
 #include "loader.h"
 #include "resource_limits.h"
+#include "rosalina.h"
 #include "ctr/thread_priorities.h"
 #include "stdin_source.h"
 #include "storage.h"
@@ -123,6 +124,14 @@ int main(int argc, char** argv) {
   // __3dslink_host (zero for SD-card and Azahar launches).
   uint8_t link_host[4];
   memcpy(link_host, &__3dslink_host.s_addr, sizeof(link_host));
+  // Only accept --dartbrew-link=<ip> when libctru did not supply an authentic
+  // 3dslink host token; never let argv override an ordinary netloader launch.
+  const bool paired =
+      __3dslink_host.s_addr == 0 && argc > 1 &&
+      strncmp(argv[argc - 1], ctr::kLinkHostPrefix,
+              sizeof(ctr::kLinkHostPrefix) - 1) == 0 &&
+      inet_pton(AF_INET, argv[argc - 1] + sizeof(ctr::kLinkHostPrefix) - 1,
+                link_host) == 1;
   ctr::RunConfig identity;
   ctr::ArgIdentity from_args = ctr::ReadArgs(argc, argv, ctr_program.build, link_host, &identity);
   bool identified = from_args == ctr::ArgIdentity::ok;
@@ -130,6 +139,21 @@ int main(int argc, char** argv) {
     FILE* config = fopen("sdmc:/ctr-runtime-run.cfg", "r");
     identified = ctr::ReadConfig(config, &identity);
     if (config) fclose(config);
+  }
+  // Rosalina consumes the selected target at the next homebrew launch.
+  // An early exit in the runtime must return to the loader without issuing
+  // a receipt. The normal teardown replaces this marker after Report::End.
+  // Never arm return_to_link from a stale ctr-runtime-run.cfg fallback.
+  const bool return_to_link =
+      paired && from_args == ctr::ArgIdentity::ok &&
+      ctr::ValidRunId(identity.run_id);
+  if (return_to_link &&
+      !ctr::ScheduleLaunch(
+          ctr::ReturnToLink(identity.run_id, ctr::LinkReturn::interrupted))) {
+    printf("Could not schedule return to dartbrew-link.\n");
+    fsExit();
+    gfxExit();
+    return 1;
   }
   if (identified) run.args = identity.args;
   // Start soc:U once per identified run before connecting the host link or
@@ -302,6 +326,11 @@ int main(int argc, char** argv) {
   link.Close();
   sockets.Stop();
   if (journal && fclose(journal)) outcome = ctr::Outcome::fail;
+  if (return_to_link && began &&
+      !ctr::ScheduleLaunch(
+          ctr::ReturnToLink(identity.run_id, ctr::LinkReturn::completed))) {
+    outcome = ctr::Outcome::fail;
+  }
   fsExit();
   gfxExit();
   return began && outcome == ctr::Outcome::pass ? 0 : 1;

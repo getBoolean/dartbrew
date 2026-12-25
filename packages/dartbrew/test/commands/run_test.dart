@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:args/command_runner.dart';
 import 'package:crypto/crypto.dart';
+import 'package:dartbrew/src/commands/devices.dart';
 import 'package:dartbrew/src/commands/run.dart';
 import 'package:dartbrew/src/device/device.dart';
 import 'package:dartbrew/src/device/transport.dart';
@@ -786,4 +787,119 @@ void main() {
       expect(r.code, 0, reason: r.err);
     },
   );
+
+  test('--link rejects Azahar with a usage error', () async {
+    final console = await _console(_passing);
+    await expectLater(
+      _run(_loopbackClient(port: console.port), ['--link', '-d', 'azahar']),
+      throwsA(
+        isA<UsageException>().having(
+          (error) => error.message,
+          'message',
+          contains('--link needs a console.'),
+        ),
+      ),
+    );
+  });
+
+  test(
+    'devices --link and run --link use injected ReturningTransport',
+    () async {
+      final console = await _console(_passing);
+      final waited = <String>[];
+      final fakeLink = _FakeReturningTransport(
+        _loopbackClient(port: console.port),
+        onWait: (id) => waited.add(id),
+      );
+      final out = StringBuffer();
+      final err = StringBuffer();
+      final devicesRunner = CommandRunner<int>('dartbrew', '')
+        ..addCommand(
+          devicesCommand(linkTransport: () => fakeLink, out: out, err: err),
+        );
+      expect(await devicesRunner.run(['devices', '--link', '--wait', '1']), 0);
+      expect(out.toString(), contains('127.0.0.1'));
+
+      final sdk = ctrBuildSdk();
+      final runOut = StringBuffer();
+      final runErr = StringBuffer();
+      final runRunner = CommandRunner<int>('dartbrew', '')
+        ..addCommand(
+          runCommand(
+            environment: sdk.environment,
+            start: startBuildStub,
+            linkTransport: () => fakeLink,
+            listenAddress: InternetAddress.loopbackIPv4,
+            deadlines: _deadlines,
+            out: runOut,
+            err: runErr,
+          ),
+        );
+      expect(
+        await runRunner.run([
+          'run',
+          '--link',
+          '--sdk',
+          sdk.root.path,
+          '--project-directory',
+          _project(),
+          '-d',
+          '127.0.0.1',
+        ]),
+        0,
+        reason: runErr.toString(),
+      );
+      expect(waited, hasLength(1));
+
+      runErr.clear();
+      expect(
+        await runRunner.run([
+          'run',
+          '--link',
+          '--sdk',
+          sdk.root.path,
+          '--project-directory',
+          _project(),
+          '-d',
+          '127.0.0.1',
+          'bin/main.dart',
+          '--',
+          'x' * 600,
+        ]),
+        1,
+      );
+      expect(runErr.toString(), contains('Rosalina loader block'));
+    },
+  );
+}
+
+final class _FakeReturningTransport implements ReturningTransport {
+  final NetloaderClient _inner;
+  final void Function(String runId) onWait;
+
+  _FakeReturningTransport(this._inner, {required this.onWait});
+
+  @override
+  String discoveryPrompt(Duration wait) => 'Looking for fake link.';
+
+  @override
+  String notFoundMessage(Duration wait) => 'No fake link.';
+
+  @override
+  Stream<InternetAddress> discover(Duration wait) =>
+      Stream.value(InternetAddress.loopbackIPv4);
+
+  @override
+  Future<void> upload(
+    InternetAddress device,
+    File app, {
+    List<String> arguments = const [],
+    void Function(int sent, int total)? onProgress,
+  }) =>
+      _inner.upload(device, app, arguments: arguments, onProgress: onProgress);
+
+  @override
+  Future<void> waitForReturn(InternetAddress device, String runId) async {
+    onWait(runId);
+  }
 }
