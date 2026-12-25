@@ -57,7 +57,10 @@ final class PackageExecutableTarget extends RunTarget {
     return (target: const DefaultProjectRunTarget(), appArguments: const []);
   }
   final spec = rest.first;
-  final appArguments = rest.length > 1 ? rest.sublist(1) : const <String>[];
+  // The first standalone delimiter separates CLI and program arguments.
+  // A second one belongs to the program, as does every --name token.
+  final start = rest.length > 1 && rest[1] == '--' ? 2 : 1;
+  final appArguments = rest.sublist(start);
   if (spec.isEmpty || spec.contains('\x00')) {
     throw UsageException('Invalid run target "$spec".', usage);
   }

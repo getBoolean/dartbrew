@@ -32,6 +32,7 @@ final class AzaharDevice implements JournalingDevice {
   final Duration pollInterval;
 
   Process? _process;
+  File? _stagedApp;
   int _journalStart = 0;
 
   AzaharDevice({
@@ -98,8 +99,21 @@ final class AzaharDevice implements JournalingDevice {
     _journalStart = journalType == FileSystemEntityType.file
         ? journal.lengthSync()
         : 0;
+    // Azahar does not provide argv[0]. Give the launcher a real guest
+    // executable and a persistent working directory, even for host builds
+    // outside the emulated card. Never overwrite an existing application.
+    final directory = Directory(p.join(sdmcRoot, 'dartbrew-azahar'));
+    if (!runIdPattern.hasMatch(identity.runId) ||
+        FileSystemEntity.isLinkSync(directory.path)) {
+      throw DartbrewException(1, 'Unsafe Azahar application path.');
+    }
+    directory.createSync();
+    final staged = File(p.join(directory.path, '${identity.runId}.3dsx'));
+    staged.createSync(exclusive: true);
+    _stagedApp = staged;
+    await app.copy(staged.path);
     final process = await start(executable, [
-      app.absolute.path,
+      staged.absolute.path,
     ], workingDirectory: workingDirectory);
     _process = process;
     process.stdout.drain<void>().ignore();
@@ -111,11 +125,15 @@ final class AzaharDevice implements JournalingDevice {
     final process = _process;
     if (process == null) throw StateError('Azahar has not been launched.');
     var offset = _journalStart;
+    var totalRead = 0;
+    const maxChunkBytes = 64 * 1024;
+    const maxBytesPerPoll = 256 * 1024;
+    const maxTotalJournalBytes = 16 * 1024 * 1024;
     Timer? poll;
     late final StreamController<List<int>> controller;
 
-    void read() {
-      if (controller.isClosed) return;
+    void read({bool drain = false}) {
+      if (controller.isClosed || totalRead >= maxTotalJournalBytes) return;
       try {
         final file = _journalFile;
         if (FileSystemEntity.typeSync(file.path, followLinks: false) !=
@@ -128,9 +146,25 @@ final class AzaharDevice implements JournalingDevice {
         final handle = file.openSync();
         try {
           handle.setPositionSync(offset);
-          final bytes = handle.readSync(length - offset);
-          offset += bytes.length;
-          if (bytes.isNotEmpty) controller.add(bytes);
+          var readThisPoll = 0;
+          while (offset < length &&
+              totalRead < maxTotalJournalBytes &&
+              (drain || readThisPoll < maxBytesPerPoll)) {
+            final remaining = length - offset;
+            final totalRemaining = maxTotalJournalBytes - totalRead;
+            var toRead = remaining < maxChunkBytes ? remaining : maxChunkBytes;
+            if (toRead > totalRemaining) toRead = totalRemaining;
+            if (!drain) {
+              final pollRemaining = maxBytesPerPoll - readThisPoll;
+              if (toRead > pollRemaining) toRead = pollRemaining;
+            }
+            final bytes = handle.readSync(toRead);
+            if (bytes.isEmpty) break;
+            offset += bytes.length;
+            readThisPoll += bytes.length;
+            totalRead += bytes.length;
+            controller.add(bytes);
+          }
         } finally {
           handle.closeSync();
         }
@@ -146,7 +180,7 @@ final class AzaharDevice implements JournalingDevice {
         process.exitCode.then((_) {
           if (controller.isClosed) return;
           poll?.cancel();
-          read();
+          read(drain: true);
           controller.close();
         });
       },
@@ -161,6 +195,33 @@ final class AzaharDevice implements JournalingDevice {
   /// Closes Azahar if it is running.
   @override
   Future<void> dispose() async {
+    try {
+      await _closeProcess();
+    } finally {
+      final staged = _stagedApp;
+      _stagedApp = null;
+      if (staged != null &&
+          !FileSystemEntity.isLinkSync(staged.parent.path) &&
+          FileSystemEntity.typeSync(staged.path, followLinks: false) ==
+              FileSystemEntityType.file) {
+        try {
+          await staged.delete();
+        } on FileSystemException {
+          // A lingering emulator handle must not mask the run result or error.
+        }
+        try {
+          if (staged.parent.existsSync() &&
+              staged.parent.listSync(followLinks: false).isEmpty) {
+            staged.parent.deleteSync();
+          }
+        } on FileSystemException {
+          // Best-effort cleanup of the empty staging folder.
+        }
+      }
+    }
+  }
+
+  Future<void> _closeProcess() async {
     final process = _process;
     if (process == null) return;
     _process = null;

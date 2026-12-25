@@ -30,6 +30,10 @@ static Dart_Port_DL g_dart_port = ILLEGAL_PORT;
 static HandlerNode* g_handlers = NULL;
 static PendingReplyNode* g_pending_replies = NULL;
 static uint64_t g_next_native_reply_id = 1;
+// Upper 32 bits hold the monotonic messenger generation and lower 32 bits hold
+// the caller's request ID, so delayed replies cannot reach a new port and
+// arbitrary caller IDs cannot exhaust the token space.
+static uint32_t g_generation = 0;
 
 static char* DuplicateN(const char* src, size_t len) {
   char* out = (char*)malloc(len + 1u);
@@ -49,10 +53,12 @@ void dartbrew_channel_free(uint8_t* ptr) { free(ptr); }
 int32_t dartbrew_channel_init(void* dart_api_dl_data, int64_t dart_port) {
   if (dart_api_dl_data == NULL || dart_port == ILLEGAL_PORT) return 0;
   pthread_mutex_lock(&g_mutex);
-  if (Dart_InitializeApiDL(dart_api_dl_data) != 0) {
+  if (g_dart_port != ILLEGAL_PORT || g_generation == UINT32_MAX ||
+      Dart_InitializeApiDL(dart_api_dl_data) != 0) {
     pthread_mutex_unlock(&g_mutex);
     return 0;
   }
+  ++g_generation;
   g_dart_port = (Dart_Port_DL)dart_port;
   pthread_mutex_unlock(&g_mutex);
   return 1;
@@ -145,6 +151,12 @@ int32_t dartbrew_channel_send_to_native(const uint8_t* channel_utf8,
   dartbrew_channel_handler_fn handler = NULL;
   void* userdata = NULL;
   pthread_mutex_lock(&g_mutex);
+  if (g_dart_port == ILLEGAL_PORT || reply_id == 0 ||
+      reply_id > UINT32_MAX) {
+    pthread_mutex_unlock(&g_mutex);
+    return 0;
+  }
+  const uint64_t token = (((uint64_t)g_generation) << 32) | reply_id;
   for (HandlerNode* node = g_handlers; node != NULL; node = node->next) {
     if (strcmp(node->channel, name) == 0) {
       handler = node->handler;
@@ -155,9 +167,11 @@ int32_t dartbrew_channel_send_to_native(const uint8_t* channel_utf8,
   pthread_mutex_unlock(&g_mutex);
 
   if (handler == NULL) return 0;
-  const uint8_t* payload = (data_length >= 0) ? data : NULL;
-  size_t payload_len = (data_length > 0) ? (size_t)data_length : 0u;
-  handler(payload, payload_len, reply_id, userdata);
+  // Dart can pass a null pointer for both null (-1) and empty (0) messages.
+  static const uint8_t empty = 0;
+  const uint8_t* payload = data_length == 0 ? &empty : data;
+  handler(data_length < 0 ? NULL : payload,
+          data_length > 0 ? (size_t)data_length : 0u, token, userdata);
   return 1;
 }
 
@@ -173,7 +187,6 @@ bool dartbrew_channel_reply(uint64_t reply_id,
 
   Dart_CObject id_obj;
   id_obj.type = Dart_CObject_kInt64;
-  id_obj.value.as_int64 = (int64_t)reply_id;
 
   Dart_CObject payload_obj;
   uint8_t empty_byte = 0;
@@ -194,6 +207,13 @@ bool dartbrew_channel_reply(uint64_t reply_id,
   message.value.as_array.values = elements;
 
   pthread_mutex_lock(&g_mutex);
+  const uint32_t generation = (uint32_t)(reply_id >> 32);
+  const uint32_t request_id = (uint32_t)(reply_id & 0xffffffffu);
+  if (generation != g_generation || request_id == 0) {
+    pthread_mutex_unlock(&g_mutex);
+    return false;
+  }
+  id_obj.value.as_int64 = (int64_t)request_id;
   Dart_Port_DL port = g_dart_port;
   bool posted = (port != ILLEGAL_PORT && Dart_PostCObject_DL != NULL)
                     ? Dart_PostCObject_DL(port, &message)
@@ -310,6 +330,9 @@ void dartbrew_channel_reply_to_native(uint64_t reply_id,
                  (size_t)data_length <= DARTBREW_MAX_MESSAGE_BYTES &&
                  (data_length == 0 || data != NULL);
     size_t len = (valid && data_length > 0) ? (size_t)data_length : 0u;
-    callback(valid ? data : NULL, len, valid, userdata);
+    static const uint8_t empty = 0;
+    const uint8_t* payload =
+        (valid && data_length == 0) ? &empty : (valid ? data : NULL);
+    callback(payload, len, valid, userdata);
   }
 }

@@ -124,6 +124,11 @@ Future<Process> startBuildStub(
           File(prefixed('--output=')).writeAsStringSync('kernel bytes');
         case 'snapshot':
           File(prefixed('--assembly=')).writeAsStringSync('aot assembly');
+          if (arguments.any((s) => s.startsWith('--save-debugging-info='))) {
+            File(
+              prefixed('--save-debugging-info='),
+            ).writeAsStringSync('debug data');
+          }
         case 'as':
           File(after('-o')).writeAsStringSync('object');
         case 'ld':

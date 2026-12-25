@@ -67,7 +67,7 @@ void main() {
     expect(doctorHelp.stdout, isNot(contains('3DS')));
     final compileExeHelp = await invoke(['help', 'compile', 'exe']);
     expect(compileExeHelp.exitCode, 0);
-    expect(compileExeHelp.stdout, contains('dartbrew compile [exe]'));
+    expect(compileExeHelp.stdout, contains('dartbrew compile [exe|kernel]'));
   });
 
   test('root --sdk works before subcommands', () async {

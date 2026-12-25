@@ -1,0 +1,62 @@
+diff --git a/runtime/bin/socket_base_ctr.cc b/runtime/bin/socket_base_ctr.cc
+--- a/runtime/bin/socket_base_ctr.cc
++++ b/runtime/bin/socket_base_ctr.cc
+@@ -17,6 +17,7 @@
+ #include <stdio.h>             // NOLINT
+ #include <stdlib.h>            // NOLINT
+ #include <string.h>            // NOLINT
++#include <strings.h>           // NOLINT
+ #include <sys/stat.h>          // NOLINT
+ #include <unistd.h>            // NOLINT
+ 
+@@ -517,31 +518,35 @@
+                                                       int type,
+                                                       OSError** os_error) {
+   ASSERT(*os_error == nullptr);
+-  if (type == SocketAddress::TYPE_IPV6) {
++  // Literal lookup is a value conversion, independent of the families
++  // supported by soc:U for DNS and actual sockets.
++  RawAddr raw = {};
++  const bool localhost = strcasecmp(host, "localhost") == 0 ||
++                         strcasecmp(host, "localhost.") == 0;
++  if (strchr(host, ':') != nullptr &&
++      type != SocketAddress::TYPE_IPV4 &&
++      ParseIPv6Literal(host, &raw.in6.sin6_addr)) {
++    raw.in6.sin6_family = AF_INET6;
++    raw.size = sizeof(sockaddr_in6);
++  } else if (type == SocketAddress::TYPE_IPV6 || strchr(host, ':') != nullptr) {
+     *os_error = new OSError(EAI_FAMILY, gai_strerror(EAI_FAMILY),
+                             OSError::kGetAddressInfo);
+     return nullptr;
+-  }
+-
+-  struct in_addr ipv4_bin;
+-  if (ParseStrictIPv4(host, &ipv4_bin)) {
+-    RawAddr raw;
+-    memset(reinterpret_cast<void*>(&raw), 0, sizeof(raw));
++  } else if (localhost || ParseStrictIPv4(host, &raw.in.sin_addr)) {
++    // Keep the special-use name local and avoid duplicate resolver entries.
++    if (localhost) raw.in.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+     raw.in.sin_family = AF_INET;
+-    raw.in.sin_addr = ipv4_bin;
+     raw.size = sizeof(sockaddr_in);
++  } else {
++    raw.size = 0;
++  }
++  if (raw.size != 0) {
+     auto* addresses = new AddressList<SocketAddress>(1);
+     addresses->SetAt(0, new SocketAddress(raw));
+     return addresses;
+   }
+ 
+-  struct in6_addr ipv6_bin;
+-  if (ParseIPv6Literal(host, &ipv6_bin)) {
+-    *os_error = new OSError(EAI_FAMILY, gai_strerror(EAI_FAMILY),
+-                            OSError::kGetAddressInfo);
+-    return nullptr;
+-  }
+-
++  struct in_addr ipv4_bin;
+   // Reject legacy inet_aton forms like "127.1" or "0x7f.1", matching Linux.
+   if (inet_aton(host, &ipv4_bin) != 0) {
+     *os_error = new OSError(EAI_NONAME, gai_strerror(EAI_NONAME),

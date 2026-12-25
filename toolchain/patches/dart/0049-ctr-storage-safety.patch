@@ -1,0 +1,185 @@
+diff --git a/runtime/bin/path_ctr.h b/runtime/bin/path_ctr.h
+--- a/runtime/bin/path_ctr.h
++++ b/runtime/bin/path_ctr.h
+@@ -40,6 +40,10 @@
+ bool CtrAbsolutePath(const char* cwd, const char* path, char* out,
+                      size_t size);
+ 
++// Compare normalized absolute Dart paths. SD names ignore ASCII case.
++// Device namespaces such as romfs: keep their spelling significant.
++bool CtrSameAbsolutePath(const char* first, const char* second);
++
+ }  // namespace bin
+ }  // namespace dart
+ 
+diff --git a/runtime/bin/path_ctr.cc b/runtime/bin/path_ctr.cc
+--- a/runtime/bin/path_ctr.cc
++++ b/runtime/bin/path_ctr.cc
+@@ -7,7 +7,8 @@
+ 
+ #include "bin/path_ctr.h"
+ 
+-#include <string.h>  // NOLINT
++#include <string.h>   // NOLINT
++#include <strings.h>  // NOLINT
+ 
+ namespace dart {
+ namespace bin {
+@@ -131,6 +132,12 @@
+   return rest != nullptr && AddSegments(rest, out, size, used, &used);
+ }
+ 
++bool CtrSameAbsolutePath(const char* first, const char* second) {
++  return first[0] == '/' && second[0] == '/'
++             ? strcasecmp(first, second) == 0
++             : strcmp(first, second) == 0;
++}
++
+ }  // namespace bin
+ }  // namespace dart
+ 
+diff --git a/runtime/bin/file_ctr.cc b/runtime/bin/file_ctr.cc
+--- a/runtime/bin/file_ctr.cc
++++ b/runtime/bin/file_ctr.cc
+@@ -15,6 +15,9 @@
+ #include <sys/stat.h>  // NOLINT
+ #include <sys/time.h>  // NOLINT
+ #include <unistd.h>    // NOLINT
++
++#include <limits>
++#include <string>
+ 
+ #include "bin/builtin.h"
+ #include "bin/dartutils.h"
+@@ -158,14 +161,27 @@
+   return lseek(handle_->fd(), 0, SEEK_CUR);
+ }
+ 
++// Dart offsets are signed 64-bit integers. A narrowing conversion to
++// newlib's off_t must never turn an invalid seek or truncate into an
++// operation on a different byte of an existing file.
++static bool CheckOffset(int64_t value) {
++  if (value < 0 || value > std::numeric_limits<off_t>::max()) {
++    errno = value < 0 ? EINVAL : EOVERFLOW;
++    return false;
++  }
++  return true;
++}
++
+ bool File::SetPosition(int64_t position) {
+   ASSERT(handle_->fd() >= 0);
+-  return lseek(handle_->fd(), position, SEEK_SET) >= 0;
++  return CheckOffset(position) &&
++         lseek(handle_->fd(), static_cast<off_t>(position), SEEK_SET) >= 0;
+ }
+ 
+ bool File::Truncate(int64_t length) {
+   ASSERT(handle_->fd() >= 0);
+-  return ftruncate(handle_->fd(), length) != -1;
++  return CheckOffset(length) &&
++         ftruncate(handle_->fd(), static_cast<off_t>(length)) != -1;
+ }
+ 
+ bool File::Flush() {
+@@ -373,22 +389,26 @@
+   return false;
+ }
+ 
+-// Whether |a| and |b| name the same entry. CTR file systems have no links or
+-// inode numbers, so equal absolute paths are the same entry.
+-static bool SamePath(const char* a, const char* b) {
++// Both names must already exist. FAT has no links or stable inode numbers.
++// A failed comparison must never authorize removal of the destination.
++static File::Identical ComparePaths(const char* a, const char* b) {
+   char* current = Directory::CurrentNoScope();
+-  if (current == nullptr) {
+-    return false;
+-  }
++  if (current == nullptr) return File::kError;
+   char* first = reinterpret_cast<char*>(malloc(2 * (PATH_MAX + 1)));
+-  char* second = first + PATH_MAX + 1;
+-  const bool same = first != nullptr &&
+-                    CtrAbsolutePath(current, a, first, PATH_MAX + 1) &&
+-                    CtrAbsolutePath(current, b, second, PATH_MAX + 1) &&
+-                    strcmp(first, second) == 0;
++  File::Identical result = File::kError;
++  if (first != nullptr) {
++    char* second = first + PATH_MAX + 1;
++    if (CtrAbsolutePath(current, a, first, PATH_MAX + 1) &&
++        CtrAbsolutePath(current, b, second, PATH_MAX + 1)) {
++      result = CtrSameAbsolutePath(first, second) ? File::kIdentical
++                                                  : File::kDifferent;
++    } else {
++      errno = ENAMETOOLONG;
++    }
++  }
+   free(first);
+   free(current);
+-  return same;
++  return result;
+ }
+ 
+ bool File::Rename(Namespace* namespc,
+@@ -399,18 +419,32 @@
+     SetErrno(type);
+     return false;
+   }
+-  if (SamePath(old_path, new_path)) {
+-    return true;
+-  }
+-  // The console's file system refuses to rename onto an existing file, which
+-  // Dart's rename replaces: remove a file at the destination first.
+-  if (File::GetType(namespc, new_path, true) == kIsFile &&
+-      !File::Delete(namespc, new_path)) {
+-    return false;
+-  }
+   NamespaceScope oldns(namespc, old_path);
+   NamespaceScope newns(namespc, new_path);
+-  return rename(oldns.path(), newns.path()) == 0;
++  if (File::GetType(namespc, new_path, true) != kIsFile) {
++    return rename(oldns.path(), newns.path()) == 0;
++  }
++  const Identical same = ComparePaths(old_path, new_path);
++  if (same != kDifferent) return same == kIdentical;
++  // The SD service refuses to replace an existing file directly. Keep
++  // that file in a private sibling directory until the new name commits.
++  // If even restoration fails, leave the backup available for recovery.
++  const std::string dest(newns.path());
++  const std::string prefix = dest.substr(0, dest.rfind('/') + 1) + ".ctr-";
++  const char* dir = Directory::CreateTemp(namespc, prefix.c_str());
++  if (dir == nullptr) return false;
++  const std::string backup = std::string(dir) + "/old";
++  const bool saved = rename(newns.path(), backup.c_str()) == 0;
++  const bool moved = saved && rename(oldns.path(), newns.path()) == 0;
++  const int error = errno;
++  if (moved) {
++    unlink(backup.c_str());
++  } else if (saved) {
++    rename(backup.c_str(), newns.path());
++  }
++  rmdir(dir);
++  errno = error;
++  return moved;
+ }
+ 
+ bool File::RenameLink(Namespace* namespc,
+@@ -427,6 +461,10 @@
+   if (type != kIsFile) {
+     SetErrno(type);
+     return false;
++  }
++  if (File::GetType(namespc, new_path, true) == kIsFile) {
++    const Identical same = ComparePaths(old_path, new_path);
++    if (same != kDifferent) return same == kIdentical;
+   }
+   NamespaceScope oldns(namespc, old_path);
+   const int old_fd = open(oldns.path(), O_RDONLY);
+@@ -654,7 +692,7 @@
+       return File::kError;
+     }
+   }
+-  return SamePath(file_1, file_2) ? File::kIdentical : File::kDifferent;
++  return ComparePaths(file_1, file_2);
+ }
+ 
+ }  // namespace bin

@@ -1,0 +1,89 @@
+diff --git a/runtime/vm/object.cc b/runtime/vm/object.cc
+--- a/runtime/vm/object.cc
++++ b/runtime/vm/object.cc
+@@ -13,6 +13,10 @@
+ #include "platform/text_buffer.h"
+ #include "platform/unaligned.h"
+ #include "platform/unicode.h"
++#if defined(DART_HOST_OS_CTR)
++#include "unicode/ustring.h"
++#include "vm/exceptions.h"
++#endif
+ #include "vm/bit_vector.h"
+ #include "vm/bootstrap.h"
+ #include "vm/bytecode_reader.h"
+@@ -24864,14 +24868,74 @@
+   return TwoByteString::Transform(mapping, str, space);
+ }
+ 
++#if defined(DART_HOST_OS_CTR)
++// The Dart fast path handles single-character Latin-1 mappings. The slow
++// path needs the full Unicode mapping, including expansions and contextual
++// forms. An empty ICU locale selects the language-independent root rules.
++static StringPtr MapStringCase(const String& input,
++                               bool upper,
++                               Heap::Space space) {
++  if (input.Length() == 0) return input.ptr();
++  Zone* zone = Thread::Current()->zone();
++  String& source = String::Handle(zone, input.ptr());
++  if (source.IsOneByteString()) {
++    source = TwoByteString::New(input, Heap::kNew);
++  }
++  const auto convert = upper ? u_strToUpper : u_strToLower;
++  UErrorCode error = U_ZERO_ERROR;
++  int32_t length;
++  {
++    NoSafepointScope no_safepoint;
++    length = convert(
++        nullptr, 0,
++        reinterpret_cast<const UChar*>(TwoByteString::DataStart(source)),
++        source.Length(), "", &error);
++  }
++  if (error == U_MEMORY_ALLOCATION_ERROR || length > String::kMaxElements) {
++    Exceptions::ThrowOOM();
++  }
++  if (error != U_BUFFER_OVERFLOW_ERROR || length <= 0) {
++    Exceptions::ThrowArgumentError(input);
++  }
++  const String& result =
++      String::Handle(zone, TwoByteString::New(length, space));
++  error = U_ZERO_ERROR;
++  int32_t written;
++  {
++    NoSafepointScope no_safepoint;
++    written = convert(
++        reinterpret_cast<UChar*>(TwoByteString::DataStart(result)), length,
++        reinterpret_cast<const UChar*>(TwoByteString::DataStart(source)),
++        source.Length(), "", &error);
++  }
++  if (error == U_MEMORY_ALLOCATION_ERROR) Exceptions::ThrowOOM();
++  if (U_FAILURE(error) || written != length) {
++    Exceptions::ThrowArgumentError(input);
++  }
++  if (source.Equals(result)) return input.ptr();
++  for (int32_t i = 0; i < length; i++) {
++    if (!Utf::IsLatin1(result.CharAt(i))) return result.ptr();
++  }
++  return String::SubString(result, 0, length, space);
++}
++#endif
++
+ StringPtr String::ToUpperCase(const String& str, Heap::Space space) {
++#if defined(DART_HOST_OS_CTR)
++  return MapStringCase(str, true, space);
++#else
+   // TODO(cshapiro): create a fast-path for OneByteString instances.
+   return Transform(CaseMapping::ToUpper, str, space);
++#endif
+ }
+ 
+ StringPtr String::ToLowerCase(const String& str, Heap::Space space) {
++#if defined(DART_HOST_OS_CTR)
++  return MapStringCase(str, false, space);
++#else
+   // TODO(cshapiro): create a fast-path for OneByteString instances.
+   return Transform(CaseMapping::ToLower, str, space);
++#endif
+ }
+ 
+ bool String::ParseDouble(const String& str,

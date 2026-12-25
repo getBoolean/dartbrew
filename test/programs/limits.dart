@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
@@ -12,7 +13,17 @@ Future<void> _holdIsolate(SendPort readyPort) async {
   }
 }
 
-Future<void> main() async {
+Future<void> main() =>
+    exerciseLimits(measure: const bool.fromEnvironment('MEASURE_LIMITS'));
+
+/// The standalone fixture needs no native module. The resource probe samples
+/// the kernel's thread counters while the same isolates and buffers are live.
+Future<void> exerciseLimits({
+  required bool measure,
+  void Function()? sampleThreads,
+}) async {
+  final baseline = measure ? ProcessInfo.currentRss : 0;
+  var peak = baseline;
   // 1. Exhaust Dart old-gen heap until OutOfMemoryError is caught, clear
   //    retained chunks before printing/allocating, and verify recovery.
   var caughtOom = false;
@@ -26,6 +37,7 @@ Future<void> main() async {
       block[block.length - 1] = 0x5a;
       chunks.add(block);
       allocatedChunks++;
+      if (measure) peak = ProcessInfo.maxRss;
     }
   } on OutOfMemoryError {
     chunks.clear();
@@ -37,6 +49,12 @@ Future<void> main() async {
   postOom[postOom.length - 1] = 9;
   final recovered = caughtOom && allocatedChunks > 0 && postOom[0] == 7;
   print('oom:$caughtOom:$recovered');
+  if (measure) {
+    print(
+      'memory:baseline=$baseline peak=$peak '
+      'retained=${allocatedChunks * 256 * 1024}',
+    );
+  }
 
   // 2. Spawn up to CTR's 32 live child-isolate limit and verify the 33rd fails
   //    with a catchable IsolateSpawnException, then drain and spawn again.
@@ -70,6 +88,8 @@ Future<void> main() async {
         if (await readyIterator.moveNext()) {
           stopPorts.add(readyIterator.current! as SendPort);
           spawned++;
+          if (measure) peak = ProcessInfo.maxRss;
+          sampleThreads?.call();
         }
       }
     } on IsolateSpawnException {
@@ -107,4 +127,7 @@ Future<void> main() async {
     }
   }
   print('isolates:${spawned == limit}:$hitLimit:${reused == 42}');
+  if (measure) {
+    print('children:live=$spawned peak=$peak');
+  }
 }

@@ -11,6 +11,8 @@
 #include <unistd.h>
 #include <vector>
 #include "bin/dart_io_api.h"
+#include "bin/dartutils.h"
+#include "bin/socket.h"
 #include "embedder.h"
 #include "input.h"
 #include "keyboard.h"
@@ -27,6 +29,9 @@
 // Supplied by the AOT/JIT packaging layer. Linked image/kernel ownership remains
 // with that layer until this launcher has joined the runner and cleaned the VM.
 extern const ctr::Program ctr_program;
+// Optional, zero-terminated list of NUL-terminated options in the read-only
+// program payload. Older payloads and ordinary builds omit this symbol.
+extern "C" const char ctr_vm_options[] __attribute__((weak));
 // Reserve real main-stack space for VM initialization; measure it on the device.
 extern "C" {
 u32 __stacksize__ = 512 * 1024;
@@ -47,6 +52,7 @@ struct Run {
   std::vector<std::string> args;
   std::atomic<bool> done{false};
   std::atomic<bool> keepalives_done{false};
+  LightEvent keepalives_stop{};
   dart::ThreadJoinId join = dart::OSThread::kInvalidThreadJoinId;
 };
 void Execute(dart::uword parameter) {
@@ -73,17 +79,28 @@ intptr_t ReadStdin(uint8_t* buffer, intptr_t length) {
   hooks.report->Flush();
   return hooks.input->Read(buffer, length);
 }
-void Exited(int64_t code) { hooks.runner->Exit(code); }
-// Dart threads and this main thread run on core 0 at kApplicationPriority, so
-// a CPU-bound program would starve a main-loop keepalive; a thread at
-// kServicePriority preempts it.
+// Release blocked dart:io calls before waiting for the application thread
+// or the VM. A child isolate can call exit while its parent is asleep.
+void StopBlockingIo() {
+  hooks.input->Stop();
+  dart::bin::InterruptCtrSleeps();
+}
+void Exited(int64_t code) {
+  hooks.runner->Exit(code);
+  StopBlockingIo();
+}
+// CPU-bound workers share core 0 with the main loop. Keepalives must still
+// reach the host when those workers are busy or Dart is in a native call.
 void SendKeepalives(void* parameter) {
   auto* run = static_cast<Run*>(parameter);
-  while (!run->keepalives_done.load(std::memory_order_acquire)) {
-    svcSleepThread(2000000000LL);
-    if (!run->keepalives_done.load(std::memory_order_acquire)) {
-      run->report.Keepalive();
+  constexpr int64_t kKeepaliveIntervalNanos = 2000000000LL;
+  for (;;) {
+    LightEvent_WaitTimeout(&run->keepalives_stop, kKeepaliveIntervalNanos);
+    if (LightEvent_TryWait(&run->keepalives_stop) != 0 ||
+        run->keepalives_done.load(std::memory_order_acquire)) {
+      break;
     }
+    run->report.Keepalive();
   }
 }
 bool Entropy(uint8_t* buffer, intptr_t length) {
@@ -110,28 +127,20 @@ int main(int argc, char** argv) {
   Result filesystem = fsInit();
   if (R_FAILED(filesystem)) { gfxExit(); return 1; }
   Run run;
-  // Directory.current starts in the application's folder from argv[0], or at
-  // the SD card root when argv names none (KTD6).
-  const char* executable = argc > 0 ? argv[0] : nullptr;
-  const std::string folder = ctr::AppFolder(executable);
-  const bool in_folder = chdir(folder.empty() ? "sdmc:/" : folder.c_str()) == 0;
-  // Platform.script and Platform.executable: the application file, in the
-  // path model's form for the script. Without argv both are empty, and
-  // Platform.script is then Uri.base.
-  if (!folder.empty()) run.script = executable + strlen("sdmc:");
-  else if (executable) run.script = executable;
   // libctru's default argv setup moved the netloader's trailing host token into
   // __3dslink_host (zero for SD-card and Azahar launches).
   uint8_t link_host[4];
   memcpy(link_host, &__3dslink_host.s_addr, sizeof(link_host));
   // Only accept --dartbrew-link=<ip> when libctru did not supply an authentic
-  // 3dslink host token; never let argv override an ordinary netloader launch.
+  // 3dslink host token; never let argv override an ordinary netloader launch or
+  // accept the unspecified 0.0.0.0 address.
   const bool paired =
       __3dslink_host.s_addr == 0 && argc > 1 &&
       strncmp(argv[argc - 1], ctr::kLinkHostPrefix,
               sizeof(ctr::kLinkHostPrefix) - 1) == 0 &&
       inet_pton(AF_INET, argv[argc - 1] + sizeof(ctr::kLinkHostPrefix) - 1,
-                link_host) == 1;
+                link_host) == 1 &&
+      (link_host[0] | link_host[1] | link_host[2] | link_host[3]) != 0;
   ctr::RunConfig identity;
   ctr::ArgIdentity from_args = ctr::ReadArgs(argc, argv, ctr_program.build, link_host, &identity);
   bool identified = from_args == ctr::ArgIdentity::ok;
@@ -146,6 +155,7 @@ int main(int argc, char** argv) {
   // Never arm return_to_link from a stale ctr-runtime-run.cfg fallback.
   const bool return_to_link =
       paired && from_args == ctr::ArgIdentity::ok &&
+      identity.environment == "hardware" &&
       ctr::ValidRunId(identity.run_id);
   if (return_to_link &&
       !ctr::ScheduleLaunch(
@@ -181,7 +191,19 @@ int main(int argc, char** argv) {
   ctr::StdinSource standard_input(link.connected() ? static_cast<ctr::Source&>(link) : keyboard);
   hooks = {&run.report, &standard_input, &run.runner};
   if (began) {
-    if (!in_folder) run.report.Output("CTR working directory could not be set");
+    // Report::Begin validated the run ID. Azahar omits argv[0], so the CLI
+    // stages the executable on the guest SD card under this run's ID.
+    const char* executable = argc > 0 ? argv[0] : nullptr;
+    std::string staged;
+    if (identity.environment == "azahar") {
+      staged = "sdmc:/dartbrew-azahar/" + identity.run_id + ".3dsx";
+      if (access(staged.c_str(), F_OK) == 0) executable = staged.c_str();
+    }
+    const std::string folder = ctr::AppFolder(executable);
+    if (chdir(folder.empty() ? "sdmc:/" : folder.c_str()) != 0)
+      run.report.Output("CTR working directory could not be set");
+    if (!folder.empty()) run.script = executable + strlen("sdmc:");
+    else if (executable) run.script = executable;
     if (!ctr::ClearDirectory(kTemp))
       run.report.Output("CTR temporary directory sdmc:/dartbrew/tmp could not be cleared");
     const bool input_ready = input.Start();
@@ -210,24 +232,42 @@ int main(int argc, char** argv) {
     }
     const bool precompiled = Dart_IsPrecompiledRuntime();
     bool mode = !strcmp(ctr_program.build.mode, precompiled ? "aot" : "jit");
-    const bool start = mode && input_ready && romfs_ready;
+    bool start = mode && input_ready && romfs_ready;
     // Match the SDK launcher: AOT sets --precompilation, both modes forward
     // --enable_asserts when enabled, and both enforce bounded CTR heap limits
     // derived from available C heap so exhaustion throws OutOfMemoryError.
     const ctr::HeapBudget heap_budget =
         ctr::ComputeHeapBudget(QueryAvailableCHeapBytes(), precompiled);
     const ctr::HeapFlagStrings heap_flags = ctr::FormatHeapFlags(heap_budget);
-    const char* vm_flags[4];
-    int vm_flag_count = 0;
-    if (precompiled) vm_flags[vm_flag_count++] = "--precompilation";
+    std::vector<const char*> vm_flags;
+    if (precompiled) vm_flags.push_back("--precompilation");
     if ((ctr_program.flags & ctr::kProgramEnableAsserts) != 0) {
-      vm_flags[vm_flag_count++] = "--enable_asserts";
+      vm_flags.push_back("--enable_asserts");
     }
-    vm_flags[vm_flag_count++] = heap_flags.old_gen;
-    vm_flags[vm_flag_count++] = heap_flags.new_gen;
+    vm_flags.push_back(heap_flags.old_gen);
+    vm_flags.push_back(heap_flags.new_gen);
+    for (const char* flag = ctr_vm_options; flag && *flag;
+         flag += strlen(flag) + 1) {
+      if (!ctr::FitsHeapBudget(flag, heap_budget)) {
+        run.report.Output("Requested Dart heap exceeds the launch budget");
+        start = false;
+        break;
+      }
+      // The SDK's standalone launcher consumes these in main_options.cc.
+      if (strcmp(flag, "--short_socket_read") == 0) {
+        dart::bin::Socket::set_short_socket_read(true);
+      } else if (strcmp(flag, "--short_socket_write") == 0) {
+        dart::bin::Socket::set_short_socket_write(true);
+      } else if (strcmp(flag, "--disable-exit") == 0) {
+        run.group.disable_exit = true;
+      } else if (strcmp(flag, "--compile_all") == 0) {
+        run.group.compile_all = true;
+      } else {
+        vm_flags.push_back(flag);
+      }
+    }
     char* error =
-        start ? Dart_SetVMFlags(vm_flag_count, vm_flag_count ? vm_flags : nullptr)
-              : nullptr;
+        start ? Dart_SetVMFlags(vm_flags.size(), vm_flags.data()) : nullptr;
     if (!mode) run.report.Output("artifact mode differs from linked runtime");
     if (error) { run.report.Output(error); free(error); }
     else if (start) {
@@ -251,6 +291,12 @@ int main(int argc, char** argv) {
       params.create_group = ctr::Embedder::CreateIsolateGroup;
       params.initialize_isolate = ctr::Embedder::InitializeChildIsolate;
       params.cleanup_isolate = ctr::Embedder::CleanupChildIsolate;
+      params.cleanup_group = ctr::Embedder::CleanupGroup;
+      // NativeRuntime writes heap snapshots through the embedder.
+      params.file_open = dart::bin::DartUtils::OpenFile;
+      params.file_read = dart::bin::DartUtils::ReadFile;
+      params.file_write = dart::bin::DartUtils::WriteFile;
+      params.file_close = dart::bin::DartUtils::CloseFile;
       params.entropy_source = Entropy;
       // No service/kernel isolate or executable-page probe.
       error = Dart_Initialize(&params);
@@ -258,29 +304,35 @@ int main(int argc, char** argv) {
       else initialized = true;
       if (initialized) {
         Thread keepalives = nullptr;
-        if (dart::OSThread::TryStart("CTR application", Execute,
-                                     reinterpret_cast<dart::uword>(&run)) !=
-            0) {
+        // Keep the root isolate responsive while workers share core 0.
+        // TryStartOnProcessor retries on core 0 if core 2 is unavailable.
+        if (dart::OSThread::TryStartOnProcessor(
+                "CTR application", Execute, reinterpret_cast<dart::uword>(&run),
+                2) != 0) {
           run.report.Output("application runner creation failed");
         } else {
           bool input_lost = false;
+          LightEvent_Init(&run.keepalives_stop, RESET_STICKY);
           keepalives = threadCreate(SendKeepalives, &run, 4 * 1024,
                                     dart::ctr::kServicePriority, 0, false);
-          // Stopping also ends stdin, so a program blocked reading it returns.
+          if (!keepalives) {
+            run.report.Output("CTR keepalive thread could not start");
+          }
+          // The same stop path covers application and child isolates.
           while (!run.done.load(std::memory_order_acquire)) {
             if (!aptMainLoop()) {
               run.runner.RequestStop();
-              standard_input.Stop();
+              StopBlockingIo();
             } else if (!input_lost) {
               u32 keys = 0;
               if (!input.Poll(&keys)) {
                 input_lost = true;
                 cleanup = false;
                 run.runner.Fail();
-                standard_input.Stop();
+                StopBlockingIo();
               } else if (keys & KEY_START) {
                 run.runner.RequestStop();
-                standard_input.Stop();
+                StopBlockingIo();
               }
             }
             // A stdin read without a host link opens the keyboard here.
@@ -291,14 +343,15 @@ int main(int argc, char** argv) {
           if (input_lost)
             run.report.Output("CTR input shared memory became unavailable");
         }
-        // Reject late child-isolate spawns, unblock any child waiting on stdin,
+        // Reject late spawns, wake children blocked on stdin or sleep,
         // then shut down the VM (killing and joining remaining child isolates
         // while EventHandler, IOService, Report, and keepalives remain alive).
         run.group.BeginShutdown();
-        standard_input.Stop();
+        StopBlockingIo();
         error = Dart_Cleanup();
         if (error) { cleanup = false; run.report.Output(error); free(error); }
         run.keepalives_done.store(true, std::memory_order_release);
+        LightEvent_Signal(&run.keepalives_stop);
         if (keepalives) {
           threadJoin(keepalives, U64_MAX);
           threadFree(keepalives);

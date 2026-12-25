@@ -45,6 +45,15 @@ void _waitingWorker(SendPort replyTo) {
   replyTo.send(port.sendPort);
 }
 
+void _busyWorker(SendPort replyTo) {
+  final deadline = Stopwatch()..start();
+  replyTo.send('started');
+  // The bound turns a missed scheduling interrupt into a failure rather than
+  // leaving an unkillable loop on the console.
+  while (deadline.elapsedMilliseconds < 5000) {}
+  replyTo.send('ran to completion');
+}
+
 void _errorWorker(Object? _) {
   throw StateError('worker-boom');
 }
@@ -126,6 +135,23 @@ Future<void> main() async {
   await killExit.first;
   print('kill:ok');
 
+  final busyEvents = ReceivePort();
+  final busy = await Isolate.spawn(
+    _busyWorker,
+    busyEvents.sendPort,
+    onExit: busyEvents.sendPort,
+  );
+  try {
+    await for (final event in busyEvents) {
+      if (event == null) break;
+      if (event != 'started') throw StateError('Busy isolate starved parent');
+      busy.kill(priority: Isolate.immediate);
+    }
+  } finally {
+    busyEvents.close();
+  }
+  print('kill-busy:ok');
+
   // 7. Error listener with errorsAreFatal: false.
   final errorPort = ReceivePort();
   final errExit = ReceivePort();
@@ -155,7 +181,7 @@ Future<void> main() async {
   final squares = await Future.wait(fanOutFutures);
   print('fan-out:${squares.join(',')}');
 
-  // 9. Isolate.spawnUri fails cleanly with a catchable IsolateSpawnException.
+  // 9. A missing script must fail cleanly in both AOT and JIT.
   String spawnUriResult = 'unexpected';
   try {
     await Isolate.spawnUri(Uri.parse('file:///missing.dart'), const [], null);

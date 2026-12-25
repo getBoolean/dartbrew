@@ -54,6 +54,9 @@ enum RunEnvironment {
   host,
 }
 
+/// Lowercase 32-hex-digit run ID format used across receipts and staging paths.
+final runIdPattern = RegExp(r'^[a-f0-9]{32}$');
+
 /// A new random 32-hex-digit run ID.
 String newRunId([Random? random]) {
   final source = random ?? Random.secure();

@@ -58,12 +58,14 @@ List<String> kernelArguments(
   required String entry,
   Map<String, String> defines = const {},
   bool enableAsserts = false,
+  List<String> experiments = const [],
   String? verbosity,
   String? nativeAssets,
   String? writeNativeSymbols,
 }) => [
   if (mode == BuildMode.aot) '--aot',
   if (enableAsserts) '--enable-asserts',
+  if (experiments.isNotEmpty) '--enable-experiment=${experiments.join(',')}',
   if (verbosity != null) '--verbosity=$verbosity',
   if (nativeAssets != null) '--native-assets=$nativeAssets',
   if (writeNativeSymbols != null) '--write-native-symbols=$writeNativeSymbols',
@@ -161,7 +163,13 @@ String programAssembly(
   int kernelSize, {
   bool hasRomfs = false,
   bool enableAsserts = false,
+  List<String> vmOptions = const [],
 }) {
+  for (final option in vmOptions) {
+    if (!supportsCtrVmOption(option)) {
+      throw ArgumentError.value(option, 'vmOptions');
+    }
+  }
   final payload = mode == 'aot'
       ? '_kDartSnapshotData, _kDartSnapshotText, 0, 0'
       : '0, 0, ctr_kernel, $kernelSize';
@@ -172,6 +180,16 @@ String programAssembly(
     'ctr_compatibility': compatibility,
     'ctr_build_id': buildId,
   };
+  final strings = [
+    for (final MapEntry(:key, :value) in values.entries)
+      '$key:\n.asciz ${jsonEncode(value)}',
+    if (vmOptions.isNotEmpty) ...[
+      '.global ctr_vm_options',
+      'ctr_vm_options:',
+      for (final option in vmOptions) '.asciz ${jsonEncode(option)}',
+      '.byte 0',
+    ],
+  ];
   return '''.section .rodata.ctr_program,"a",%progbits
 .balign 4
 .global ctr_program
@@ -181,10 +199,91 @@ ctr_program:
 .word ctr_fixture, ctr_mode, ctr_compatibility, ctr_build_id
 .word $flags
 .size ctr_program, 36
-${values.entries.map((e) => '${e.key}:\n.asciz ${jsonEncode(e.value)}').join('\n')}
+${strings.join('\n')}
 .section .note.GNU-stack,"",%progbits
 ''';
 }
+
+File _packageConfig(String project, BuildOptions options) {
+  final explicit = options.packagesPath;
+  if (explicit != null) return File(explicit);
+  validateSafePubProject(project);
+  return File(p.join(project, '.dart_tool', 'package_config.json'));
+}
+
+Future<void> _resolvePackages(
+  SdkStageRunner run,
+  String project,
+  BuildOptions options,
+  bool offline,
+) async {
+  if (options.packagesPath != null ||
+      FileSystemEntity.typeSync(
+            p.join(project, 'pubspec.yaml'),
+            followLinks: false,
+          ) !=
+          FileSystemEntityType.file) {
+    return;
+  }
+  await run(
+    'dart',
+    ['pub', 'get', if (offline) '--offline'],
+    'packages',
+    cwd: project,
+  );
+}
+
+Future<void> _compileKernel(
+  SdkStageRunner run, {
+  required BuildMode mode,
+  required File packageConfig,
+  required String output,
+  required String entry,
+  required BuildOptions options,
+  String? nativeAssets,
+  String? writeNativeSymbols,
+}) => run(
+  'kernel',
+  kernelArguments(
+    run.sdk,
+    mode: mode,
+    packageConfig: packageConfig,
+    output: output,
+    entry: entry,
+    defines: options.defines,
+    enableAsserts: options.enableAsserts,
+    experiments: options.experiments,
+    verbosity: options.verbosity,
+    nativeAssets: nativeAssets,
+    writeNativeSymbols: writeNativeSymbols,
+  ),
+  'kernel',
+);
+
+/// Builds a standalone CTR kernel for a JIT isolate. The parent application
+/// owns all assets and native libraries, including this kernel if bundled.
+Future<void> buildCtrKernel({
+  required NativeSdk sdk,
+  required String project,
+  required String entry,
+  required String output,
+  required Directory work,
+  required BuildOptions options,
+  required bool offline,
+  required ProcessStarter start,
+}) => BuildProcesses.scoped(start, (processes) async {
+  final packages = _packageConfig(project, options);
+  final run = SdkStageRunner(sdk, work, start: processes.start);
+  await _resolvePackages(run, project, options, offline);
+  await _compileKernel(
+    run,
+    mode: BuildMode.jit,
+    packageConfig: packages,
+    output: output,
+    entry: entry,
+    options: options,
+  );
+});
 
 /// Compiles [request] into its CTR `.3dsx` binary.
 ///
@@ -218,13 +317,22 @@ Future<CtrBuild> buildCtrApplication(
   final nativeConfig = readCtrNativeConfig(project);
 
   final buildOptions = request.buildOptions;
-  final explicitPackages = buildOptions.packagesPath;
-  if (explicitPackages == null) {
-    validateSafePubProject(project);
+  final aot = mode == BuildMode.aot;
+  if (!aot &&
+      buildOptions.vmOptions.any(
+        (s) =>
+            s.replaceAll('_', '-') ==
+            '--always-generate-trampolines-for-testing',
+      )) {
+    throw const FormatException('Branch trampoline testing requires AOT.');
   }
-  final packageConfig = File(
-    explicitPackages ?? p.join(project, '.dart_tool', 'package_config.json'),
-  );
+  final debugInfo = buildOptions.vmOptions.contains(ctrDebugInfoOption)
+      ? File(p.join(work.path, 'debug.so'))
+      : null;
+  if (debugInfo != null && !aot) {
+    throw const FormatException('Separate debugging information requires AOT.');
+  }
+  final packageConfig = _packageConfig(project, buildOptions);
 
   final run = SdkStageRunner(sdk, work, start: processes.start);
   final devkitPro = await DevkitPro.discover(
@@ -233,27 +341,15 @@ Future<CtrBuild> buildCtrApplication(
   );
   final advice = devkitPro.mismatchAdvice(sdk.manifest.runtime.devkitPro);
   final toolchain = CtrToolchainConfig.resolve(devkitPro: devkitPro, sdk: sdk);
-  final aot = mode == BuildMode.aot;
 
-  if (explicitPackages == null &&
-      FileSystemEntity.typeSync(
-            p.join(project, 'pubspec.yaml'),
-            followLinks: false,
-          ) ==
-          FileSystemEntityType.file) {
-    await run(
-      'dart',
-      ['pub', 'get', if (request.offline) '--offline'],
-      'packages',
-      cwd: project,
-    );
-  }
+  await _resolvePackages(run, project, buildOptions, request.offline);
 
   Future<String> runToolOutput(String toolName, List<String> args) =>
       processes.run(devkitPro.tool(toolName), args);
 
   final hookResult = await runCtrBuildHooks(
     sdk: sdk,
+    projectRoot: Directory(project),
     toolchain: toolchain,
     packageConfig: packageConfig,
     nativeConfig: nativeConfig,
@@ -280,12 +376,6 @@ Future<CtrBuild> buildCtrApplication(
     compiledNative.sharedLibraries,
     hookResult.sharedLibraries,
   );
-  final romfsTree = _mergeRomfsWithSharedLibraries(
-    declaredAssets,
-    allSharedLibraries,
-  );
-  final romfs = romfsTree == null ? null : encodeRomfs(romfsTree);
-  final romfsHash = romfs == null ? null : sha256.convert(romfs).toString();
 
   final hasNativeWork =
       !nativeConfig.isEmpty ||
@@ -294,27 +384,32 @@ Future<CtrBuild> buildCtrApplication(
   final nativeSymbolsFile = File(p.join(work.path, 'native_symbols.json'));
 
   final kernel = p.join(work.path, 'application.dill');
-  await run(
-    'kernel',
-    kernelArguments(
-      sdk,
-      mode: mode,
-      packageConfig: packageConfig,
-      output: kernel,
-      entry: entry,
-      defines: buildOptions.defines,
-      enableAsserts: buildOptions.enableAsserts,
-      verbosity: buildOptions.verbosity,
-      nativeAssets: hookResult.nativeAssetsFile?.path,
-      writeNativeSymbols: nativeSymbolsFile.path,
-    ),
-    'kernel',
+  await _compileKernel(
+    run,
+    mode: mode,
+    packageConfig: packageConfig,
+    output: kernel,
+    entry: entry,
+    options: buildOptions,
+    nativeAssets: hookResult.nativeAssetsFile?.path,
+    writeNativeSymbols: nativeSymbolsFile.path,
   );
   final assembly = File(p.join(work.path, 'payload.S'));
   if (aot) {
+    debugInfo?.createSync(exclusive: true);
     await run('snapshot', [
       '--snapshot_kind=app-aot-assembly',
+      if (debugInfo != null) '--save-debugging-info=${debugInfo.path}',
       if (buildOptions.enableAsserts) '--enable_asserts',
+      // The pinned dartkp test configuration only applies the JIT
+      // optimization counter threshold to the runtime.
+      for (final flag in buildOptions.vmOptions)
+        if (flag != ctrDebugInfoOption &&
+            !isCtrLauncherOption(flag) &&
+            !flag
+                .replaceAll('_', '-')
+                .startsWith('--optimization-counter-threshold='))
+          flag,
       '--assembly=${assembly.path}',
       kernel,
     ], 'snapshot');
@@ -325,6 +420,9 @@ Future<CtrBuild> buildCtrApplication(
     );
   }
 
+  final romfsTree = _mergeRomfs(declaredAssets, allSharedLibraries, debugInfo);
+  final romfs = romfsTree == null ? null : encodeRomfs(romfsTree);
+  final romfsHash = romfs == null ? null : sha256.convert(romfs).toString();
   final runtime = sdk.manifest.runtime;
   final profile = switch (mode) {
     BuildMode.aot => runtime.aot,
@@ -402,9 +500,12 @@ Future<CtrBuild> buildCtrApplication(
             mode.name,
             fixture,
             payloadHash,
-            ?romfsHash,
-            ?nativeDigest,
+            if (romfsHash != null) {'romfs': romfsHash},
+            if (nativeDigest != null) {'native': nativeDigest},
             if (buildOptions.enableAsserts) 'asserts',
+            if (buildOptions.experiments.isNotEmpty)
+              {'experiments': buildOptions.experiments},
+            if (buildOptions.vmOptions.isNotEmpty) buildOptions.vmOptions,
           ]),
         ),
       )
@@ -419,6 +520,12 @@ Future<CtrBuild> buildCtrApplication(
         File(kernel).lengthSync(),
         hasRomfs: romfs != null,
         enableAsserts: buildOptions.enableAsserts,
+        vmOptions: [
+          for (final flag in buildOptions.vmOptions)
+            if (flag != ctrDebugInfoOption &&
+                (!aot || !isCtrCompilerOption(flag)))
+              flag,
+        ],
       ),
     );
   for (final source in [assembly, program]) {
@@ -513,13 +620,28 @@ List<StagedSharedLibrary> _mergeSharedLibraries(
   return List.unmodifiable(merged);
 }
 
-RomfsAssetTree? _mergeRomfsWithSharedLibraries(
+RomfsAssetTree? _mergeRomfs(
   RomfsAssetTree? assets,
   List<StagedSharedLibrary> sharedLibraries,
+  File? debugInfo,
 ) {
-  if (sharedLibraries.isEmpty) return assets;
-  final dirs = <String>{if (assets != null) ...assets.directories, 'lib'};
+  if (sharedLibraries.isEmpty && debugInfo == null) return assets;
+  final dirs = <String>{
+    if (assets != null) ...assets.directories,
+    if (sharedLibraries.isNotEmpty) 'lib',
+  };
   final files = <String, Uint8List>{if (assets != null) ...assets.files};
+  if (debugInfo != null) {
+    if (files.containsKey('debug.so') || dirs.contains('debug.so')) {
+      throw const FormatException('debug.so collides with a declared asset.');
+    }
+    if (debugInfo.lengthSync() == 0) {
+      throw const FormatException(
+        'gen_snapshot produced no debugging information.',
+      );
+    }
+    files['debug.so'] = debugInfo.readAsBytesSync();
+  }
   for (final lib in sharedLibraries) {
     final romfsPath = 'lib/${lib.fileName}';
     if (files.containsKey(romfsPath)) {

@@ -1,0 +1,22 @@
+diff --git a/runtime/bin/eventhandler_ctr.cc b/runtime/bin/eventhandler_ctr.cc
+--- a/runtime/bin/eventhandler_ctr.cc
++++ b/runtime/bin/eventhandler_ctr.cc
+@@ -66,6 +66,18 @@
+   for (int i = 0; i < pending_count; ++i) {
+     if (pending[i].fd == fd) {
+       pending[i].release |= release;
++      return;
++    }
++  }
++  // A direct close (Socket.destroy) can abandon data still queued by
++  // the peer. Sending a FIN first would acknowledge an orderly shutdown
++  // and hide the failed write. Preserve an explicit half-close above.
++  if (release) {
++    uint8_t byte;
++    const ssize_t unread = TEMP_FAILURE_RETRY_NO_SIGNAL_BLOCKER(
++        recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT));
++    if (unread > 0) {
++      close(fd);
+       return;
+     }
+   }

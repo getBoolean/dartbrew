@@ -83,4 +83,42 @@ void main() {
         '    || phony/stamp\n  outputs:\n    other.o\n';
     expect(archiveObjects(query), ['z.o', 'a.o']);
   });
+
+  test(
+    'rejects backticks and truncated option flags with FormatException',
+    () async {
+      final root = Directory.systemTemp.createTempSync('runtime-source-sec-');
+      addTearDown(() => root.deleteSync(recursive: true));
+      final profile = TargetProfile.load(
+        File(p.join(await repositoryRoot(), 'toolchain', 'target-ctr.json')),
+      );
+      File(p.join(root.path, 'unit.cc')).writeAsStringSync('int value;');
+      final closure = SourceClosure({
+        root.path: 'sdk',
+      }, p.join(root.parent.path, 'dkp'));
+      for (final command in [
+        "${profile.compilerPrefix}g++ -D`id` -c unit.cc -o unit.o",
+        "${profile.compilerPrefix}g++ -c",
+        "${profile.compilerPrefix}g++ -o",
+        "${profile.compilerPrefix}g++ -MF",
+        "${profile.compilerPrefix}g++ -I",
+      ]) {
+        expect(
+          () => captureUnit(
+            {
+              'directory': root.path,
+              'output': 'unit.o',
+              'file': 'unit.cc',
+              'command': command,
+            },
+            'runtime',
+            closure,
+            profile,
+          ),
+          throwsFormatException,
+          reason: command,
+        );
+      }
+    },
+  );
 }

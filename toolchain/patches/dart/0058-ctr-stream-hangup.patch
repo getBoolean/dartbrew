@@ -1,0 +1,18 @@
+diff --git a/runtime/bin/eventhandler_ctr.cc b/runtime/bin/eventhandler_ctr.cc
+--- a/runtime/bin/eventhandler_ctr.cc
++++ b/runtime/bin/eventhandler_ctr.cc
+@@ -306,6 +306,14 @@
+     }
+   }
+   if ((events & POLLHUP) != 0) {
++    // The poll set retires HUP permanently. A blocked stream writer must
++    // get one final attempt even when SOC omits POLLOUT on the hangup.
++    // send() supplies the real socket error. A read-only FIN detected by
++    // MSG_PEEK above does not imply a failed write.
++    if (!di->IsListeningSocket() && di->IsStreamSocket() &&
++        (di->GetPollEvents() & POLLOUT) != 0) {
++      event_mask |= (1 << kOutEvent);
++    }
+     di->set_read_closed(true);
+     event_mask |= (1 << kCloseEvent);
+   }

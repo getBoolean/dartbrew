@@ -40,24 +40,16 @@ int main() {
     assert(tiny_jit.old_gen_mb == ctr::kMinOldGenHeapMb);
   }
 
-  // 3. New 3DS typical ~84 MiB available C heap respects 2x VM backing factor
-  //    and leaves >= native reserve MiB for C++ / BoringSSL / threads / .so.
+  // A 13 MiB JIT kernel leaves about 70 MiB before VM startup on hardware.
   {
-    const auto aot = ctr::ComputeHeapBudget(84u * kMiB, true);
-    assert(aot.new_gen_semi_mb == ctr::kLargeNewGenSemiMb);
-    // (84 - 20 - 16) / 2 = 24 MiB old-gen.
-    assert(aot.old_gen_mb == 24);
-    assert(2 * aot.old_gen_mb + 4 * aot.new_gen_semi_mb +
-               ctr::kAotNativeReserveMb <=
-           84);
-
-    const auto jit = ctr::ComputeHeapBudget(84u * kMiB, false);
-    assert(jit.new_gen_semi_mb == ctr::kLargeNewGenSemiMb);
-    // (84 - 28 - 16) / 2 = 20 MiB old-gen.
-    assert(jit.old_gen_mb == 20);
-    assert(2 * jit.old_gen_mb + 4 * jit.new_gen_semi_mb +
-               ctr::kJitNativeReserveMb <=
-           84);
+    const auto jit = ctr::ComputeHeapBudget(70u * kMiB, false);
+    assert(jit.new_gen_semi_mb == 4);
+    assert(jit.old_gen_mb == 24);
+    assert(jit.old_gen_mb + 2 * jit.new_gen_semi_mb +
+               ctr::kJitNativeReserveMb <= 70);
+    const auto aot = ctr::ComputeHeapBudget(50u * kMiB, true);
+    assert(aot.old_gen_mb == 22);
+    assert(aot.new_gen_semi_mb == 4);
   }
 
   // 4. Very large heap clamps cleanly to kMaxOldGenHeapMb.
@@ -76,6 +68,15 @@ int main() {
 
   // 6. Isolate cap constant matches documented 32-child limit.
   assert(ctr::kMaxLiveChildIsolates == 32);
+
+  const ctr::HeapBudget constrained{18, 2};
+  assert(ctr::FitsHeapBudget("--old_gen_heap_size=18", constrained));
+  assert(ctr::FitsHeapBudget("--new-gen-semi-max-size=1", constrained));
+  assert(ctr::FitsHeapBudget("--inline_alloc=false", constrained));
+  assert(!ctr::FitsHeapBudget("--old-gen-heap-size=20", constrained));
+  assert(!ctr::FitsHeapBudget("--old_gen-heap-size=0", constrained));
+  assert(!ctr::FitsHeapBudget("--old_gen_heap_size=NaN", constrained));
+  assert(!ctr::FitsHeapBudget("--new_gen_semi_max_size=4", constrained));
 
   std::printf("CTR resource limits host tests passed\n");
   return 0;

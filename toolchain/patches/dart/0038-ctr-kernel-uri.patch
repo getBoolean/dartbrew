@@ -1,0 +1,20 @@
+diff --git a/sdk/lib/_internal/ctr/hooks.dart b/sdk/lib/_internal/ctr/hooks.dart
+--- a/sdk/lib/_internal/ctr/hooks.dart
++++ b/sdk/lib/_internal/ctr/hooks.dart
+@@ -6,3 +6,16 @@ external void _print(String text);
+ 
+ @pragma('vm:entry-point', 'call')
+ Function _getPrintClosure() => (Object? value) => _print(value.toString());
++
++// Isolate.spawnUri resolves relative references before calling the embedder.
++@pragma('vm:entry-point', 'call')
++String _localKernelPath(String url) {
++  final uri = Uri.parse(url);
++  if (uri.scheme != 'file' || uri.authority.isNotEmpty ||
++      uri.hasQuery || uri.hasFragment) {
++    throw UnsupportedError('Isolate.spawnUri requires a local file URI');
++  }
++  final path = uri.toFilePath(windows: false);
++  if (path.contains('\x00')) throw FormatException('Invalid kernel path');
++  return path;
++}

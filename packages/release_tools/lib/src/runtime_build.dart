@@ -9,6 +9,7 @@ import 'build_identity.dart';
 import 'compile_plan.dart';
 import 'precompiler.dart';
 import 'sdk_build.dart';
+import 'sqlite_source.dart';
 
 /// Collects the source and header closure from both configured target graphs.
 /// The returned document is the runtime record; probe data is producer-only.
@@ -221,6 +222,22 @@ final class _RuntimeBuilder {
     Map<String, List<Map<String, Object>>> units,
   ) async {
     final shipped = <String, String>{};
+    final localSqlite = Platform.environment['DARTBREW_SQLITE3_SOURCE'];
+    final sqlite = await sqliteAmalgamation(
+      localSource: localSqlite == null ? null : File(localSqlite),
+    );
+    final amalgamation = File(
+      p.join(bundle.path, ctrBundledSqlite3SourceAsset),
+    );
+    await amalgamation.parent.create(recursive: true);
+    await amalgamation.writeAsBytes(sqlite);
+    shipped[ctrBundledSqlite3SourceAsset] = sqliteSourceSha256;
+    await _copyFile(
+      bundle,
+      File(p.join(repository.path, 'release/licenses/sqlite3.LICENSE')),
+      'source-notices/sqlite3.LICENSE',
+      shipped,
+    );
     final licenses = <String>{};
     for (final name in files.keys.toList()..sort()) {
       await _copyFile(bundle, files[name]!, 'native-src/$name', shipped);

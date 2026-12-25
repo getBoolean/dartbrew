@@ -1,0 +1,11 @@
+diff --git a/pkg/test_runner/lib/src/compiler_configuration.dart b/pkg/test_runner/lib/src/compiler_configuration.dart
+--- a/pkg/test_runner/lib/src/compiler_configuration.dart
++++ b/pkg/test_runner/lib/src/compiler_configuration.dart
+@@ -1723,6 +1723,7 @@
+     if (_configuration.genSnapshotFormat == GenSnapshotFormat.assembly) {
+       switch (_configuration.system) {
+         case System.android:
++        case System.ctr:
+         case System.fuchsia:
+         case System.linux:
+           return Path('$tempDir/libout.so').toNativePath();

@@ -11,7 +11,7 @@ const _writeNativeSymbolsFlag = '--write-native-symbols=';
 
 Future<void> main(List<String> arguments) async {
   String? nativeSymbolsOutput;
-  final compilerArgs = <String>[];
+  final compilerArgs = <String>['--target=ctr'];
   for (final arg in arguments) {
     if (arg.startsWith(_writeNativeSymbolsFlag)) {
       nativeSymbolsOutput = arg.substring(_writeNativeSymbolsFlag.length);
@@ -46,7 +46,7 @@ void verifyRetainedHooks(Component component) {
   final names = hooks.procedures
       .map((procedure) => procedure.name.text)
       .toSet();
-  for (final name in ['_getPrintClosure', '_print']) {
+  for (final name in ['_getPrintClosure', '_print', '_localKernelPath']) {
     if (!names.contains(name)) throw StateError('Missing retained hook $name');
   }
   // dart:io members the launcher reaches through the SDK's SetupDartIoLibrary.

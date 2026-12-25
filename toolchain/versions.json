@@ -141,6 +141,122 @@
     {
       "path": "patches/dart/0034-ctr-ffi-dynamic-library.patch",
       "sha256": "aa9dd6ca690ae8b00b7608c1c4dd6c4614120bbce100a7f48bba2c19015cfbb0"
+    },
+    {
+      "path": "patches/dart/0035-ctr-hardware.patch",
+      "sha256": "a1b9b74a97711366029745f274e9981ee552959fac4876415b07fff04d10559c"
+    },
+    {
+      "path": "patches/dart/0036-ctr-stream-shutdown.patch",
+      "sha256": "df7feade376cd9d5204fde3c42de1bcd310fd6139fd4280db1f98fad5e043ef6"
+    },
+    {
+      "path": "patches/dart/0037-ctr-process-memory.patch",
+      "sha256": "cb8db79f67272584ba032018c32f9a76926c776d346915f53cc5c082f6a972ae"
+    },
+    {
+      "path": "patches/dart/0038-ctr-kernel-uri.patch",
+      "sha256": "a3b6114a56dfbc785e9768552f468976023f8db959ef63fc6cd44af957becf80"
+    },
+    {
+      "path": "patches/dart/0039-ctr-arm-dispatch.patch",
+      "sha256": "2acd0a8051941dbee0e29052152d3fa1dcc18a9b1745f87032b866492484a22e"
+    },
+    {
+      "path": "patches/dart/0040-ctr-case-mapping.patch",
+      "sha256": "90d1dabc765994bd2bc2b4b364ab9d48f1910a71cda859f504b0a3d8b1ba1550"
+    },
+    {
+      "path": "patches/dart/0041-ctr-dart-api-exports.patch",
+      "sha256": "ec3924fc73b0f7f683bbd8971eb8afd84fe13cbc76a755399e8db314f5edaa64"
+    },
+    {
+      "path": "patches/dart/0042-ctr-simd-arithmetic.patch",
+      "sha256": "269a59370ae8af0b19ff84e6f61493db4d27d77bd8a0173a1c5080cbbdcdb20d"
+    },
+    {
+      "path": "patches/dart/0043-ctr-rounded-addition.patch",
+      "sha256": "77e1a2847efacc9e9dc3396a6ebf44b5e0b54bea4749532f03db1fa68bd073ec"
+    },
+    {
+      "path": "patches/dart/0044-ctr-test-configuration.patch",
+      "sha256": "810847d2e3c960f41c782c5776dea25ebffc7354a866efd4c2d969eef8ff2201"
+    },
+    {
+      "path": "patches/dart/0045-ctr-test-runner.patch",
+      "sha256": "1be52f28d2b937135922b12fab91b2346e1787535a6bb88d82881ac0bd114743"
+    },
+    {
+      "path": "patches/dart/0046-ctr-embedder-api.patch",
+      "sha256": "9eef04d0912230d2154e0a7a52320ed8006447b99e36c1af6eeae0a453726b4c"
+    },
+    {
+      "path": "patches/dart/0047-ctr-isolate-scheduling.patch",
+      "sha256": "f258059ddc2220494ba0967fdacca4072ceb5b064feb2ac3a3143417f6283bde"
+    },
+    {
+      "path": "patches/dart/0048-ctr-numeric-lookup.patch",
+      "sha256": "596bd5d00996d11b809d3e818695a9977fa91b7765faafe2f9ce6faa60fb5547"
+    },
+    {
+      "path": "patches/dart/0049-ctr-storage-safety.patch",
+      "sha256": "d0d326a5b74a3d5de1b70be96023caba57d90c2634da894f8a98b6b81223ad61"
+    },
+    {
+      "path": "patches/dart/0050-ctr-file-position.patch",
+      "sha256": "c68197735a26a4b143a7c9a9ec1c1e6076f7adb5aae16042591c77c47bbbe1a8"
+    },
+    {
+      "path": "patches/dart/0051-ctr-file-operations.patch",
+      "sha256": "c0b3dbbd60275bf813e41c19a1f0078db5a14ed82f3a2ab1f2e52292c7e48749"
+    },
+    {
+      "path": "patches/dart/0052-ctr-interruptible-sleep.patch",
+      "sha256": "fbf23ee6af0ec97181cbe220e3f368ac77d60b0a14faa51f5f61bb6f3319c3a6"
+    },
+    {
+      "path": "patches/dart/0053-ctr-file-access.patch",
+      "sha256": "20ae1e9873ea65190c908525c0b42f5f200e67eb451e833e2742cfb27b51064d"
+    },
+    {
+      "path": "patches/dart/0054-ctr-sleep-wakeup.patch",
+      "sha256": "1a655946d2f5f2699ceab6435e26a28557abd40aad2a87fb5675973f7ea9e22f"
+    },
+    {
+      "path": "patches/dart/0055-ctr-tls-error-queue.patch",
+      "sha256": "cda30ae468f7b789c7e72cb911271934fd83c68d69a6389e6f1f09dda7698cbe"
+    },
+    {
+      "path": "patches/dart/0056-ctr-socket-abandon.patch",
+      "sha256": "89cc3fb1dd34f75d22f5e144844b44f1fd5480f0cc3a05134946d21f3301b08f"
+    },
+    {
+      "path": "patches/dart/0057-ctr-socket-write.patch",
+      "sha256": "8adad745c8b1ea8089ed07ede95309cabbdb68710ed20f169effbc7ea1390631"
+    },
+    {
+      "path": "patches/dart/0058-ctr-stream-hangup.patch",
+      "sha256": "15dba2d24b785938af5ea76606db49a6e404282aaaaeea55374eab94eefacf45"
+    },
+    {
+      "path": "patches/dart/0059-ctr-soc-poll.patch",
+      "sha256": "4df9eb2d387e7a06fff846c88862104700100375454a96c16e6c7e7baed44092"
+    },
+    {
+      "path": "patches/dart/0060-ctr-library-support.patch",
+      "sha256": "b0a294a38f6081941273094ee2d9a91bd820ed80ac20dfc9ec89d2be773bb479"
+    },
+    {
+      "path": "patches/dart/0061-ctr-stack-trace-handles.patch",
+      "sha256": "e02135b0639a66b3e5c651007b31704fcb7471356ee5d4421b17f4bf9e701173"
+    },
+    {
+      "path": "patches/dart/0062-ctr-file-read-buffers.patch",
+      "sha256": "298dc97ebe3a1f25e9ceae664c366b9e893c90c0499d15e7317f176e97ff7309"
+    },
+    {
+      "path": "patches/dart/0063-ctr-mutator-fairness.patch",
+      "sha256": "3a0a58cf25a814563c0f3ce28453c0d574b93f4e91cab9b2ddda5ea1f6f8c695"
     }
   ],
   "dependencies": {
@@ -193,6 +309,10 @@
         {
           "path": "patches/icu/0010-ctr-newlib-portability.patch",
           "sha256": "a8f2e2b6acdd75065ecb8c5446d6fa55bde257f48b342ea06a5ee8e9b9cd658f"
+        },
+        {
+          "path": "patches/icu/0011-ctr-emoji-data.patch",
+          "sha256": "2e16c81c69d11e7ee16bc0b43b1ca566df5ae077de6d80588cab88c40c54d22f"
         }
       ]
     },

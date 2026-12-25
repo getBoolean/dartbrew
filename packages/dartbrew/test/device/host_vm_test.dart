@@ -130,6 +130,59 @@ void main() {
     timeout: const Timeout(Duration(minutes: 5)),
     () {
       test(
+        'spawnUri accepts a local kernel and rejects invalid inputs',
+        () async {
+          final run = await runProgram(r'''
+import 'dart:io';
+import 'dart:isolate';
+
+Future<void> main(List<String> args, [Object? message]) async {
+  if (message is SendPort) {
+    final result = await Isolate.run(() => 6 * 7);
+    message.send('${args.single}:$result');
+    return;
+  }
+  final kernel = File.fromUri(Platform.script);
+  final child = File('${kernel.parent.path}/child with spaces.dill');
+  final reply = ReceivePort();
+  try {
+    for (final uri in [
+      child.uri,
+      Uri.parse('https://example.invalid/example.dill'),
+      Uri.parse('file://remote/example.dill'),
+      child.uri.replace(query: 'ignored'),
+      child.uri.replace(fragment: 'ignored'),
+    ]) {
+      try {
+        await Isolate.spawnUri(uri, const [], null);
+        throw StateError('Accepted unexpected URI: $uri');
+      } on IsolateSpawnException {
+        continue;
+      } on UnsupportedError {
+        if (uri == child.uri) rethrow;
+      }
+    }
+    child.writeAsStringSync('void main() {}');
+    try {
+      await Isolate.spawnUri(child.uri, const [], null);
+      throw StateError('Expected precompiled kernel');
+    } on IsolateSpawnException {
+      print('rejected invalid inputs');
+    }
+    kernel.copySync(child.path);
+    await Isolate.spawnUri(child.uri, ['loaded'], reply.sendPort);
+    print(await reply.first);
+  } finally {
+    reply.close();
+  }
+}
+''');
+          expect(run.exitCode, 0, reason: run.verdict.output.join('\n'));
+          expect(run.verdict.output, ['rejected invalid inputs', 'loaded:42']);
+        },
+      );
+
+      test(
         'runs microtasks, zero timers and delayed timers in order',
         () async {
           final run = await runProgram(r'''

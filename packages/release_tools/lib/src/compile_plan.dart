@@ -86,7 +86,8 @@ final class SourceClosure {
     if (mapped.startsWith('@devkitpro@')) return mapped;
     final actual = file.resolveSymbolicLinksSync();
     final root = roots.keys.firstWhere((r) => p.isWithin(r, file.path));
-    if (!p.isWithin(root, actual)) {
+    final resolvedRoot = Directory(root).resolveSymbolicLinksSync();
+    if (!p.isWithin(resolvedRoot, actual)) {
       throw FormatException('Source dependency escapes $root: $path');
     }
     final name = mapped.substring('@src@/'.length);
@@ -128,7 +129,7 @@ List<String> _words(String command) {
       }
       continue;
     }
-    if ('"();|&<>'.contains(char) || r'$'.contains(char)) {
+    if ('"();|&<>`'.contains(char) || r'$'.contains(char)) {
       throw FormatException(
         'Unsupported shell character in compile command: $char',
       );
@@ -173,26 +174,35 @@ CompileUnit captureUnit(
   final flags = <String>[];
   for (var i = 1; i < args.length; i++) {
     final flag = args[i];
+    String nextArgument() {
+      if (++i >= args.length) {
+        throw FormatException(
+          'Missing argument after $flag in compile command',
+        );
+      }
+      return args[i];
+    }
+
     switch (flag) {
       case '-c':
-        if (args[++i] != source) {
+        if (nextArgument() != source) {
           throw FormatException(
             'Source differs from compilation database: $source',
           );
         }
       case '-o':
-        if (args[++i] != row['output']) {
+        if (nextArgument() != row['output']) {
           throw FormatException(
             'Output differs from compilation database for $source',
           );
         }
       case '-MF':
-        i++;
+        nextArgument();
       case '-Werror' || '-MMD':
         break;
       default:
         if (flag.startsWith('-I')) {
-          final include = flag.length == 2 ? args[++i] : flag.substring(2);
+          final include = flag.length == 2 ? nextArgument() : flag.substring(2);
           flags.add('-I${closure.mapPath(p.join(directory, include))}');
         } else {
           if (flag.contains('/') || !flag.startsWith('-')) {

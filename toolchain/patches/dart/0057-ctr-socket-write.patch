@@ -1,0 +1,37 @@
+diff --git a/runtime/bin/socket_base.cc b/runtime/bin/socket_base.cc
+--- a/runtime/bin/socket_base.cc
++++ b/runtime/bin/socket_base.cc
+@@ -317,6 +317,11 @@
+     }
+ 
+     num_bytes_left -= written_bytes;
++#if defined(DART_HOST_OS_CTR)
++    // CTR uses level-triggered poll. WriteImpl re-arms a partial write,
++    // so return to the event loop instead of draining the entire stream.
++    if (sync == kAsync) break;
++#endif
+     buffer = static_cast<const char*>(buffer) + written_bytes;
+   }
+ 
+diff --git a/runtime/bin/socket_base_ctr.cc b/runtime/bin/socket_base_ctr.cc
+--- a/runtime/bin/socket_base_ctr.cc
++++ b/runtime/bin/socket_base_ctr.cc
+@@ -386,10 +386,15 @@
+                                intptr_t num_bytes,
+                                SocketOpKind sync) {
+   ASSERT(fd >= 0);
+-  // SocketBase::Write loops calling WriteImpl until num_bytes_left == 0 or
+-  // WriteImpl returns -1 with EWOULDBLOCK, so preserve -1/EWOULDBLOCK here.
++  // Bound each async SOC request. Large buffers must allow the peer's
++  // isolate to run and deliver backpressure or an error before the next
++  // send. The synchronous path keeps its blocking contract.
++  constexpr intptr_t kMaxAsyncWrite = 64 * 1024;
++  const intptr_t count = (sync == kAsync && num_bytes > kMaxAsyncWrite)
++                             ? kMaxAsyncWrite
++                             : num_bytes;
+   const ssize_t written = Transfer(fd, POLLOUT, sync, [&](int flags) {
+-    return send(fd, buffer, num_bytes, flags);
++    return send(fd, buffer, count, flags);
+   });
+   if (sync == kAsync) {
+     if (written == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {

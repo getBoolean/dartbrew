@@ -1,0 +1,108 @@
+diff --git a/runtime/bin/eventhandler_ctr.cc b/runtime/bin/eventhandler_ctr.cc
+--- a/runtime/bin/eventhandler_ctr.cc
++++ b/runtime/bin/eventhandler_ctr.cc
+@@ -23,6 +23,61 @@
+ 
+ namespace dart {
+ namespace bin {
++
++// On soc:U, a FIN can overtake unread loopback data, and an immediate
++// close can reset the stream. Separate the last write, FIN and descriptor
++// release without blocking the event thread that services the peer.
++// ILLEGAL_PORT is reserved for this timer and cannot name a Dart isolate.
++namespace {
++struct PendingClose {
++  int fd;
++  int64_t deadline;
++  bool send_fin;
++  bool release;
++};
++constexpr int kMaxPending = 16;
++constexpr int64_t kDrainMillis = 200;
++PendingClose pending[kMaxPending];
++int pending_count = 0;
++
++void DrainCloses(CtrPollSet* set, int64_t now, bool stopping = false) {
++  int64_t next = INT64_MAX;
++  for (int i = 0; i < pending_count;) {
++    PendingClose& item = pending[i];
++    if (stopping || item.deadline <= now) {
++      if (item.send_fin) {
++        shutdown(item.fd, SHUT_WR);
++        item.send_fin = false;
++        item.deadline = now + kDrainMillis;
++      }
++      if (stopping || !item.release || item.deadline <= now) {
++        if (item.release) close(item.fd);
++        item = pending[--pending_count];
++        continue;
++      }
++    }
++    if (item.deadline < next) next = item.deadline;
++    ++i;
++  }
++  if (pending_count != 0) set->SetTimer(ILLEGAL_PORT, next);
++}
++
++void FinishStream(CtrPollSet* set, int fd, int64_t now, bool release) {
++  for (int i = 0; i < pending_count; ++i) {
++    if (pending[i].fd == fd) {
++      pending[i].release |= release;
++      return;
++    }
++  }
++  if (pending_count == kMaxPending) {
++    shutdown(fd, SHUT_WR);
++    if (release) close(fd);
++    return;
++  }
++  pending[pending_count++] = {fd, now + kDrainMillis, true, release};
++  DrainCloses(set, now);
++}
++}  // namespace
+ 
+ intptr_t DescriptorInfo::GetPollEvents() {
+   // poll() reports POLLERR, POLLHUP and POLLNVAL without asking.
+@@ -136,7 +191,7 @@
+       } else if (IS_COMMAND(msg.data, kShutdownWriteCommand)) {
+         ASSERT(!di->IsListeningSocket());
+         // Close the socket for writing.
+-        VOID_NO_RETRY_EXPECTED(shutdown(di->fd(), SHUT_WR));
++        FinishStream(&poll_set_, di->fd(), Now(), false);
+       } else if (IS_COMMAND(msg.data, kCloseCommand)) {
+         // Close the socket and free system resources and move on to next
+         // message.
+@@ -175,9 +230,10 @@
+           socket_map_.Remove(GetHashmapKeyFromFd(fd), GetHashmapHashFromFd(fd));
+           // A bare close after a peer FIN can reset the connection on soc:U.
+           if (di->IsStreamSocket()) {
+-            VOID_NO_RETRY_EXPECTED(shutdown(fd, SHUT_WR));
++            FinishStream(&poll_set_, fd, Now(), true);
++          } else {
++            di->Close();
+           }
+-          di->Close();
+           delete di;
+           socket->CloseFd();
+         }
+@@ -283,7 +339,11 @@
+     }
+   }
+   for (intptr_t i = 0; i < poll_set_.timer_count(); i++) {
+-    DartUtils::PostNull(poll_set_.timer(i));
++    if (poll_set_.timer(i) == ILLEGAL_PORT) {
++      DrainCloses(&poll_set_, Now());
++    } else {
++      DartUtils::PostNull(poll_set_.timer(i));
++    }
+   }
+   // Handle messages after socket events so a close does not drop events
+   // already reported by poll(), as in eventhandler_linux.cc.
+@@ -302,6 +362,7 @@
+     }
+     handler_impl->HandleEvents();
+   }
++  DrainCloses(&handler_impl->poll_set_, Now(), true);
+   DEBUG_ASSERT(ReferenceCounted<Socket>::instances() == 0);
+   handler->NotifyShutdownDone();
+ }

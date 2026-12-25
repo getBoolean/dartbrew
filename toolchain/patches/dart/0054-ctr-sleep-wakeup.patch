@@ -1,0 +1,18 @@
+diff --git a/runtime/bin/utils_ctr.cc b/runtime/bin/utils_ctr.cc
+--- a/runtime/bin/utils_ctr.cc
++++ b/runtime/bin/utils_ctr.cc
+@@ -132,10 +132,10 @@
+   constexpr int64_t kDayMillis = 24 * 60 * 60 * 1000;
+   while (millis > 0) {
+     const int64_t chunk = millis < kDayMillis ? millis : kDayMillis;
+-    if (LightEvent_WaitTimeout(&shutdown_event,
+-                               chunk * kNanosecondsPerMillisecond) == 0) {
+-      return false;
+-    }
++    // Azahar can return the timeout code even when a signal released a
++    // blocked waiter. A sticky shutdown event remains set for every worker.
++    LightEvent_WaitTimeout(&shutdown_event, chunk * kNanosecondsPerMillisecond);
++    if (LightEvent_TryWait(&shutdown_event) != 0) return false;
+     millis -= chunk;
+   }
+   return true;

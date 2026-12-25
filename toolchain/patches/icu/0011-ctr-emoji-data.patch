@@ -1,0 +1,59 @@
+diff --git a/source/stubdata/stubdata.cpp b/source/stubdata/stubdata.cpp
+--- a/source/stubdata/stubdata.cpp
++++ b/source/stubdata/stubdata.cpp
+@@ -21,6 +21,15 @@
+ 
+ #include "stubdata.h"
+ 
++#ifdef __3DS__
++// The CTR runtime has no external icudtl.dat. Most RegExp properties
++// already live in ICU common code. Emoji properties use a separate
++// trie, so give the normal ICU data loader the pinned little-endian file.
++alignas(16) static const uint8_t kEmojiData[] = {
++#embed "../data/in/uemoji.icu"
++};
++#endif
++
+ extern "C" U_EXPORT const ICU_Data_Header U_ICUDATA_ENTRY_POINT alignas(16) = {
+     32,          /* headerSize */
+     0xda,        /* magic1,  (see struct MappedData in udata.c)  */
+@@ -43,10 +52,15 @@
+         {0, 0, 0, 0}    /* dataVersion   */
+     },
+     { 's', 't', 'u', 'b', 'd', 'a', 't', 'a' },  /* Padding[8] */
++#ifdef __3DS__
++    1, 0,
++    {{U_ICUDATA_NAME "/uemoji.icu", kEmojiData}}
++#else
+     0,                  /* count        */
+     0,                  /* Reserved     */
+     {                   /*  TOC structure */
+         0 , 0           /* name and data entries.  Count says there are none,  */
+                         /*  but put one in just in case.                       */
+     }
++#endif
+ };
+diff --git a/source/stubdata/stubdata.h b/source/stubdata/stubdata.h
+--- a/source/stubdata/stubdata.h
++++ b/source/stubdata/stubdata.h
+@@ -36,6 +36,12 @@
+     UDataInfo info;
+     char padding[8];
+     uint32_t count, reserved;
++#ifdef __3DS__
++    struct {
++        const char *name;
++        const void *data;
++    } toc[1];
++#else
+     /*
+     const struct {
+     const char *const name;
+@@ -44,6 +50,7 @@
+     */
+    uint64_t fakeNameAndData[2];    /* TODO:  Change this header type from */
+                                    /*        pointerTOC to OffsetTOC.     */
++#endif
+ } ICU_Data_Header;
+ 
+ extern "C" U_EXPORT const ICU_Data_Header U_ICUDATA_ENTRY_POINT;

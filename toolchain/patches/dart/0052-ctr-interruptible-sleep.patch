@@ -1,0 +1,114 @@
+diff --git a/runtime/bin/utils.h b/runtime/bin/utils.h
+--- a/runtime/bin/utils.h
++++ b/runtime/bin/utils.h
+@@ -106,7 +106,12 @@
+   static void InitOnce();
+   static int64_t GetCurrentMonotonicMicros();
+   static int64_t GetCurrentMonotonicMillis();
++#if defined(DART_HOST_OS_CTR)
++  // False when the embedder has requested application shutdown.
++  static bool Sleep(int64_t millis);
++#else
+   static void Sleep(int64_t millis);
++#endif
+ 
+  private:
+   DISALLOW_ALLOCATION();
+diff --git a/runtime/include/bin/dart_io_api.h b/runtime/include/bin/dart_io_api.h
+--- a/runtime/include/bin/dart_io_api.h
++++ b/runtime/include/bin/dart_io_api.h
+@@ -122,6 +122,10 @@
+ // catch or finally blocks; the embedder then ends the run with the code.
+ void SetExitHook(void (*hook)(int64_t exit_code));
+ 
++// Release all current and future dart:io sleep calls before joining the VM.
++// Call after BootstrapDartIo, only when the application is ending.
++void InterruptCtrSleeps();
++
+ // The value of dart:io's exitCode.
+ int GetExitCode();
+ #endif
+diff --git a/runtime/bin/utils_ctr.cc b/runtime/bin/utils_ctr.cc
+--- a/runtime/bin/utils_ctr.cc
++++ b/runtime/bin/utils_ctr.cc
+@@ -9,6 +9,7 @@
+ #include <errno.h>  // NOLINT
+ #include <netdb.h>  // NOLINT
+ 
++#include "bin/dart_io_api.h"
+ #include "bin/unsupported_ctr.h"
+ #include "bin/utils.h"
+ #include "platform/assert.h"
+@@ -98,7 +99,17 @@
+   return false;
+ }
+ 
+-void TimerUtils::InitOnce() {}
++// One sticky event for the lifetime of dart:io. Waking a single worker
++// would leave Dart_Cleanup blocked on the other sleeping isolates.
++static LightEvent shutdown_event;
++
++void TimerUtils::InitOnce() {
++  LightEvent_Init(&shutdown_event, RESET_STICKY);
++}
++
++void InterruptCtrSleeps() {
++  LightEvent_Signal(&shutdown_event);
++}
+ 
+ int64_t TimerUtils::GetCurrentMonotonicMillis() {
+   return GetCurrentMonotonicMicros() / kMicrosecondsPerMillisecond;
+@@ -111,8 +122,23 @@
+          ((ticks % SYSCLOCK_ARM11) * kMicrosecondsPerSecond) / SYSCLOCK_ARM11;
+ }
+ 
+-void TimerUtils::Sleep(int64_t millis) {
+-  svcSleepThread(millis * kNanosecondsPerMillisecond);
++bool TimerUtils::Sleep(int64_t millis) {
++  if (millis <= 0) {
++    svcSleepThread(0);
++    return LightEvent_TryWait(&shutdown_event) == 0;
++  }
++  // Convert only bounded intervals so even a maximal Duration cannot wrap
++  // the signed nanosecond timeout of the kernel wait.
++  constexpr int64_t kDayMillis = 24 * 60 * 60 * 1000;
++  while (millis > 0) {
++    const int64_t chunk = millis < kDayMillis ? millis : kDayMillis;
++    if (LightEvent_WaitTimeout(&shutdown_event,
++                               chunk * kNanosecondsPerMillisecond) == 0) {
++      return false;
++    }
++    millis -= chunk;
++  }
++  return true;
+ }
+ 
+ }  // namespace bin
+diff --git a/runtime/bin/process.cc b/runtime/bin/process.cc
+--- a/runtime/bin/process.cc
++++ b/runtime/bin/process.cc
+@@ -288,11 +288,23 @@
+ }
+ 
+ void FUNCTION_NAME(Process_Sleep)(Dart_NativeArguments args) {
+-  ScopedBlockingCall blocker;
+   int64_t milliseconds = 0;
+   // Ignore result if passing invalid argument and just set exit code to 0.
+   DartUtils::GetInt64Value(Dart_GetNativeArgument(args, 0), &milliseconds);
++#if defined(DART_HOST_OS_CTR)
++  bool elapsed;
++  {
++    ScopedBlockingCall blocker;
++    elapsed = TimerUtils::Sleep(milliseconds);
++  }
++  if (!elapsed) {
++    // Restore the thread pool budget before unwinding the native call.
++    Dart_PropagateError(Dart_NewApiError("CTR application is shutting down"));
++  }
++#else
++  ScopedBlockingCall blocker;
+   TimerUtils::Sleep(milliseconds);
++#endif
+ }
+ 
+ void FUNCTION_NAME(Process_Pid)(Dart_NativeArguments args) {

@@ -3,6 +3,8 @@ cwd:true
 write:hello:5
 append:hello world:11
 truncate:hello:5
+short-reads:llo:0:ello:2:lo:5
+after-append: world
 list:dir:files_fixture/tree/a
 list:dir:files_fixture/tree/a/b
 list:file:files_fixture/tree/a/b/two.txt
@@ -11,10 +13,18 @@ rename:1:false
 delete:false
 stat:notFound
 missing:PathNotFoundException
+access:read-only:write-only:unchanged
+paths:empty-not-found:deleted-cwd:restored
+pipe:sync:async:bytes:eof:pause:cancel
 link:Link is not supported on CTR (dart:io)
 watch:File system watching is not supported on this platform
 random:AMZ:11
+wide-offset:2147483649:4294967295
+large-offset:2:1:11
 random:A1234M6789Z
+case-alias:true:A1234M6789Z
+replace:false:A1234M6789Z
+timestamp:true:true
 sdmc:same:true:/3ds/dartbrew_files_fixture.txt
 uri-base:true
 concurrent:40:true

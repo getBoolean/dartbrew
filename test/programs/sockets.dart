@@ -116,6 +116,32 @@ Future<void> _testHalfClose() async {
   print('half-close:${utf8.decode(fromServer)}:$reply');
 }
 
+// A pending write must settle even if the peer stops reading and the client
+// has no read subscription. Small writes can finish in the send buffer.
+Future<void> _testPeerCloseDuringWrite() async {
+  final listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+  Socket? client;
+  Socket? peer;
+  try {
+    final accepted = listener.first;
+    client = await Socket.connect(InternetAddress.loopbackIPv4, listener.port);
+    peer = await accepted.timeout(const Duration(seconds: 5));
+    client.add(Uint8List(1024 * 1024));
+    final drained = client.close();
+    peer.destroy();
+    try {
+      await drained.timeout(const Duration(seconds: 10));
+    } on SocketException {
+      // The peer discarded unread data. Some stacks report a reset.
+    }
+    print('peer-close:writer-settled');
+  } finally {
+    peer?.destroy();
+    client?.destroy();
+    await listener.close();
+  }
+}
+
 Future<void> _testUdpRoundTrip() async {
   final server = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
   final client = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
@@ -235,6 +261,19 @@ Future<void> _testSyncSocket() async {
 Future<void> _testDnsAndRefusalAndIpv6() async {
   final numeric = await InternetAddress.lookup('127.0.0.1');
   print('lookup-numeric:${numeric.first.address}');
+  final local = await InternetAddress.lookup('LocalHost.');
+  final v6 = await InternetAddress.lookup(
+    '::1',
+    type: InternetAddressType.IPv6,
+  );
+  print('lookup-local:${local.single.address}:${v6.single.address}');
+  var wrongFamily = false;
+  try {
+    await InternetAddress.lookup('::1', type: InternetAddressType.IPv4);
+  } on SocketException {
+    wrongFamily = true;
+  }
+  print('lookup-wrong-family:$wrongFamily');
 
   var unknownFailed = false;
   try {
@@ -282,6 +321,7 @@ Future<void> _testDnsAndRefusalAndIpv6() async {
 Future<void> main() async {
   await _testTcpEcho64KiB();
   await _testHalfClose();
+  await _testPeerCloseDuringWrite();
   await _testUdpRoundTrip();
   await _testExactLengthRawRead();
   await _testSyncSocket();

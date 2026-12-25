@@ -1,0 +1,9 @@
+name: hooks_sqlite
+publish_to: none
+environment:
+  sdk: '>=3.11.0 <4.0.0'
+dependencies:
+  sqlite3: 3.9.4
+dartbrew:
+  native:
+    link_mode: dynamic

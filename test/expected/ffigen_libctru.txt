@@ -1,0 +1,1 @@
+hid:sampled layout:16

@@ -2,45 +2,9 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-// Deterministic offline test PKI (EC P-256).
-// CA and valid/wrong leaf certs are valid 2020-01-01 .. 2099-12-31.
-// Expired leaf cert is valid 2010-01-01 .. 2020-01-01.
-const _kTestCaPem = '''
------BEGIN CERTIFICATE-----
-MIIBazCCARCgAwIBAgICEAAwCgYIKoZIzj0EAwIwGzEZMBcGA1UEAwwQZGFydGJy
-ZXcgVGVzdCBDQTAgFw0yMDAxMDEwMDAwMDBaGA8yMDk5MTIzMTIzNTk1OVowGzEZ
-MBcGA1UEAwwQZGFydGJyZXcgVGVzdCBDQTBZMBMGByqGSM49AgEGCCqGSM49AwEH
-A0IABJO8Gv23tVU5loFdZHRO0H5PUuJV16RAOGnuZY3tgkz/GQhP7UCP8usBPO7t
-h9Yx28Mpj8hug1ywiQTB0vlQCJSjQjBAMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0P
-AQH/BAQDAgEGMB0GA1UdDgQWBBQsLDvio2w3f17ucJJN08cd9+mnrzAKBggqhkjO
-PQQDAgNJADBGAiEAn34B0ceTl3hmC/kJNhf/4PAI0xXrkwI9Q0RJEi7fCugCIQDO
-1brP51Td5co6K4nqDydrWzMcyUsbgtqRa8rE/25+uA==
------END CERTIFICATE-----
-''';
+import 'network_stack/lib/test_certificates.dart';
 
-const _kValidCertPem = '''
------BEGIN CERTIFICATE-----
-MIIBrzCCAVSgAwIBAgICEAEwCgYIKoZIzj0EAwIwGzEZMBcGA1UEAwwQZGFydGJy
-ZXcgVGVzdCBDQTAgFw0yMDAxMDEwMDAwMDBaGA8yMDk5MTIzMTIzNTk1OVowFDES
-MBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEa6x9
-o5V1RaiiZ0ZGpmOKl7yrhcPvP6CJQVkxheownsUJLmb/Ssa7z/kkUbIezZHld8Ok
-fQ2eDVTbuC3fA+LoUqOBjDCBiTAJBgNVHRMEAjAAMAsGA1UdDwQEAwIFoDATBgNV
-HSUEDDAKBggrBgEFBQcDATAaBgNVHREEEzARhwR/AAABgglsb2NhbGhvc3QwHQYD
-VR0OBBYEFDkn1I4UoJV/rKmrU2uz9dk20I1VMB8GA1UdIwQYMBaAFCwsO+KjbDd/
-Xu5wkk3Txx336aevMAoGCCqGSM49BAMCA0kAMEYCIQCf2INqA+kDszcSRzcJOQLv
-ggr6lchyrV/D6Q11VJGn8wIhAOsxmL4BO9ycrXXxBwZOd0Uo0SUaUroAkyIZ3BAi
-t00C
------END CERTIFICATE-----
-''';
-
-const _kValidKeyPem = '''
------BEGIN EC PRIVATE KEY-----
-MHcCAQEEIL2+4lmeL8777COeLJSK2+sJOMOQ5FBEFXD6Qd6vKPQRoAoGCCqGSM49
-AwEHoUQDQgAEa6x9o5V1RaiiZ0ZGpmOKl7yrhcPvP6CJQVkxheownsUJLmb/Ssa7
-z/kkUbIezZHld8OkfQ2eDVTbuC3fA+LoUg==
------END EC PRIVATE KEY-----
-''';
-
+// The expired leaf certificate is valid 2010-01-01 .. 2020-01-01.
 const _kWrongHostCertPem = '''
 -----BEGIN CERTIFICATE-----
 MIIBsDCCAVagAwIBAgICEAIwCgYIKoZIzj0EAwIwGzEZMBcGA1UEAwwQZGFydGJy
@@ -95,7 +59,7 @@ SecurityContext _serverContext(String certPem, String keyPem) {
 
 SecurityContext _trustedClientContext() {
   return SecurityContext(withTrustedRoots: false)
-    ..setTrustedCertificatesBytes(utf8.encode(_kTestCaPem));
+    ..setTrustedCertificatesBytes(utf8.encode(kTestCaPem));
 }
 
 Future<String> _httpsGet(int port, SecurityContext context) async {
@@ -139,7 +103,7 @@ Future<void> _testHttpsAndTlsVerification() async {
   final server = await HttpServer.bindSecure(
     InternetAddress.loopbackIPv4,
     0,
-    _serverContext(_kValidCertPem, _kValidKeyPem),
+    _serverContext(kValidCertPem, kValidKeyPem),
   );
   server.autoCompress = true;
   final sub = server.listen((HttpRequest req) async {
@@ -197,6 +161,32 @@ Future<void> _testHttpsAndTlsVerification() async {
     _trustedClientContext(),
   );
   print('tls-expired-rejected:$expiredRejected');
+
+  // The preceding failed handshake can leave a worker's TLS error queue
+  // populated. Loading the next chain must still validate that chain.
+  final recovered = await HttpServer.bindSecure(
+    InternetAddress.loopbackIPv4,
+    0,
+    _serverContext(kValidCertPem, kValidKeyPem),
+  );
+  final subscription = recovered.listen((request) {
+    request.response.write('recovered');
+    request.response.close();
+  });
+  try {
+    final body = await _httpsGet(recovered.port, _trustedClientContext());
+    print('tls-recovery:$body');
+  } finally {
+    await subscription.cancel();
+    await recovered.close(force: true);
+  }
+
+  try {
+    SecurityContext().useCertificateChainBytes(utf8.encode('invalid'));
+    throw StateError('Invalid certificate chain accepted');
+  } on TlsException {
+    print('tls-malformed-rejected:true');
+  }
 }
 
 Future<void> _testPlainHttpAndWebSocket() async {

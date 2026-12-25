@@ -1,0 +1,7 @@
+name: network_stack
+publish_to: none
+environment:
+  sdk: '>=3.11.0 <4.0.0'
+dependencies:
+  http: 1.6.0
+  shelf: 1.4.2

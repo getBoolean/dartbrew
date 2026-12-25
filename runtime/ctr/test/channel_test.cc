@@ -19,7 +19,23 @@ std::atomic<int> g_reply_calls{0};
 std::atomic<bool> g_last_reply_has_data{false};
 std::atomic<size_t> g_last_reply_len{0};
 
-bool StubPostCObject(Dart_Port_DL /*port*/, Dart_CObject* /*message*/) {
+bool g_null_request = false;
+uint64_t g_request_token = 0;
+int64_t g_dart_reply_id = 0;
+Dart_Port_DL g_post_port = ILLEGAL_PORT;
+
+void CaptureRequest(const uint8_t* data, size_t length, uint64_t reply_id,
+                    void* /*userdata*/) {
+  assert(length == 0);
+  g_null_request = data == nullptr;
+  g_request_token = reply_id;
+}
+
+bool StubPostCObject(Dart_Port_DL port, Dart_CObject* message) {
+  if (message->value.as_array.length == 3) {
+    g_post_port = port;
+    g_dart_reply_id = message->value.as_array.values[1]->value.as_int64;
+  }
   return g_post_succeeds.load(std::memory_order_acquire);
 }
 
@@ -37,7 +53,7 @@ void RecordingReply(const uint8_t* data,
   g_reply_calls.fetch_add(1, std::memory_order_relaxed);
   g_last_reply_has_data.store(has_data, std::memory_order_relaxed);
   g_last_reply_len.store(length, std::memory_order_relaxed);
-  if (has_data && length > 0) {
+  if (has_data) {
     assert(data != nullptr);
   }
 }
@@ -99,6 +115,53 @@ static void TestInputValidation() {
   assert(g_last_reply_has_data.load() == false);
   assert(g_last_reply_len.load() == 0);
 
+  // Empty valid reply (has_data=1, data=NULL, len=0) must supply non-NULL data.
+  g_reply_calls.store(0);
+  assert(dartbrew_channel_send_to_dart("ctr/events", nullptr, 0, RecordingReply,
+                                       nullptr));
+  dartbrew_channel_reply_to_native(2, nullptr, 0, 1);
+  assert(g_reply_calls.load() == 1);
+  assert(g_last_reply_has_data.load() == true);
+  assert(g_last_reply_len.load() == 0);
+
+  dartbrew_channel_shutdown();
+}
+
+static void TestMessengerLifetime() {
+  int dummy_dl = 1;
+  const auto* channel = reinterpret_cast<const uint8_t*>("ctr/lifetime");
+  auto send = [channel](intptr_t length, uint64_t id) {
+    return dartbrew_channel_send_to_native(channel, 12, nullptr, length, id);
+  };
+  assert(dartbrew_channel_set_handler("ctr/lifetime", CaptureRequest, nullptr));
+  assert(dartbrew_channel_init(&dummy_dl, 71));
+  assert(!dartbrew_channel_init(&dummy_dl, 72));
+  assert(send(-1, 1));
+  assert(g_null_request);
+  const auto delayed = g_request_token;
+  assert(send(0, 2));
+  assert(!g_null_request);
+  assert(dartbrew_channel_reply(g_request_token, nullptr, 0));
+  assert(g_post_port == 71 && g_dart_reply_id == 2);
+  dartbrew_channel_shutdown();
+
+  // A new messenger also starts its Dart request counter at 1.
+  assert(!send(0, 1));
+  assert(dartbrew_channel_init(&dummy_dl, 72));
+  // Reject out-of-range caller reply_ids without exhausting token space.
+  assert(dartbrew_channel_send_to_native(channel, 12, nullptr, 0,
+                                         UINT64_C(0x100000000)) == 0);
+  assert(dartbrew_channel_send_to_native(channel, 12, nullptr, 0,
+                                         static_cast<uint64_t>(INT64_MAX)) ==
+         0);
+  assert(send(0, 1));
+  const auto current = g_request_token;
+  assert(current != delayed);
+  assert(!dartbrew_channel_reply(delayed, nullptr, 0));
+  assert(g_post_port == 71);
+  assert(dartbrew_channel_reply(current, nullptr, 0));
+  assert(g_post_port == 72 && g_dart_reply_id == 1);
+  assert(dartbrew_channel_set_handler("ctr/lifetime", nullptr, nullptr));
   dartbrew_channel_shutdown();
 }
 
@@ -139,6 +202,7 @@ static void TestShutdownSendConcurrencyInvariant() {
 
 int main() {
   TestInputValidation();
+  TestMessengerLifetime();
   TestShutdownSendConcurrencyInvariant();
   std::printf("dartbrew_channel host tests passed\n");
   return 0;

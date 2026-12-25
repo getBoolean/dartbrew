@@ -1,0 +1,71 @@
+diff --git a/pkg/vm/lib/kernel_front_end.dart b/pkg/vm/lib/kernel_front_end.dart
+--- a/pkg/vm/lib/kernel_front_end.dart
++++ b/pkg/vm/lib/kernel_front_end.dart
+@@ -159,7 +159,7 @@
+   args.addOption(
+     'target',
+     help: 'Target model that determines what core libraries are available',
+-    allowed: <String>['vm', 'flutter', 'flutter_runner', 'dart_runner'],
++    allowed: <String>['vm', 'ctr', 'flutter', 'flutter_runner', 'dart_runner'],
+     defaultsTo: 'vm',
+   );
+   args.addFlag(
+diff --git a/pkg/vm/lib/modular/target/install.dart b/pkg/vm/lib/modular/target/install.dart
+--- a/pkg/vm/lib/modular/target/install.dart
++++ b/pkg/vm/lib/modular/target/install.dart
+@@ -6,7 +6,7 @@
+ import 'package:vm/modular/target/dart_runner.dart' show DartRunnerTarget;
+ import 'package:vm/modular/target/flutter.dart' show FlutterTarget;
+ import 'package:vm/modular/target/flutter_runner.dart' show FlutterRunnerTarget;
+-import 'package:vm/modular/target/vm.dart' show VmTarget;
++import 'package:vm/modular/target/vm.dart' show CtrTarget, VmTarget;
+ 
+ bool _installed = false;
+ 
+@@ -17,6 +17,7 @@
+     targets["flutter_runner"] = (TargetFlags flags) =>
+         FlutterRunnerTarget(flags);
+     targets["vm"] = (TargetFlags flags) => VmTarget(flags);
++    targets["ctr"] = (TargetFlags flags) => CtrTarget(flags);
+     _installed = true;
+   }
+ }
+diff --git a/pkg/vm/lib/modular/target/vm.dart b/pkg/vm/lib/modular/target/vm.dart
+--- a/pkg/vm/lib/modular/target/vm.dart
++++ b/pkg/vm/lib/modular/target/vm.dart
+@@ -31,6 +31,16 @@
+ import '../transformations/ffi/use_sites.dart'
+     as transformFfiUseSites
+     show transformLibraries, transformProcedure;
++
++// The standard VM platform contains these libraries for bootstrap. Reject
++// unsupported user imports and make conditional imports agree in both modes.
++class CtrTarget extends VmTarget {
++  CtrTarget(super.flags);
++
++  @override
++  DartLibrarySupport get dartLibrarySupport =>
++      const CustomizedDartLibrarySupport(unsupported: {'concurrent', 'mirrors'});
++}
+ 
+ class VmTarget extends Target {
+   final TargetFlags flags;
+diff --git a/runtime/vm/kernel_loader.cc b/runtime/vm/kernel_loader.cc
+--- a/runtime/vm/kernel_loader.cc
++++ b/runtime/vm/kernel_loader.cc
+@@ -1165,9 +1165,15 @@
+     }
+     if (target_library.url() == Symbols::DartConcurrent().ptr() &&
+         !FLAG_experimental_shared_data) {
++#if defined(DART_TARGET_OS_CTR)
++      // A foreign child kernel can bypass the CTR front end. Fail its load
++      // instead of terminating the parent isolate and the launcher.
++      H.ReportError("import of dart:concurrent is not supported on CTR");
++#else
+       FATAL(
+           "Encountered dart:concurrent when functionality is disabled. "
+           "Pass --experimental-shared-data");
++#endif
+     }
+     String& prefix = H.DartSymbolPlain(dependency_helper.name_index_);
+     ns = Namespace::New(target_library, show_names, hide_names, *library);

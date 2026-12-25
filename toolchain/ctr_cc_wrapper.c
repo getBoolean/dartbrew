@@ -69,15 +69,22 @@ static int HasSuffixInsensitive(const char* str, const char* suffix) {
 static const char* BaseName(const char* path) {
   const char* slash = strrchr(path, '/');
   const char* bslash = strrchr(path, '\\');
-  const char* sep = slash > bslash ? slash : bslash;
+  const char* sep = NULL;
+  if (slash && bslash) {
+    sep = slash > bslash ? slash : bslash;
+  } else {
+    sep = slash ? slash : bslash;
+  }
   return sep ? sep + 1 : path;
 }
 
 static int GetExecutablePath(char* out, size_t cap, const char* argv0) {
 #if defined(_WIN32)
+  (void)argv0;
   DWORD n = GetModuleFileNameA(NULL, out, (DWORD)cap);
   return n > 0 && n < cap;
 #elif defined(__APPLE__)
+  (void)argv0;
   uint32_t size = (uint32_t)cap;
   return _NSGetExecutablePath(out, &size) == 0;
 #else

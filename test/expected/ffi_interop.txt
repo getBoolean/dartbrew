@@ -1,5 +1,10 @@
 static-ffi:5:42:15:true
 abi-oracle:true:true:true:true
+abi-layout:true:true:true
 dart-api-dl:true
+flutter-wire:ctr/math:BwNhZGQMAgMCAAAAAwMAAAA=:AAMFAAAA
+flutter-wire:ctr/math:BwRmYWlsAA==:AQcGRV9ERU1PBwNiYWQA
 channels:true:5:true:true:ping-from-c:reply-ok
+channel-lifetime:true:true:true:true:true
+channel-reordering:1:3
 exec-features:luma-required:luma-required

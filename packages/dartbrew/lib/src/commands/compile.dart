@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 
 import '../cache/native_directory.dart';
 import '../process/process.dart';
+import '../process/stage_runner.dart';
 import '../sdk/sdk.dart';
 import '../targets/ctr/package.dart';
 import '../targets/ctr/pipeline.dart';
@@ -30,18 +31,19 @@ Command<int> compileCommand({ProcessStarter start = startProcess}) =>
 /// Compiles a Dart program for a build target and stages it for a manual
 /// SD-card run.
 ///
-/// Accepts both `dartbrew compile [arguments] <entry.dart>` and the official
-/// `dart compile exe` shape `dartbrew compile exe [arguments] <entry.dart>`.
+/// `compile` and `compile exe` build an app. `compile kernel` builds a Dart
+/// kernel file for use with Isolate.spawnUri in a JIT app.
 class CompileCommand extends Command<int> {
   @override
   String get name => 'compile';
 
   @override
   String get description =>
-      'Compile a Dart program for a build target (also accepts "compile exe").';
+      'Compile a CTR application or a kernel file for a JIT isolate.';
 
   @override
-  String get invocation => 'dartbrew compile [exe] [arguments] <entry.dart>';
+  String get invocation =>
+      'dartbrew compile [exe|kernel] [arguments] <entry.dart>';
 
   final ProcessStarter _start;
   final Map<String, String>? environment;
@@ -69,13 +71,13 @@ class CompileCommand extends Command<int> {
       ..addOption(
         'output',
         abbr: 'o',
-        help: 'Directory to write the application into.',
-        valueHelp: 'dir',
+        help: 'Application output directory or, for kernel, a .dill file.',
+        valueHelp: 'path',
       )
       ..addFlag(
         'force',
         negatable: false,
-        help: 'Overwrite an existing dartbrew compile output directory.',
+        help: 'Replace a previously compiled application or kernel.',
       )
       ..addOption(
         'project-directory',
@@ -95,12 +97,13 @@ class CompileCommand extends Command<int> {
   @override
   Future<int> run() async {
     final args = argResults!;
-    final rest =
+    final kind =
         args.rest.isNotEmpty &&
-            args.rest.first == 'exe' &&
-            (args.rest.length > 1 || !File('exe').existsSync())
-        ? args.rest.sublist(1)
-        : args.rest;
+            const {'exe', 'kernel'}.contains(args.rest.first) &&
+            (args.rest.length > 1 || !File(args.rest.first).existsSync())
+        ? args.rest.first
+        : null;
+    final rest = kind == null ? args.rest : args.rest.sublist(1);
     final outputArg = args.option('output');
     if (rest.length != 1 || outputArg == null) {
       throw UsageException(
@@ -109,6 +112,15 @@ class CompileCommand extends Command<int> {
       );
     }
     final buildOptions = parseBuildOptions(args, usage);
+    if (kind == 'kernel' &&
+        ((args.wasParsed('mode') && args.option('mode') != 'jit') ||
+            args.wasParsed('fixture') ||
+            buildOptions.vmOptions.isNotEmpty)) {
+      throw UsageException(
+        'compile kernel is JIT only. Set VM and fixture options on the parent application.',
+        usage,
+      );
+    }
     final sdk = await NativeSdk.load(sdkDirectory(args, globalResults));
     final entry = File(rest.single).resolveSymbolicLinksSync();
     final project = Directory(
@@ -129,6 +141,56 @@ class CompileCommand extends Command<int> {
     if (p.equals(sdk.root, resolvedOutput) ||
         p.isWithin(sdk.root, resolvedOutput)) {
       throw const FormatException('Compile output must be outside the SDK.');
+    }
+    if (kind == 'kernel') {
+      if (p.extension(output.path) != '.dill' ||
+          p.equals(resolvedOutput, entry) ||
+          (buildOptions.packagesPath != null &&
+              p.equals(resolvedOutput, buildOptions.packagesPath!))) {
+        throw UsageException('Choose a separate .dill output file.', usage);
+      }
+      final file = File(output.path);
+      if (existingType != FileSystemEntityType.notFound &&
+          (!args.flag('force') ||
+              existingType != FileSystemEntityType.file ||
+              !_isKernel(file))) {
+        throw FileSystemException(
+          'Choose a new path or use --force to replace a kernel file',
+          file.path,
+        );
+      }
+      file.parent.createSync(recursive: true);
+      final work = file.parent.createTempSync('.dartbrew-kernel-');
+      final kernel = File(p.join(work.path, 'child.dill'));
+      var keepLogs = false;
+      try {
+        await buildCtrKernel(
+          sdk: sdk,
+          project: project,
+          entry: entry,
+          output: kernel.path,
+          work: work,
+          options: buildOptions,
+          offline: args.flag('offline'),
+          start: _start,
+        );
+        if (existingType == FileSystemEntityType.notFound &&
+            FileSystemEntity.typeSync(file.path, followLinks: false) !=
+                FileSystemEntityType.notFound) {
+          throw FileSystemException(
+            'Output path appeared while compiling kernel',
+            file.path,
+          );
+        }
+        kernel.renameSync(file.path);
+      } on StageFailure {
+        keepLogs = true;
+        rethrow;
+      } finally {
+        if (!keepLogs) work.deleteSync(recursive: true);
+      }
+      (_out ?? stdout).writeln('Built ${file.path}');
+      return 0;
     }
     final fixture = args.option('fixture') ?? fixtureFor(project, entry);
     if (!fixturePattern.hasMatch(fixture)) {
@@ -190,6 +252,19 @@ class CompileCommand extends Command<int> {
       'the SD card, then launch the app from Homebrew Launcher.',
     );
     return 0;
+  }
+}
+
+bool _isKernel(File file) {
+  final reader = file.openSync();
+  try {
+    // Kernel binary format magic, big-endian.
+    return switch (reader.readSync(4)) {
+      [0x90, 0xab, 0xcd, 0xef] => true,
+      _ => false,
+    };
+  } finally {
+    reader.closeSync();
   }
 }
 
@@ -283,13 +358,29 @@ bool _isDartbrewWorkDir(String workDir) {
 String _resolveOutputPath(String path) {
   final trailing = <String>[];
   var current = p.normalize(p.absolute(path));
-  while (FileSystemEntity.typeSync(current) == FileSystemEntityType.notFound) {
+  while (FileSystemEntity.typeSync(current, followLinks: false) ==
+      FileSystemEntityType.notFound) {
     final parent = p.dirname(current);
     if (parent == current) return current;
     trailing.add(p.basename(current));
     current = parent;
   }
-  final resolvedAncestor = FileSystemEntity.isDirectorySync(current)
+  final currentType = FileSystemEntity.typeSync(current, followLinks: false);
+  final followedType = FileSystemEntity.typeSync(current);
+  if (currentType == FileSystemEntityType.link &&
+      followedType == FileSystemEntityType.notFound) {
+    // Preserve a dangling symlink segment while resolving its ancestors so
+    // symlinked parents cannot bypass containment checks.
+    final parent = p.dirname(current);
+    if (parent == current) {
+      return p.normalize(p.joinAll([current, ...trailing.reversed]));
+    }
+    final resolvedParent = Directory(parent).resolveSymbolicLinksSync();
+    return p.normalize(
+      p.joinAll([resolvedParent, p.basename(current), ...trailing.reversed]),
+    );
+  }
+  final resolvedAncestor = followedType == FileSystemEntityType.directory
       ? Directory(current).resolveSymbolicLinksSync()
       : File(current).resolveSymbolicLinksSync();
   return p.normalize(p.joinAll([resolvedAncestor, ...trailing.reversed]));

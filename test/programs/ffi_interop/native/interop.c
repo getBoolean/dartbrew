@@ -23,6 +23,47 @@ typedef struct CtrAbiProbe {
 
 int32_t ctr_abi_probe_sizeof(void) { return (int32_t)sizeof(CtrAbiProbe); }
 
+int32_t ctr_abi_char(char value) { return value; }
+
+uint32_t ctr_abi_wchar(wchar_t value) { return value; }
+
+uintptr_t ctr_abi_uintptr(uintptr_t value) { return value; }
+
+int32_t ctr_abi_layout(int8_t negative, uint8_t positive) {
+  return negative == -1 && positive == 255 && sizeof(void*) == 4 &&
+         sizeof(long) == 4 && sizeof(int64_t) == 8 &&
+         _Alignof(CtrAbiProbe) == 8 && offsetof(CtrAbiProbe, tag) == 0 &&
+         offsetof(CtrAbiProbe, count) == 4 && offsetof(CtrAbiProbe, wide) == 8 &&
+         offsetof(CtrAbiProbe, ratio) == 16;
+}
+
+CtrAbiProbe ctr_abi_roundtrip(CtrAbiProbe value, int64_t delta) {
+  value.tag ^= 0xff;
+  value.count += 1;
+  value.wide += delta;
+  value.ratio *= 2.0;
+  return value;
+}
+
+int32_t ctr_invoke_callback(int32_t (*callback)(int32_t), int32_t value) {
+  return callback(value);
+}
+
+// Called both as a native finalizer and by the explicit close path.
+static uint32_t released = 0;
+void ctr_release_buffer(void* buffer) {
+  free(buffer);
+  __atomic_fetch_add(&released, 1, __ATOMIC_RELEASE);
+}
+
+uint32_t ctr_released_buffers(void) {
+  return __atomic_load_n(&released, __ATOMIC_ACQUIRE);
+}
+
+int32_t ctr_read_ends(const uint8_t* buffer, int32_t size) {
+  return buffer[0] + buffer[size - 1];
+}
+
 int32_t ctr_abi_probe_check(const CtrAbiProbe* p) {
   if (!p) return -1;
   if (p->tag != 0x5au) return 1;
@@ -183,7 +224,41 @@ static void TriggerChannelHandler(const uint8_t* data,
   dartbrew_channel_reply(reply_id, ok, sizeof(ok));
 }
 
+/* Save only the opaque token. The request bytes expire on return. */
+static uint64_t delayed_reply;
+
+static void LifetimeChannelHandler(const uint8_t* data,
+                                   size_t length,
+                                   uint64_t reply_id,
+                                   void* userdata) {
+  (void)userdata;
+  if (length == 1 && data[0] == 1) {
+    delayed_reply = reply_id;
+    return;
+  }
+  if (length == 1 && data[0] == 2) {
+    const uint8_t stale = 9;
+    const bool rejected = delayed_reply != 0 &&
+        !dartbrew_channel_reply(delayed_reply, &stale, 1);
+    delayed_reply = 0;
+    const uint8_t result = rejected ? 2 : 0;
+    dartbrew_channel_reply(reply_id, &result, 1);
+    return;
+  }
+  dartbrew_channel_reply(reply_id, data, length);
+  if (length == 1 && data[0] == 3 && delayed_reply != 0) {
+    /* Complete both active requests, in reverse order. */
+    const uint8_t first = 1;
+    dartbrew_channel_reply(delayed_reply, &first, 1);
+    delayed_reply = 0;
+  }
+}
+
 int32_t ctr_register_channel_handlers(void) {
+  if (!dartbrew_channel_set_handler("ctr/lifetime", LifetimeChannelHandler,
+                                    NULL)) {
+    return 0;
+  }
   if (!dartbrew_channel_set_handler("ctr/math", MathChannelHandler, NULL)) {
     return 0;
   }

@@ -1,0 +1,295 @@
+diff --git a/runtime/vm/virtual_memory_ctr.cc b/runtime/vm/virtual_memory_ctr.cc
+--- a/runtime/vm/virtual_memory_ctr.cc
++++ b/runtime/vm/virtual_memory_ctr.cc
+@@ -187,17 +187,12 @@
+   if (size <= 0 || size > kIntptrMax - (alignment - PageSize())) {
+     return nullptr;
+   }
+-  // Keep libc's allocation intact: its heap owns the mappings. In particular,
+-  // never MEMOP_FREE an aligned interior or a truncated tail of this block.
+-  const intptr_t allocated_size = size + alignment - PageSize();
+-  void* allocation = memalign(PageSize(), allocated_size);
+-  if (allocation == nullptr) return nullptr;
+-  const uword aligned = Utils::RoundUp(reinterpret_cast<uword>(allocation),
+-                                       alignment);
+-  void* address = reinterpret_cast<void*>(aligned);
++  // Let libc recycle alignment padding instead of retaining it per page.
++  void* address = memalign(alignment, size);
++  if (address == nullptr) return nullptr;
+   memset(address, 0, size);
+   MemoryRegion region(address, size);
+-  MemoryRegion reserved(allocation, allocated_size);
++  MemoryRegion reserved(address, size);
+   if (is_executable && ExecutesGeneratedCode() && !FLAG_write_protect_code) {
+     Protect(address, size, kReadWriteExecute);
+   }
+diff --git a/runtime/bin/socket_ctr.cc b/runtime/bin/socket_ctr.cc
+--- a/runtime/bin/socket_ctr.cc
++++ b/runtime/bin/socket_ctr.cc
+@@ -7,6 +7,7 @@
+ 
+ #include "bin/socket.h"
+ 
++#include <atomic>
+ #include <errno.h>  // NOLINT
+ 
+ #include "bin/fdutils.h"
+@@ -19,7 +20,35 @@
+ 
+ namespace {
+ 
+-constexpr int kDefaultListenBacklog = 128;
++// Horizon rejects the desktop backlog of 128 and bind(..., port=0).
++constexpr int kDefaultListenBacklog = 2;
++
++int BindSocket(int fd, const RawAddr& address) {
++  auto bind_address = [fd](const RawAddr& addr) {
++    return TEMP_FAILURE_RETRY_NO_SIGNAL_BLOCKER(
++        bind(fd, reinterpret_cast<const struct sockaddr*>(&addr.addr),
++             sizeof(sockaddr_in)));
++  };
++  const int result = bind_address(address);
++  if (result == 0 || errno != EINVAL || SocketAddress::GetAddrPort(address) != 0) {
++    return result;
++  }
++
++  // Let bind arbitrate collisions. Exclude 65535, which some clients reject.
++  constexpr unsigned kFirst = 49152;
++  constexpr unsigned kCount = 65535 - kFirst;
++  static std::atomic<unsigned> next{0};
++  const unsigned start = next.fetch_add(1, std::memory_order_relaxed);
++  RawAddr candidate = address;
++  for (unsigned i = 0; i < kCount; ++i) {
++    const unsigned index = start + i;
++    SocketAddress::SetAddrPort(&candidate, kFirst + index % kCount);
++    if (bind_address(candidate) == 0) return 0;
++    if (errno != EADDRINUSE) return -1;
++  }
++  errno = EADDRINUSE;
++  return -1;
++}
+ 
+ intptr_t CreateStreamSocket(const RawAddr& addr) {
+   if (addr.ss.ss_family != AF_INET) {
+@@ -64,6 +93,30 @@
+       port_(ILLEGAL_PORT),
+       udp_receive_buffer_(nullptr) {}
+ 
++// soc:U can discard peeked data when the peer closes between the availability
++// check and the read. Own the bytes advertised to Dart until it consumes them.
++intptr_t Socket::StreamAvailable() {
++  if (pending_length_ == 0) {
++    offset_ = 0;
++    const intptr_t n = SocketBase::Read(fd_, pending_, sizeof(pending_),
++                                        SocketBase::kAsync);
++    if (n < 0) return n;
++    pending_length_ = n;
++  }
++  return pending_length_;
++}
++
++intptr_t Socket::ReadStream(uint8_t* buffer, intptr_t length) {
++  if (pending_length_ == 0) {
++    return SocketBase::Read(fd_, buffer, length, SocketBase::kAsync);
++  }
++  const intptr_t n = Utils::Minimum(length, pending_length_);
++  memcpy(buffer, pending_ + offset_, n);
++  offset_ += n;
++  pending_length_ -= n;
++  return n;
++}
++
+ void Socket::CloseFd() {
+   SetClosedFd();
+ }
+@@ -101,10 +154,7 @@
+   VOID_NO_RETRY_EXPECTED(
+       setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &optval, sizeof(optval)));
+ 
+-  intptr_t result = TEMP_FAILURE_RETRY_NO_SIGNAL_BLOCKER(
+-      bind(fd, reinterpret_cast<const struct sockaddr*>(&source_addr.addr),
+-           sizeof(sockaddr_in)));
+-  if (result != 0) {
++  if (BindSocket(fd, source_addr) != 0) {
+     FDUtils::SaveErrorAndClose(fd);
+     return -1;
+   }
+@@ -161,9 +211,7 @@
+     }
+   }
+ 
+-  if (NO_RETRY_EXPECTED(
+-          bind(fd, reinterpret_cast<const struct sockaddr*>(&addr.addr),
+-               sizeof(sockaddr_in))) < 0) {
++  if (BindSocket(fd, addr) < 0) {
+     FDUtils::SaveErrorAndClose(fd);
+     return -1;
+   }
+@@ -183,19 +231,9 @@
+   VOID_NO_RETRY_EXPECTED(
+       setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &optval, sizeof(optval)));
+ 
+-  if (NO_RETRY_EXPECTED(
+-          bind(fd, reinterpret_cast<const struct sockaddr*>(&addr.addr),
+-               sizeof(sockaddr_in))) < 0) {
+-    FDUtils::SaveErrorAndClose(fd);
+-    return -1;
+-  }
+-
+-  // Avoid ephemeral port 65535 (disallowed by some clients), matching Linux.
+-  if ((SocketAddress::GetAddrPort(addr) == 0) &&
+-      (SocketBase::GetPort(fd) == 65535)) {
+-    intptr_t new_fd = CreateBindListen(addr, backlog, v6_only);
+-    FDUtils::SaveErrorAndClose(fd);
+-    return new_fd;
++  if (BindSocket(fd, addr) < 0) {
++    FDUtils::SaveErrorAndClose(fd);
++    return -1;
+   }
+ 
+   if (NO_RETRY_EXPECTED(
+diff --git a/runtime/bin/socket_base_ctr.cc b/runtime/bin/socket_base_ctr.cc
+--- a/runtime/bin/socket_base_ctr.cc
++++ b/runtime/bin/socket_base_ctr.cc
+@@ -10,6 +10,7 @@
+ #include <3ds/services/soc.h>  // NOLINT
+ #include <arpa/inet.h>         // NOLINT
+ #include <errno.h>             // NOLINT
++#include <poll.h>              // NOLINT
+ #include <netdb.h>             // NOLINT
+ #include <netinet/in.h>        // NOLINT
+ #include <netinet/tcp.h>       // NOLINT
+@@ -29,6 +30,25 @@
+ namespace bin {
+ 
+ namespace {
++
++// A blocking soc:U receive can hold the shared session while the peer
++// needs the event handler to run. Keep only the calling isolate blocked.
++template <typename Operation>
++ssize_t Transfer(int fd, short events, SocketBase::SocketOpKind kind,
++                 Operation operation) {
++  for (;;) {
++    const ssize_t result = TEMP_FAILURE_RETRY_NO_SIGNAL_BLOCKER(
++        operation(kind == SocketBase::kSync ? MSG_DONTWAIT : 0));
++    if (kind == SocketBase::kAsync || result != -1 || errno != EAGAIN) {
++      return result;
++    }
++    pollfd ready = {fd, events, 0};
++    constexpr int kPollSliceMs = 10;
++    if (TEMP_FAILURE_RETRY_NO_SIGNAL_BLOCKER(poll(&ready, 1, kPollSliceMs)) < 0) {
++      return -1;
++    }
++  }
++}
+ 
+ void RearmSocket(intptr_t fd, intptr_t events) {
+   const int saved_errno = errno;
+@@ -285,8 +305,9 @@
+                           intptr_t num_bytes,
+                           SocketOpKind sync) {
+   ASSERT(fd >= 0);
+-  ssize_t read_bytes =
+-      TEMP_FAILURE_RETRY_NO_SIGNAL_BLOCKER(recv(fd, buffer, num_bytes, 0));
++  const ssize_t read_bytes = Transfer(fd, POLLIN, sync, [&](int flags) {
++    return recv(fd, buffer, num_bytes, flags);
++  });
+   ASSERT(EAGAIN == EWOULDBLOCK);
+   if (sync == kAsync) {
+     if (read_bytes == -1 && errno == EWOULDBLOCK) {
+@@ -366,8 +387,9 @@
+   ASSERT(fd >= 0);
+   // SocketBase::Write loops calling WriteImpl until num_bytes_left == 0 or
+   // WriteImpl returns -1 with EWOULDBLOCK, so preserve -1/EWOULDBLOCK here.
+-  ssize_t written =
+-      TEMP_FAILURE_RETRY_NO_SIGNAL_BLOCKER(send(fd, buffer, num_bytes, 0));
++  const ssize_t written = Transfer(fd, POLLOUT, sync, [&](int flags) {
++    return send(fd, buffer, num_bytes, flags);
++  });
+   if (sync == kAsync) {
+     if (written == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+       RearmSocket(fd, 1 << kOutEvent);
+@@ -455,6 +477,15 @@
+   int err = 0;
+   if (NO_RETRY_EXPECTED(getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len)) ==
+       0) {
++    // soc:U can report 1 immediately after a successful loopback connect.
++    // Require a connected peer before treating that value as success.
++    if (err == EPERM) {
++      sockaddr_in peer = {};
++      socklen_t size = sizeof(peer);
++      if (getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size) == 0) {
++        err = 0;
++      }
++    }
+     errno = err;
+   }
+   os_error->Reload();
+diff --git a/runtime/bin/eventhandler_ctr.cc b/runtime/bin/eventhandler_ctr.cc
+--- a/runtime/bin/eventhandler_ctr.cc
++++ b/runtime/bin/eventhandler_ctr.cc
+@@ -173,6 +173,10 @@
+         } else {
+           ASSERT(new_mask == 0);
+           socket_map_.Remove(GetHashmapKeyFromFd(fd), GetHashmapHashFromFd(fd));
++          // A bare close after a peer FIN can reset the connection on soc:U.
++          if (di->IsStreamSocket()) {
++            VOID_NO_RETRY_EXPECTED(shutdown(fd, SHUT_WR));
++          }
+           di->Close();
+           delete di;
+           socket->CloseFd();
+diff --git a/runtime/bin/socket.cc b/runtime/bin/socket.cc
+--- a/runtime/bin/socket.cc
++++ b/runtime/bin/socket.cc
+@@ -518,7 +518,11 @@
+ void FUNCTION_NAME(Socket_Available)(Dart_NativeArguments args) {
+   Socket* socket =
+       Socket::GetSocketIdNativeField(Dart_GetNativeArgument(args, 0));
++#if defined(DART_HOST_OS_CTR)
++  intptr_t available = socket->StreamAvailable();
++#else
+   intptr_t available = SocketBase::Available(socket->fd());
++#endif
+   if (available >= 0) {
+     Dart_SetIntegerReturnValue(args, available);
+   } else {
+@@ -546,8 +550,12 @@
+       Dart_PropagateError(result);
+     }
+     ASSERT(buffer != nullptr);
++#if defined(DART_HOST_OS_CTR)
++    intptr_t bytes_read = socket->ReadStream(buffer, length);
++#else
+     intptr_t bytes_read =
+         SocketBase::Read(socket->fd(), buffer, length, SocketBase::kAsync);
++#endif
+     if (bytes_read == length) {
+       Dart_SetReturnValue(args, result);
+     } else if (bytes_read > 0) {
+diff --git a/runtime/bin/socket.h b/runtime/bin/socket.h
+--- a/runtime/bin/socket.h
++++ b/runtime/bin/socket.h
+@@ -66,6 +66,10 @@
+   uint8_t* udp_receive_buffer() const { return udp_receive_buffer_; }
+   void set_udp_receive_buffer(uint8_t* buffer) { udp_receive_buffer_ = buffer; }
+ 
++#if defined(DART_HOST_OS_CTR)
++  intptr_t StreamAvailable();
++  intptr_t ReadStream(uint8_t* buffer, intptr_t length);
++#endif
+   static bool Initialize();
+ 
+   // Creates a socket which is bound and connected. The port to connect to is
+@@ -128,6 +132,11 @@
+   Dart_Port isolate_port_;
+   Dart_Port port_;
+   uint8_t* udp_receive_buffer_;
++#if defined(DART_HOST_OS_CTR)
++  uint8_t pending_[1024];
++  intptr_t offset_ = 0;
++  intptr_t pending_length_ = 0;
++#endif
+ 
+   friend class ReferenceCounted<Socket>;
+   DISALLOW_COPY_AND_ASSIGN(Socket);

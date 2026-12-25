@@ -1,0 +1,15 @@
+diff --git a/runtime/lib/ffi.cc b/runtime/lib/ffi.cc
+--- a/runtime/lib/ffi.cc
++++ b/runtime/lib/ffi.cc
+@@ -389,6 +389,11 @@
+ // CTR has no system dynamic linker. Reuse the VM's own public DL table
+ // for lookups in the executable without retaining private VM symbols.
+ void* LookupCtrDartApi(const char* name) {
++  // The embedder also links the public invocation entry point. It is not
++  // part of the versioned Dart_InitializeApiDL contract.
++  if (strcmp(name, "Dart_Invoke") == 0) {
++    return reinterpret_cast<void*>(Dart_Invoke);
++  }
+   for (const DartApiEntry* entry = dart_api_entries; entry->name != nullptr;
+        ++entry) {
+     if (strcmp(entry->name, name) == 0) {

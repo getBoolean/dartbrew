@@ -1,25 +1,24 @@
 # Current Dart CTR support
 
-Preview.5 covers nine programs in AOT and JIT on a physical New 3DS-family
-console and in AOT on Azahar 2126.2. The host SDK archives were tested on
-Windows x64, Linux x64 and macOS arm64.
-[Preview.5 qualification results](qualification/0.1.0-preview.5/results.json)
+[Preview.5](qualification/0.1.0-preview.5/results.json) is the published baseline. It covers nine programs in console AOT and JIT and Azahar AOT, with Windows x64, Linux x64 and macOS arm64 host archives. The rest of this page describes the current source tree. [Preview.6](qualification/0.1.0-preview.6/) is a qualification draft. A development run proves only the tested configuration.
 
-| Area | Current evidence | Remaining boundary |
+| Area | Available in this checkout | Verification boundary |
 | --- | --- | --- |
-| Native AOT | Curated programs, isolates, sockets/TLS, native interop, library audit, resource limits, and unsupported-API fixtures verified in Azahar AOT (`--enable-asserts` supported) | Physical console qualification pending for post-preview.5 features |
-| On-device JIT | Preview.5 baseline programs pass on New 3DS | Physical console qualification pending for post-preview.5 features |
-| CLI packaging | Each extracted preview.5 SDK passed seven integration checks, including AOT and JIT builds; 1:1 official `dart` CLI surface across `compile [exe]`, `run`, `test`, `create`, `ffigen`, and passthrough | Gatekeeper rejected the quarantined CLI on macOS 27.0. [Native SDK](ctr-native-sdk.md) |
-| Core language and collections | 64-bit integer shifts/BigInt, RegExp, Uri, DateTime UTC/local, monotonic `Stopwatch`, `Expando`/`WeakReference`/`Finalizer`, `-D` defines, and batched upstream SDK conformance runner (`run_conformance` + `test/conformance/ctr.status`) | Broader upstream suite execution and hardware matrix qualification |
-| Async/timers | `runZonedGuarded`, 1 ms `Timer.periodic` ordering without microtask starvation, and `StreamController` verified on host and Azahar AOT | Long-running application soak qualification |
-| Numeric semantics | Focused target tests plus software-helper/provider checks | Broader upstream/optimization-mode corpus |
-| Files, compression, entropy & platform | SD FAT32 files/directories (including overwrite rename, positional `RandomAccessFile`, single-process no-op `lockSync`), `Directory.createTemp`, `GZipCodec`/`ZLibCodec`, `Random.secure()`, RomFS assets (`romfs:/`), `stdout`/`stderr` separation, `exit(n)`, `ProcessInfo.currentRss`/`maxRss`, and region-qualified `Platform.localeName` | `Link`, `FileSystemEntity.watch`, `File.setLastModified`/`setLastAccessed`, `Process.*`, and `ProcessSignal.watch` fail with catchable errors |
-| Networking, HTTP, WebSocket & TLS | IPv4 TCP (`Socket`, `ServerSocket`, `RawSocket`, `RawSynchronousSocket`), UDP & IPv4 multicast (`RawDatagramSocket`), DNS (`InternetAddress.lookup`/`reverse`), `NetworkInterface.list`, `HttpClient`/`HttpServer`, `WebSocket`, and BoringSSL TLS (`SecureSocket`, `SecureServerSocket`, `SecurityContext` with pinned Mozilla CA root store) | IPv4-only (`AF_INET6`, IPv6 multicast, and `AF_UNIX` rejected with `SocketException`/`OSError`); physical console qualification pending |
-| Public isolates | `Isolate.spawn`, `Isolate.run`, `Isolate.exit`, `SendPort`/`ReceivePort`, `TransferableTypedData`, `Capability` pause/resume/kill, `onExit`/`onError`, enforced 32 live child-isolate cap (`IsolateSpawnException`), and catchable `IsolateSpawnException` for `Isolate.spawnUri` | Cooperative core-0 scheduling; `Isolate.spawnUri` unsupported by design |
-| FFI/native packages | Static `@Native`, `DynamicLibrary.process()`/`executable()`, project C/C++ builds (`dartbrew.native`), `exports.S` symbol table, `dart_api_dl` (`Dart_PostCObject_DL` from native threads), `package:hooks` v2 code assets (`ctr-cc-wrapper` + ARMv6K ELF audit), `packages/dartbrew_channels` (`StandardMessageCodec` / `MethodChannel` / `BasicMessageChannel`), `dartbrew ffigen`, and production ELF32 ARMv6K `.so` runtime loader (`DynamicLibrary.open`) | `NativeCallable` callbacks and `DynamicLibrary.open` require Luma3DS executable memory (catchable error on Azahar); TLS in loaded `.so`s deferred; physical console qualification pending |
-| Resource limits | Launcher enforces C-heap-derived `--old_gen_heap_size` and `--new_gen_semi_max_size` (catchable `OutOfMemoryError` + clean recovery verified in Azahar AOT) and 32 live child-isolate cap | Physical console JIT/AOT peak-memory matrix pending |
-| Flutter | Planned after universal Dart compatibility | No Flutter engine rendering or application qualification |
-| Other Nintendo targets | Research scope only | Original 3DS, DS/DS Lite, Switch and Switch 2 are unqualified |
+| Dart programs | ARMv6K AOT snapshots, on-console JIT and package tests | AOT runs in Azahar and on hardware. JIT requires a physical Luma3DS console. |
+| Build tools | `compile`, `compile exe`, `compile kernel`, `run`, `test`, `create`, `ffigen` and host Dart commands | [User guide](user-guide.md) covers target selection, package resolution, definitions and application arguments. |
+| Core and async | Collections, regular expressions, Unicode, timers, zones, streams, weak references and finalizers | The inventory below describes library availability. Individual upstream tests have separate results. |
+| Numeric operations | ARMv6K software helpers for subnormals and rounding, typed data, SIMD lanes, 64-bit integers and BigInt | Native probes and focused target regressions cover selected operands. |
+| Files and stdio | SD card, read-only RomFS, temporary directories, random access, compression, host stdin, stdout, stderr and exit codes | File locking is a single-process no-op. FAT and OS restrictions are listed below. |
+| Networking | IPv4 TCP and UDP, DNS, HTTP, WebSocket, compression, TLS with bundled roots and custom certificates | A development console ran an HTTPS client, two isolate workers and a shelf server contacted by the PC in both modes. |
+| Isolates | `spawn`, `run`, `exit`, ports, transferables, pause, resume, kill and error/exit listeners | Separate local kernels in JIT need a device run. Compiling source at runtime is unavailable. |
+| Native packages | FFIgen, C/C++ sources, build hooks, static FFI, the Dart API DL, callbacks, shared objects and platform channels | Hardware development runs loaded SQLite through a hook and exercised callbacks. Thread-local storage in loaded objects is unsupported. |
+
+### Process symbols in pure Dart apps
+
+`DynamicLibrary.process()` resolves `malloc`, `calloc`, `realloc`, `free`, `printf`,
+`putchar`, `puts` and `fflush` even in a project without native sources or
+shared libraries. Application exports take precedence. A handle returned by
+`DynamicLibrary.open` searches the named library for the requested symbol.
 
 ## Pinned public Dart SDK library inventory
 
@@ -37,11 +36,11 @@ and is validated against `toolchain/versions.json` by `release_tools` tests and
 | `dart:collection` | Supported | none | Full pure-Dart collection library |
 | `dart:concurrent` | Out of scope | import-time | Gated upstream behind `--experimental-shared-data` (disabled by default) |
 | `dart:convert` | Supported | none | JSON, UTF-8 (including `allowMalformed`), Base64, ASCII, Latin1 |
-| `dart:core` | Supported | none | 64-bit ints, `BigInt`, `RegExp`, `Uri`, `DateTime`, monotonic `Stopwatch`, `Expando`, `WeakReference`, `Finalizer` |
-| `dart:developer` | Partial | call-time | `log`, `Timeline`, `inspect`, `debugger(when: false)` accepted; VM service APIs return no-service defaults (`Service.getInfo().serverUri == null`) |
+| `dart:core` | Supported | none | 64-bit ints, `BigInt`, `RegExp`, `Uri`, `DateTime` with local clock interpreted as UTC (zero offset), monotonic `Stopwatch` using system ticks, `Expando`, `WeakReference`, `Finalizer` |
+| `dart:developer` | Partial | call-time | `log`, `Timeline`, `inspect`, `debugger(when: false)` accepted. The experimental `NativeRuntime.writeHeapSnapshotToFile` writes to SD. VM service APIs return no-service defaults (`Service.getInfo().serverUri == null`) |
 | `dart:ffi` | Partial | call-time | Static `@Native`, `DynamicLibrary.process`/`executable`, `dart_api_dl`, `NativeFinalizer` everywhere; `DynamicLibrary.open` & `NativeCallable` require Luma3DS (catchable error on Azahar) |
 | `dart:io` | Partial | call-time | Files, directories, RomFS, zlib/gzip, stdio, `Platform`, `exit`, RSS, IPv4 TCP/UDP/multicast/sync sockets, DNS, HTTP, WebSocket, BoringSSL TLS; see unsupported table below |
-| `dart:isolate` | Partial | call-time | Same-group isolates up to 32 live children; `Isolate.spawnUri` throws `IsolateSpawnException` |
+| `dart:isolate` | Partial | call-time | Up to 32 live children across groups. Only JIT can load a separate, self-contained kernel from a local file. |
 | `dart:math` | Supported | none | `Random`, `Random.secure()` (`ps:ps`), IEEE-754 double math via CTR soft-math bridge |
 | `dart:mirrors` | Unsupported by design | import-time | Unavailable in AOT and not shipped on CTR |
 | `dart:nativewrappers` | Supported | none | VM native field wrapper base classes |
@@ -57,28 +56,45 @@ surfaces as a catchable Dart exception rather than an unhandled OS abort:
 
 | Resource | Enforced limit | Exhaustion behavior |
 | --- | --- | --- |
-| Dart old-gen heap (`--old_gen_heap_size`) | Computed from available C heap (`fake_heap_end - fake_heap_start - mallinfo().uordblks`) accounting for CTR's 2× `VirtualMemory::AllocateAligned` backing overhead and 20 MiB (AOT) / 28 MiB (JIT) native headroom; clamped to `8–36 MiB` (fallback `28 MiB` AOT / `20 MiB` JIT). On New 3DS / Azahar (~84 MiB available C heap), yields `24 MiB` old-gen (AOT) / `20 MiB` (JIT) | Catchable `OutOfMemoryError`; clearing references allows clean recovery (`test/programs/limits.dart`) |
-| Dart new-gen semi-space (`--new_gen_semi_max_size`) | `4 MiB` per semi-space when available C heap >= `48 MiB`, `2 MiB` otherwise | Bounded scavenger footprint (`8–16 MiB` backing) |
+| Dart old-gen heap (`--old_gen_heap_size`) | Computed from available C heap (`fake_heap_end - fake_heap_start - mallinfo().uordblks`) reserving two semi-spaces and 20 MiB (AOT) / 28 MiB (JIT) native headroom; clamped to `8–24 MiB` (fallback `24 MiB` AOT / `20 MiB` JIT). With 70 MiB available, the JIT budget is 24 MiB | Catchable `OutOfMemoryError`; clearing references allows clean recovery (`test/programs/limits.dart`) |
+| Dart new-gen semi-space (`--new_gen_semi_max_size`) | `4 MiB` per semi-space when available C heap >= `48 MiB`, `2 MiB` otherwise | Bounded scavenger footprint (`4–8 MiB` backing) |
 | Concurrent live child isolates | `32` (`ctr::kMaxLiveChildIsolates`) | Catchable `IsolateSpawnException`; slots release as children exit |
-| Horizon OS threads | Hardware allowance of ~32 threads (3 startup threads + launcher keepalive + event handler + bounded VM worker pool) | Bounded by VM worker budget and lightweight same-group isolate multiplexing |
+| Horizon OS threads | The test console reported a quota of 32. The runtime uses a bounded worker pool, event handler, reaper, mutator timer and optional keepalive. | Same-group isolates share workers. The system reports this quota for the resource group, which includes non-Dart threads. |
 | Loaded `.so` shared object size | `16 MiB` (`DynamicLibraryLoader::kMaxSharedObjectBytes`, checked at build time and runtime) | Build-time `FormatException` / runtime `ArgumentError` |
 | `dartbrew_channels` message size | `4 MiB` (`DARTBREW_MAX_MESSAGE_BYTES`), channel name `<= 256` UTF-8 bytes | Rejected with `false` / `0` without native crash |
 
-## Permanently unsupported APIs and failure shapes
+### Measurements on a development console
 
-Every permanently unsupported API is verified in `test/programs/unsupported_apis.dart`
-(and Azahar-only executable-memory fallbacks in `test/programs/ffi_interop/bin/main.dart`)
-to fail with a catchable Dart exception without aborting the VM:
+These are observations from the [resource probe](../test/programs/resource_probe)
+before the scheduler timer was added. They describe one build, program and
+console. The process memory counter includes reserved memory. It does not
+measure live Dart objects. The retained column counts the payload kept in
+Dart when allocation failed. The thread counts cover the resource group and include threads outside the Dart VM.
+
+| Mode | Process bytes at start | Peak sampled bytes with 32 children | Retained bytes at allocation failure | Threads at start / with children |
+| --- | ---: | ---: | ---: | ---: |
+| AOT | 130,084,864 | 130,105,344 | 23,592,960 | 8 / 12 |
+| JIT | 130,093,056 | 130,109,440 | 15,990,784 | 9 / 13 |
+
+Both modes caught the allocation failure, rejected the 33rd child and
+recovered. Repeat the probe on the assembled SDK before using these numbers
+for a release. Lower heap limits requested by a test must also fit the
+budget available at launch.
+
+## Unsupported APIs and failure shapes
+
+The [unsupported API tests](../test/programs/unsupported_apis.dart) and [native interop tests](../test/programs/ffi_interop/bin/main.dart) check these failure paths.
 
 | API | Error type | Reason |
 | --- | --- | --- |
 | `Process.run`, `Process.start` | `ProcessException` | Horizon OS has no child process spawning |
 | `Process.killPid` | returns `false` | Horizon OS has no child process spawning |
 | `ProcessSignal.watch` | `SignalException` / `UnsupportedError` | Horizon OS has no POSIX process signals |
+| `ResourceHandle.fromReadPipe`, `ResourceHandle.fromWritePipe` | `UnsupportedError` naming the factory | `Pipe.create` and `Pipe.createSync` use local byte streams. They have no descriptors to transfer to another process. |
 | `Link.*` | `FileSystemException` | CTR FAT32 SD card has no symbolic links |
 | `FileSystemEntity.watch` / `Directory.watch` | `FileSystemException` / `UnsupportedError` | Horizon OS has no kernel filesystem watch API |
 | `File.setLastModified` / `setLastAccessed` (`*Sync`) | `FileSystemException` (`ENOSYS`) | Horizon OS `FSUSER` / devkitARM does not implement `utimes` (reading `lastModifiedSync` works) |
-| `Isolate.spawnUri` | `IsolateSpawnException` | CTR ships linked AOT/JIT images without runtime source/URI isolate groups |
+| `Isolate.spawnUri` in AOT or with missing files, source code or remote URIs | `IsolateSpawnException` or `UnsupportedError` | AOT uses its linked program. JIT needs a readable local kernel built with the matching SDK. |
 | `Isolate.resolvePackageUri` (`*Sync`) | `UnsupportedError` (AOT) / `null` (JIT) | CTR ships linked images without runtime package config files |
 | `ServerSocket.bind` / `Socket.connect` (IPv6, Unix domain) | `SocketException` | CTR `soc:U` is IPv4-only (`AF_INET6` and `AF_UNIX` unsupported) |
 | `RawDatagramSocket.joinMulticast` (IPv6) | `OSError` / `SocketException` | CTR `soc:U` supports IPv4 multicast only |
@@ -102,10 +118,7 @@ reporters.
 
 ## Reproducibility and evidence
 
-The source queue is pinned in `toolchain/versions.json` (`0001`–`0034`, ICU
-portability patch `0010`, and BoringSSL patch `0001`); target ABI/flags are in
-`toolchain/target-ctr.json`.
-A fresh SDK patch replay (`bootstrap.py verify`) verifies every patch digest.
+The [source manifest](../toolchain/versions.json) pins the SDK and dependency patches. [Target settings](../toolchain/target-ctr.json) define the ABI. A clean materialization replays the queue. `bootstrap.py verify` checks the resulting checkout.
 The host checks the journal identity, expected output, cleanup and terminal
 status for each run.
 

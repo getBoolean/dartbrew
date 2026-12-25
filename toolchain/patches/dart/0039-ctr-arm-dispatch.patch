@@ -1,0 +1,56 @@
+Preserve the ARM entry offsets when lowering class ID extraction for ARM11.
+
+The class ID occupies bits 12..31. Its extraction must take one instruction.
+An extra mov before the lsr puts the AOT polymorphic entry on the conditional
+miss branch, which consumes stale flags and an unrelated R0 as the receiver.
+Keep the layout check live in the release precompiler as well as the JIT.
+
+diff --git a/runtime/vm/compiler/assembler/assembler_arm.cc b/runtime/vm/compiler/assembler/assembler_arm.cc
+--- a/runtime/vm/compiler/assembler/assembler_arm.cc
++++ b/runtime/vm/compiler/assembler/assembler_arm.cc
+@@ -582,6 +582,10 @@ void Assembler::sbfx(Register rd,
+                      Condition cond) {
+   if (TargetCPUFeatures::armv6k()) {
+     ASSERT(lsb >= 0 && width > 0 && lsb + width <= 32);
++    if (lsb > 0 && lsb + width == 32) {
++      mov(rd, Operand(rn, ASR, lsb), cond);
++      return;
++    }
+     mov(rd, Operand(rn, LSL, 32 - lsb - width), cond);
+     if (width != 32) mov(rd, Operand(rd, ASR, 32 - width), cond);
+     return;
+@@ -597,6 +601,12 @@ void Assembler::ubfx(Register rd,
+                      Condition cond) {
+   if (TargetCPUFeatures::armv6k()) {
+     ASSERT(lsb >= 0 && width > 0 && lsb + width <= 32);
++    // ExtractClassIdFromTags must fit in one instruction for the fixed
++    // monomorphic-to-polymorphic entry offsets in Instructions.
++    if (lsb > 0 && lsb + width == 32) {
++      mov(rd, Operand(rn, LSR, lsb), cond);
++      return;
++    }
+     mov(rd, Operand(rn, LSL, 32 - lsb - width), cond);
+     if (width != 32) mov(rd, Operand(rd, LSR, 32 - width), cond);
+     return;
+@@ -3509,8 +3519,8 @@ void Assembler::MonomorphicCheckedEntryJIT() {
+   LoadImmediate(R4, 0);  // GC-safe for OptimizeInvokedFunction.
+ 
+   // Fall through to unchecked entry.
+-  ASSERT_EQUAL(CodeSize() - start,
+-               target::Instructions::kPolymorphicEntryOffsetJIT);
++  RELEASE_ASSERT(CodeSize() - start ==
++                 target::Instructions::kPolymorphicEntryOffsetJIT);
+ 
+ #if defined(TESTING) || defined(DEBUG)
+   set_use_far_branches(saved_use_far_branches);
+@@ -3536,8 +3546,8 @@ void Assembler::MonomorphicCheckedEntryAOT() {
+   Branch(Address(THR, target::Thread::switchable_call_miss_entry_offset()), NE);
+ 
+   // Fall through to unchecked entry.
+-  ASSERT_EQUAL(CodeSize() - start,
+-               target::Instructions::kPolymorphicEntryOffsetAOT);
++  RELEASE_ASSERT(CodeSize() - start ==
++                 target::Instructions::kPolymorphicEntryOffsetAOT);
+ 
+ #if defined(TESTING) || defined(DEBUG)
+   set_use_far_branches(saved_use_far_branches);

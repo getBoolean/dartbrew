@@ -1,0 +1,32 @@
+name: ffigen_libctru
+publish_to: none
+environment:
+  sdk: '>=3.11.0 <4.0.0'
+dev_dependencies:
+  ffigen: 20.1.1
+dartbrew:
+  native:
+    sources:
+      - native/controls.c
+ffigen:
+  name: Controls
+  description: Generated CTR controls and layout checks.
+  output: lib/controls.dart
+  headers:
+    entry-points:
+      - native/controls.h
+  exclude-all-by-default: true
+  functions:
+    include:
+      - hidScanInput
+      - hidKeysDown
+      - ctrInputSize
+      - ctrSampleInput
+  structs:
+    include:
+      - CtrInput
+  enums:
+    include:
+      - CtrInputSource
+  ffi-native:
+  comments: false

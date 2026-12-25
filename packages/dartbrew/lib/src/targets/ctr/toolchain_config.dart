@@ -115,6 +115,8 @@ final class CtrToolchainConfig {
     '--target=armv6k-none-eabihf',
     '-mfloat-abi=hard',
     '-mfpu=vfp',
+    // Match devkitARM's smallest fitting enum type in by-value structs.
+    '-fshort-enums',
     '-D__3DS__',
     '-DARM11',
     if (armSysrootIncludeDir != null) ...['-isystem', armSysrootIncludeDir!],
@@ -126,8 +128,10 @@ final class CtrToolchainConfig {
 List<String> _readCompilePlanCflags(NativeSdk sdk) {
   final planPath = sdk.manifest.runtime.compilePlan;
   if (!sdk.manifest.files.containsKey(planPath)) return defaultCtrCflags;
+  // Keep integrity and symlink failures from sdk.asset outside the fallback.
+  final planFile = File(sdk.asset(planPath));
   try {
-    final decoded = jsonDecode(File(sdk.asset(planPath)).readAsStringSync());
+    final decoded = jsonDecode(planFile.readAsStringSync());
     if (decoded case {
       'cflags': final List<Object?> flags,
     } when flags.isNotEmpty && flags.every((f) => f is String)) {

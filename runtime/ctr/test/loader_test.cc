@@ -135,9 +135,30 @@ void TestExportTableBinarySearch() {
   ctr::DynamicLibraryLoader loader(cfg);
   char* error = nullptr;
   assert(loader.Resolve(nullptr, "beta", &error) == &b);
+  assert(loader.Resolve(nullptr, "printf", &error) ==
+         reinterpret_cast<void*>(std::printf));
+  assert(loader.Resolve(nullptr, "puts", &error) ==
+         reinterpret_cast<void*>(std::puts));
+  const CtrExportedSymbol overrides[] = {{"malloc", &a}};
+  cfg.exports = overrides;
+  cfg.export_count = 1;
+  ctr::DynamicLibraryLoader with_override(cfg);
+  assert(with_override.Resolve(nullptr, "malloc", &error) == &a);
+  cfg.exports = nullptr;
+  cfg.export_count = 0;
+  ctr::DynamicLibraryLoader without_exports(cfg);
+  assert(without_exports.Resolve(nullptr, "malloc", &error) ==
+         reinterpret_cast<void*>(std::malloc));
+  assert(without_exports.Resolve(nullptr, "calloc", &error) ==
+         reinterpret_cast<void*>(std::calloc));
+  assert(without_exports.Resolve(nullptr, "realloc", &error) ==
+         reinterpret_cast<void*>(std::realloc));
+  assert(without_exports.Resolve(nullptr, "free", &error) ==
+         reinterpret_cast<void*>(std::free));
   assert(error == nullptr);
   assert(loader.Resolve(nullptr, "missing", &error) == nullptr);
-  assert(error != nullptr && std::strstr(error, "missing") != nullptr);
+  assert(error != nullptr &&
+         std::strstr(error, "undefined symbol: missing") != nullptr);
   std::free(error);
 }
 
@@ -363,6 +384,68 @@ void TestRealArmSharedObject(const char* good_so_path,
                                 writable_meta.size(), &error) == nullptr);
     assert(error != nullptr &&
            std::strstr(error, "writable segments") != nullptr);
+    std::free(error);
+    error = nullptr;
+
+    // 6. Reject ELF with overlapping DT_REL and DT_JMPREL or huge relocation count.
+    auto bad_rel = good_bytes;
+    uint32_t dyn_off = 0, dyn_sz = 0;
+    for (uint16_t i = 0; i < phnum; ++i) {
+      uint8_t* ph = bad_rel.data() + phoff + i * phentsize;
+      uint32_t p_type = 0;
+      std::memcpy(&p_type, ph, sizeof(p_type));
+      if (p_type == 2u) {  // PT_DYNAMIC
+        std::memcpy(&dyn_off, ph + 4, sizeof(dyn_off));
+        std::memcpy(&dyn_sz, ph + 16, sizeof(dyn_sz));
+        break;
+      }
+    }
+    assert(dyn_off != 0 && dyn_sz >= 8);
+    uint32_t rel_addr = 0, rel_sz = 0;
+    for (uint32_t off = 0; off + 8 <= dyn_sz; off += 8) {
+      uint32_t tag = 0, val = 0;
+      std::memcpy(&tag, bad_rel.data() + dyn_off + off, sizeof(tag));
+      std::memcpy(&val, bad_rel.data() + dyn_off + off + 4, sizeof(val));
+      if (tag == 17u) rel_addr = val;  // DT_REL
+      if (tag == 18u) rel_sz = val;    // DT_RELSZ
+    }
+    if (rel_addr != 0 && rel_sz != 0) {
+      bool mutated = false;
+      for (uint32_t off = 0; off + 8 <= dyn_sz; off += 8) {
+        uint32_t tag = 0;
+        std::memcpy(&tag, bad_rel.data() + dyn_off + off, sizeof(tag));
+        if (tag == 23u) {  // DT_JMPREL -> point at DT_REL
+          std::memcpy(bad_rel.data() + dyn_off + off + 4, &rel_addr, 4);
+          mutated = true;
+        }
+        if (tag == 2u && mutated) {  // DT_PLTRELSZ -> non-zero
+          uint32_t eight = 8u;
+          std::memcpy(bad_rel.data() + dyn_off + off + 4, &eight, 4);
+        }
+      }
+      if (mutated) {
+        assert(loader.LoadFromBytes("overlap_rel.so", bad_rel.data(),
+                                    bad_rel.size(), &error) == nullptr);
+        assert(error != nullptr &&
+               std::strstr(error, "overlap") != nullptr);
+        std::free(error);
+        error = nullptr;
+      }
+    }
+    // Over-limit DT_RELSZ rejected before reserve().
+    auto huge_rel = good_bytes;
+    for (uint32_t off = 0; off + 8 <= dyn_sz; off += 8) {
+      uint32_t tag = 0;
+      std::memcpy(&tag, huge_rel.data() + dyn_off + off, sizeof(tag));
+      if (tag == 18u) {  // DT_RELSZ = 65537 * 8
+        uint32_t huge = 65537u * 8u;
+        std::memcpy(huge_rel.data() + dyn_off + off + 4, &huge, 4);
+        break;
+      }
+    }
+    assert(loader.LoadFromBytes("huge_rel.so", huge_rel.data(),
+                                huge_rel.size(), &error) == nullptr);
+    assert(error != nullptr);
     std::free(error);
   }
 }

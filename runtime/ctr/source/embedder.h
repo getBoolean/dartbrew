@@ -44,6 +44,7 @@ class Embedder final : public Application {
   // Dart_InitializeParams callbacks for public isolates.
   static bool InitializeChildIsolate(void** child_callback_data, char** error);
   static void CleanupChildIsolate(void* isolate_group_data, void* isolate_data);
+  static void CleanupGroup(void* isolate_group_data);
   static Dart_Isolate CreateIsolateGroup(const char* script_uri,
                                          const char* main,
                                          const char* package_root,
@@ -54,7 +55,7 @@ class Embedder final : public Application {
 
  private:
   bool Check(Dart_Handle result);
-  static Dart_Handle ConfigureIsolate(const char* script);
+  static Dart_Handle ConfigureIsolate(const IsolateGroupContext& group);
   static void Notify(Dart_Isolate isolate);
   static Dart_NativeFunction Resolve(Dart_Handle name, int argc, bool* scope);
   static void Print(Dart_NativeArguments args);

@@ -4,6 +4,20 @@ library;
 
 export 'src/targets/ctr/link_template.dart' show ctrLinkTemplate;
 
+/// Files copied into a standalone channel project from the sealed SDK.
+/// The package is private, so generated applications use a path dependency.
+const ctrChannelPackageFiles = [
+  'LICENSE',
+  'pubspec.yaml',
+  'hook/build.dart',
+  'lib/dartbrew_channels.dart',
+  'lib/src/channels.dart',
+  'lib/src/native_bridge.dart',
+  'lib/src/standard_codec.dart',
+  'native/dartbrew_channel.c',
+  'native/dartbrew_channel.h',
+];
+
 /// How a Dart program is carried in a CTR application.
 enum BuildMode {
   /// An AOT snapshot linked into the binary.

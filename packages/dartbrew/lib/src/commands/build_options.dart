@@ -25,6 +25,17 @@ void addBuildOptions(ArgParser parser, {bool defaultEnableAsserts = false}) {
       defaultsTo: defaultEnableAsserts,
       help: 'Enable assert statements.',
     )
+    ..addMultiOption(
+      'enable-experiment',
+      valueHelp: 'name',
+      help: 'Enable language experiments in the target kernel compiler.',
+    )
+    ..addMultiOption(
+      'vm-option',
+      valueHelp: 'flag',
+      help: 'Set a supported CTR VM optimization or allocation flag.',
+      splitCommas: false,
+    )
     ..addOption(
       'packages',
       abbr: 'p',
@@ -48,6 +59,18 @@ void addBuildOptions(ArgParser parser, {bool defaultEnableAsserts = false}) {
 BuildOptions parseBuildOptions(ArgResults args, String usage) {
   final defines = parseDefineOption(args, usage);
   final enableAsserts = args.flag('enable-asserts');
+  final experiments = args.multiOption('enable-experiment');
+  for (final name in experiments) {
+    if (!RegExp(r'^[a-z][a-z0-9-]*$').hasMatch(name)) {
+      throw UsageException('Invalid language experiment "$name".', usage);
+    }
+  }
+  final vmOptions = args.multiOption('vm-option');
+  for (final option in vmOptions) {
+    if (!supportsCtrVmOption(option)) {
+      throw UsageException('Unsupported CTR VM option "$option".', usage);
+    }
+  }
   final verbosity = args.option('verbosity');
   final rawPackages = args.option('packages');
   String? packagesPath;
@@ -77,6 +100,8 @@ BuildOptions parseBuildOptions(ArgResults args, String usage) {
   return BuildOptions(
     defines: defines,
     enableAsserts: enableAsserts,
+    experiments: List.unmodifiable(experiments),
+    vmOptions: List.unmodifiable(vmOptions),
     packagesPath: packagesPath,
     verbosity: verbosity,
   );

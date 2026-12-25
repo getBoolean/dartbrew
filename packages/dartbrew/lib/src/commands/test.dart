@@ -143,6 +143,11 @@ class _TestCommand extends Command<int> {
         help: 'Use chained stack traces to provide greater exception details.',
       )
       ..addFlag(
+        'verdict',
+        negatable: false,
+        help: 'Write run.json and verdict.json next to the test application.',
+      )
+      ..addFlag(
         'color',
         defaultsTo: null,
         help: 'Whether to use terminal colors in the test output.',
@@ -245,6 +250,7 @@ class _TestCommand extends Command<int> {
         session,
         suites,
         baseConfig: plan.entrypointConfig,
+        writeVerdict: args.flag('verdict'),
         buildProcesses: buildProcesses,
       );
     } finally {
@@ -262,6 +268,7 @@ class _TestCommand extends Command<int> {
     TestSession session,
     List<SelectedTestSuite> selected, {
     required TestEntrypointConfig baseConfig,
+    required bool writeVerdict,
     required BuildProcesses? buildProcesses,
   }) async {
     final project = settings.project;
@@ -332,7 +339,11 @@ class _TestCommand extends Command<int> {
           (exited == null ? null : 'exit code $exited'),
     );
     // A program that ended with exit(n), n != 0, makes the command exit n.
-    return code != 0 && exited != null && exited != 0 ? result.exit.code : code;
+    final exitCode = code != 0 && exited != null && exited != 0
+        ? result.exit.code
+        : code;
+    if (writeVerdict) run.writeVerdict(testExitCode: exitCode);
+    return exitCode;
   }
 
   /// Compiles each of [files] to kernel on its own with the target's kernel
@@ -393,6 +404,7 @@ class _TestCommand extends Command<int> {
             entry: files[i],
             defines: settings.buildOptions.defines,
             enableAsserts: settings.buildOptions.enableAsserts,
+            experiments: settings.buildOptions.experiments,
             verbosity: settings.buildOptions.verbosity,
             nativeAssets: nativeAssets,
           ),

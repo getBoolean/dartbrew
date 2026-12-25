@@ -1,9 +1,12 @@
 tcp-echo:65536:true
 half-close:hello:world
+peer-close:writer-settled
 udp:ack:udp-ping-1,ack:udp-ping-2
 exact-read:ABCDEFGH
 sync:sync-ok
 lookup-numeric:127.0.0.1
+lookup-local:127.0.0.1:::1
+lookup-wrong-family:true
 lookup-unknown:true
 connect-refused:true
 ipv6-parse:true:::ffff:127.0.0.1

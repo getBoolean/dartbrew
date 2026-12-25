@@ -23,6 +23,7 @@ final class Verdict {
     this.reason,
     this.output, {
     this.noTerminal = false,
+    this.cleanup,
     this.exitCode,
   });
 
@@ -38,6 +39,9 @@ final class Verdict {
   /// Whether the journal ended without a complete begin, cleanup and terminal
   /// sequence, so the stream's end decides what to tell the user.
   final bool noTerminal;
+
+  /// The cleanup record for a fully validated run. Never inferred from exit.
+  final String? cleanup;
 
   /// The code the program ended with through `exit` or a nonzero `exitCode`,
   /// from the terminal record's `exit_code`; null when it carried none.
@@ -66,6 +70,18 @@ final class VerdictAccumulator {
 
   /// Whether a valid `begin` record matching [expected] has been accepted.
   bool get hasBegun => _active;
+
+  /// A completed stream can never be replaced by another transport.
+  bool get hasTerminal => _terminal != null;
+
+  /// Whether [line] is a valid `begin` record matching [expected] and a
+  /// supported launcher schema.
+  bool acceptsBegin(RuntimeRecord line) {
+    final record = line.fields;
+    return record['event'] == 'begin' &&
+        supportedSchemas.contains(record['schema']) &&
+        expected.matchesBegin(record);
+  }
 
   /// Feeds one record and returns its text if it is an accepted output
   /// record, so the caller can print it at once.
@@ -154,6 +170,7 @@ final class VerdictAccumulator {
       outcome,
       null,
       output,
+      cleanup: _cleanup,
       exitCode: terminal['exit_code'] as int?,
     );
   }

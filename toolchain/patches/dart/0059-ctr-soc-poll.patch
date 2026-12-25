@@ -1,0 +1,85 @@
+diff --git a/runtime/bin/eventhandler_ctr_poll.h b/runtime/bin/eventhandler_ctr_poll.h
+--- a/runtime/bin/eventhandler_ctr_poll.h
++++ b/runtime/bin/eventhandler_ctr_poll.h
+@@ -49,6 +49,11 @@
+  public:
+   // The longest a message, re-arm or timer waits behind a poll() slice.
+   static constexpr int kPollSliceMillis = 10;
++
++  // Translate at the SOC boundary. The service mask is distinct from
++  // libctru's poll.h values and from a POSIX host's poll.h values.
++  static int ToSocEvents(int interests);
++  static int FromSocEvents(int events);
+ 
+   struct Message {
+     intptr_t id;
+diff --git a/runtime/bin/eventhandler_ctr_poll.cc b/runtime/bin/eventhandler_ctr_poll.cc
+--- a/runtime/bin/eventhandler_ctr_poll.cc
++++ b/runtime/bin/eventhandler_ctr_poll.cc
+@@ -39,6 +39,22 @@
+ 
+ }  // namespace
+ 
++// libctru passes the masks through verbatim. In particular SOC returns
++// 0x20 for a pending error, which libctru's poll.h labels POLLNVAL.
++// POLLRDNORM and POLLWRNORM are the only interests we request.
++int CtrPollSet::ToSocEvents(int interests) {
++  return ((interests & POLLIN) ? 0x01 : 0) |
++         ((interests & POLLOUT) ? 0x08 : 0);
++}
++
++int CtrPollSet::FromSocEvents(int events) {
++  return ((events & 0x01) ? POLLIN : 0) |
++         ((events & 0x08) ? POLLOUT : 0) |
++         ((events & 0x20) ? POLLERR : 0) |
++         ((events & 0x40) ? POLLHUP : 0) |
++         ((events & 0x80) ? POLLNVAL : 0);
++}
++
+ CtrPollSet::CtrPollSet(Clock clock) : clock_(clock) {
+ #if defined(__3DS__)
+   LightLock_Init(&lock_);
+@@ -168,7 +184,11 @@
+   // Field by field: pollfd's field types differ between libctru and POSIX.
+   pollfd& item = fds_[fd_count_++];
+   item.fd = static_cast<int>(fd);
++#if defined(__3DS__)
++  item.events = ToSocEvents(events);
++#else
+   item.events = events;
++#endif
+   item.revents = 0;
+ }
+ 
+@@ -199,7 +219,11 @@
+ // Called with lock_ held after poll() returned |polled| ready descriptors.
+ void CtrPollSet::Collect(intptr_t polled) {
+   for (intptr_t i = 0; polled > 0 && i < fd_count_; i++) {
++#if defined(__3DS__)
++    const int revents = FromSocEvents(fds_[i].revents);
++#else
+     const int revents = fds_[i].revents;
++#endif
+     if (revents == 0) continue;
+     Entry* entry = Find(fds_[i].fd);
+     if (entry == nullptr) continue;
+diff --git a/runtime/bin/socket_base_ctr.cc b/runtime/bin/socket_base_ctr.cc
+--- a/runtime/bin/socket_base_ctr.cc
++++ b/runtime/bin/socket_base_ctr.cc
+@@ -22,6 +22,7 @@
+ #include <unistd.h>            // NOLINT
+ 
+ #include "bin/eventhandler.h"
++#include "bin/eventhandler_ctr_poll.h"
+ #include "bin/fdutils.h"
+ #include "bin/file.h"
+ #include "platform/signal_blocker.h"
+@@ -43,7 +44,7 @@
+     if (kind == SocketBase::kAsync || result != -1 || errno != EAGAIN) {
+       return result;
+     }
+-    pollfd ready = {fd, events, 0};
++    pollfd ready = {fd, CtrPollSet::ToSocEvents(events), 0};
+     constexpr int kPollSliceMs = 10;
+     if (TEMP_FAILURE_RETRY_NO_SIGNAL_BLOCKER(poll(&ready, 1, kPollSliceMs)) < 0) {
+       return -1;

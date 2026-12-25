@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:args/command_runner.dart';
+import 'package:dartbrew/sdk_manifest.dart' show ctrChannelPackageFiles;
 import 'package:dartbrew/src/commands/create.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
@@ -19,9 +20,10 @@ class Created {
 Future<Created> create(
   List<String> args, {
   String name = 'snake',
+  Map<String, String> assets = const {},
   void Function(Directory)? prepare,
 }) async {
-  final sdk = fakeSdk(tools: {'dart': 0});
+  final sdk = fakeSdk(tools: {'dart': 0}, assets: assets);
   final parent = Directory.systemTemp.createTempSync('dartbrew-create-test-');
   addTearDown(() => parent.deleteSync(recursive: true));
   final root = Directory(p.join(parent.path, name));
@@ -171,6 +173,79 @@ void main() {
         create(['-t', 'server-shelf', '--no-pub']),
         throwsA(isA<UsageException>()),
       );
+    },
+  );
+
+  test(
+    'channel template is self-contained and preserves its package sources',
+    () async {
+      final assets = {
+        for (final relative in ctrChannelPackageFiles)
+          'packages/dartbrew_channels/$relative': 'sealed $relative',
+      };
+      final r = await create(['-t', 'channel', '--offline'], assets: assets);
+      expect(r.code, 0);
+      expect(r.sdk.calls('dart'), [
+        ['pub', 'get', '--offline'],
+      ]);
+      final pubspec = r.file('pubspec.yaml').readAsStringSync();
+      expect(pubspec, contains('path: vendor/dartbrew_channels'));
+      expect(pubspec, contains('native/echo.c'));
+      expect(pubspec, isNot(contains(r.sdk.root.path)));
+      for (final relative in ctrChannelPackageFiles) {
+        expect(
+          r.file('vendor/dartbrew_channels/$relative').readAsStringSync(),
+          'sealed $relative',
+        );
+      }
+      expect(
+        r.file('native/echo.c').readAsStringSync(),
+        contains('dartbrew_channel_reply('),
+      );
+      expect(
+        r.file('lib/snake.dart').readAsStringSync(),
+        contains('BasicMessageChannel'),
+      );
+    },
+  );
+
+  test(
+    'channel template rejects a damaged hook before creating files',
+    () async {
+      final assets = {
+        for (final relative in ctrChannelPackageFiles)
+          'packages/dartbrew_channels/$relative': 'sealed $relative',
+      };
+      final sdk = fakeSdk(tools: {'dart': 0}, assets: assets);
+      File(
+        p.join(sdk.root.path, 'packages/dartbrew_channels/hook/build.dart'),
+      ).writeAsStringSync('changed');
+      final destination = Directory(p.join(sdk.root.path, 'example'));
+      final runner = CommandRunner<int>('dartbrew', 'test')
+        ..addCommand(createCommand(sdkDir: () => sdk.root.path));
+      await expectLater(
+        runner.run(['create', '-t', 'channel', '--no-pub', destination.path]),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            contains('hook/build.dart'),
+          ),
+        ),
+      );
+      expect(destination.existsSync(), isFalse);
+    },
+  );
+
+  test(
+    'channel template rejects package names that conflict with its dependencies',
+    () async {
+      for (final name in ['test', 'dartbrew_channels']) {
+        await expectLater(
+          create(['-t', 'channel', '--no-pub'], name: name),
+          throwsA(isA<UsageException>()),
+        );
+      }
     },
   );
 
