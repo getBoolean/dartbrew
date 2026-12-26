@@ -690,62 +690,63 @@ void main() {
         jsonDecode(File('../../release/preview.json').readAsStringSync())
             as Map<String, Object?>;
     final current = preview['version']! as String;
+    late _StrictReleaseFixture strict;
 
-    Map<String, Object?> currentResults(List<Map<String, Object?>> features) =>
-        {
-          ...qualifiedResults(),
-          'version': current,
-          'hosts': [
-            for (final host in supportedHosts)
-              hostEntry(host, archive: 'dartbrew-$current-$host.zip'),
-          ],
-          'features': features,
-        };
+    setUp(() {
+      strict = _StrictReleaseFixture(
+        version: current,
+        repository: Directory('../..'),
+        outputRoot: fixture.root,
+      );
+    });
 
     Future<ProcessResult> runWith(List<String> arguments) => Process.run(
       Platform.resolvedExecutable,
       ['run', 'bin/check_release.dart', ...arguments],
     );
 
-    Future<ProcessResult> run(File results, File archive) => runWith([
-      '--results',
-      results.path,
-      archive.path,
-      for (final host in supportedHosts.where((host) => host != 'linux-x64'))
-        fixture.archive(host, name: 'dartbrew-$current-$host.zip').path,
-    ]);
+    List<File> orderedArchives(List<File> zips) => [
+      zips.singleWhere((z) => p.basename(z.path).contains('linux-x64')),
+      zips.singleWhere((z) => p.basename(z.path).contains('windows-x64')),
+      zips.singleWhere((z) => p.basename(z.path).contains('macos-arm64')),
+    ];
 
-    test('passes legacy preview.5 with summary note and exits 0', () async {
-      final archive = fixture.archive(
-        'linux-x64',
-        name: 'dartbrew-$current-linux-x64.zip',
-      );
-      final result = await run(
-        fixture.results(currentResults([feature('files')])),
-        archive,
-      );
-      expect(result.exitCode, 0, reason: '${result.stderr}');
-      expect(
-        result.stdout,
-        startsWith(
-          'qualified: dartbrew-$current-linux-x64.zip, '
-          'dartbrew-$current-windows-x64.zip, '
-          'dartbrew-$current-macos-arm64.zip\n'
-          'conformance: summary-only compiler checks',
-        ),
-      );
-    });
+    test(
+      'passes strict current release without .json.gz dumps and exits 0',
+      () async {
+        final valid = strict.buildValidStrict();
+        final zips = orderedArchives(valid.zips);
+        final result = await runWith([
+          '--results',
+          fixture.results(valid.doc).path,
+          for (final zip in zips) zip.path,
+        ]);
+        expect(result.exitCode, 0, reason: '${result.stderr}');
+        expect(
+          result.stdout,
+          startsWith(
+            'qualified: dartbrew-$current-linux-x64.zip, '
+            'dartbrew-$current-windows-x64.zip, '
+            'dartbrew-$current-macos-arm64.zip\n'
+            'conformance: summary-only compiler checks',
+          ),
+        );
+      },
+    );
 
     test(
       'prints usage for --help and rejects invalid --conformance-dir',
       () async {
+        final valid = strict.buildValidStrict();
+        final resultsFile = fixture.results(valid.doc);
+
         final help = await runWith(['--help']);
         expect(help.exitCode, 0);
         expect(help.stdout, contains('--conformance-dir'));
 
         final empty = await runWith([
           '--results',
-          fixture.results(currentResults([feature('files')])).path,
+          resultsFile.path,
           '--conformance-dir',
           '   ',
         ]);
@@ -753,29 +754,52 @@ void main() {
 
         final missing = await runWith([
           '--results',
-          fixture.results(currentResults([feature('files')])).path,
+          resultsFile.path,
           '--conformance-dir',
           p.join(fixture.root.path, 'does-not-exist'),
         ]);
         expect(missing.exitCode, 1);
         expect(missing.stderr, contains('not a directory'));
+
+        final emptyConformance = Directory(
+          p.join(fixture.root.path, 'empty-conformance'),
+        )..createSync();
+        final badCorpus = await runWith([
+          '--results',
+          resultsFile.path,
+          '--conformance-dir',
+          emptyConformance.path,
+          for (final zip in orderedArchives(valid.zips)) zip.path,
+        ]);
+        expect(badCorpus.exitCode, 1);
+        expect(badCorpus.stderr, contains('refusing to publish:'));
       },
     );
 
     test('prints each problem and exits 1 when refusing', () async {
-      final archive = fixture.archive(
-        'linux-x64',
-        name: 'dartbrew-$current-linux-x64.zip',
-        contents: 'rebuilt',
-      );
-      final result = await run(
-        fixture.results(
-          currentResults([
-            feature('files', {'console_jit': 'fail'}),
-          ]),
-        ),
-        archive,
-      );
+      final valid = strict.buildValidStrict();
+      final zips = orderedArchives(valid.zips);
+      zips.first.writeAsStringSync('rebuilt');
+      final doc = Map<String, Object?>.of(valid.doc);
+      final updatedFeatures = [
+        for (final row in doc['features']! as List<Map<String, Object?>>)
+          if (row['name'] == 'files')
+            {
+              ...row,
+              'results': {
+                ...(row['results']! as Map<String, Object?>),
+                'console_jit': 'fail',
+              },
+            }
+          else
+            row,
+      ];
+      doc['features'] = updatedFeatures;
+      final result = await runWith([
+        '--results',
+        fixture.results(doc).path,
+        for (final zip in zips) zip.path,
+      ]);
       expect(result.stdout, isEmpty);
       expect(
         result.stderr,
@@ -875,19 +899,8 @@ void main() {
 
   group('strict recalibrated compatibility gate', () {
     const strictVersion = '9.9.9-test';
-    final sdkHead = '1' * 40;
-    final platformDigest = '2' * 64;
-    final planDigest = '3' * 64;
-    final kernelDigest = '4' * 64;
-    final snapshotDigest = '5' * 64;
-    final dartToolDigest = '6' * 64;
-    final reportDigest = '7' * 64;
-    final compileDigest = '8' * 64;
     late Directory repo;
-    late String apiText;
-    late String statusText;
-    late List<String> featureNames;
-    late Map<String, List<String>> goldens;
+    late _StrictReleaseFixture strict;
 
     setUp(() {
       repo = Directory.systemTemp.createTempSync('strict-release-repo-');
@@ -901,435 +914,39 @@ void main() {
       copyInto('toolchain/versions.json');
       copyInto('test/conformance/public_api_inventory.json');
       copyInto('test/conformance/ctr.status');
-      goldens = {};
+      final featureNames = <String>[];
       for (final file in Directory(
         '../../test/expected',
       ).listSync().whereType<File>()) {
         if (p.extension(file.path) != '.txt') continue;
         final name = p.basenameWithoutExtension(file.path);
         copyInto('test/expected/$name.txt');
-        goldens[name] = const LineSplitter().convert(file.readAsStringSync());
+        featureNames.add(name);
       }
-      featureNames = [...goldens.keys, ...projectFixtures]..sort();
+      featureNames
+        ..addAll(projectFixtures)
+        ..sort();
       File(p.join(repo.path, 'release', 'qualification', '$strictVersion.json'))
         ..parent.createSync(recursive: true)
         ..writeAsStringSync(
           jsonEncode({'version': strictVersion, 'features': featureNames}),
         );
-      apiText = File(
-        p.join(repo.path, 'test', 'conformance', 'public_api_inventory.json'),
-      ).readAsStringSync();
-      statusText = File(
-        p.join(repo.path, 'test', 'conformance', 'ctr.status'),
-      ).readAsStringSync();
+      strict = _StrictReleaseFixture(
+        version: strictVersion,
+        repository: repo,
+        outputRoot: fixture.root,
+      );
     });
 
-    ({File file, String archiveSha, String manifestSha}) writeSdkZip(
-      String host, {
-      String? platform,
-      String? compilePlan,
-      String? snapshotHash,
-      String? manifestHost,
-      String? manifestVersion,
-      String devkitArm = 'r68-1',
-      String libctru = '2.7.0-1',
-      bool duplicateManifest = false,
-      bool symlinkManifest = false,
-      bool nonCanonicalManifest = false,
-      bool caseCollisionManifest = false,
-      bool unicodePathExtraField = false,
-      bool manifestDirSymlink = false,
-      bool manifestReparsePoint = false,
-      bool includeRootDirectory = false,
-      String? aliasedManifestEntry,
-      bool customNativeFile = false,
-      bool customChannelFile = false,
-      bool omitNativeSrcFiles = false,
-      String? nativeSrcOverride,
-      List<String>? linkTemplateOverride,
-    }) {
-      final manifestMap = {
-        'version': manifestVersion ?? strictVersion,
-        ...SdkManifest(
-          host: manifestHost ?? host,
-          tools: const {
-            SdkTool.kernel: 'kernel',
-            SdkTool.snapshot: 'snapshot',
-            SdkTool.dart: 'dart',
-          },
-          runtime: SdkRuntime(
-            sdkHead: sdkHead,
-            platform: 'platform.dill',
-            aot: const RuntimeMode(compatibility: 'aot-compat'),
-            jit: const RuntimeMode(compatibility: 'jit-compat'),
-            snapshotHash: snapshotHash ?? 'snap-hash',
-            compilePlan: 'compile_plan.json',
-            nativeSrc: nativeSrcOverride ?? 'native_src',
-            linkTemplate: linkTemplateOverride ?? const ['link'],
-            devkitPro: DevkitProVersions(
-              devkitARM: devkitArm,
-              libctru: libctru,
-            ),
-          ),
-          files: {
-            'platform.dill': platform ?? platformDigest,
-            'compile_plan.json': compilePlan ?? planDigest,
-            'kernel': kernelDigest,
-            'snapshot': snapshotDigest,
-            'dart': dartToolDigest,
-            if (!omitNativeSrcFiles)
-              'native_src/main.cc': customNativeFile ? 'f' * 64 : '9' * 64,
-            'hook-sources/a.c': '0' * 64,
-            'packages/dartbrew_channels/hook/build.dart': customChannelFile
-                ? 'e' * 64
-                : '8' * 64,
-          },
-        ).toJson(),
-      };
-      final manifestBytes = utf8.encode(jsonEncode(manifestMap));
-      final zipPath = 'dartbrew-$strictVersion-$host/sdk.json';
-      final archive = Archive();
-      if (includeRootDirectory) {
-        archive.addFile(
-          ArchiveFile.directory('dartbrew-$strictVersion-$host/'),
-        );
-      }
-      final entryPath = nonCanonicalManifest ? 'foo/../$zipPath' : zipPath;
-      final entry = ArchiveFile.bytes(entryPath, manifestBytes);
-      if (symlinkManifest) entry.symbolicLink = 'target';
-      archive.addFile(entry);
-      if (caseCollisionManifest) {
-        archive.addFile(
-          ArchiveFile.bytes(
-            'dartbrew-$strictVersion-$host/SDK.JSON',
-            manifestBytes,
-          ),
-        );
-      }
-      if (aliasedManifestEntry != null) {
-        archive.addFile(ArchiveFile.bytes(aliasedManifestEntry, manifestBytes));
-      }
-      if (manifestDirSymlink) {
-        archive.addFile(
-          ArchiveFile.bytes('dartbrew-$strictVersion-$host', const [])
-            ..symbolicLink = 'evil',
-        );
-      }
-      var zipBytes = ZipEncoder().encode(archive);
-      if (duplicateManifest) {
-        zipBytes = _duplicateZipEntryInCentralDirectory(zipBytes);
-      }
-      if (unicodePathExtraField) {
-        zipBytes = _addUnicodePathExtraFieldToCentralDirectory(zipBytes);
-      }
-      if (manifestReparsePoint) {
-        zipBytes = _setCentralDirectoryReparsePoint(zipBytes);
-      }
-      final file = File(
-        p.join(fixture.root.path, 'dartbrew-$strictVersion-$host.zip'),
-      )..writeAsBytesSync(zipBytes);
-      return (
-        file: file,
-        archiveSha: sha256.convert(zipBytes).toString(),
-        manifestSha: sha256.convert(manifestBytes).toString(),
-      );
-    }
-
-    Map<String, Object?> buildLibrariesReport() {
-      final api = PublicApiInventory.parse(apiText);
-      final imports = {
-        for (final entry in api.libraries)
-          entry.library: entry.failureMode == LibraryFailureMode.importTime
-              ? 'rejected'
-              : 'accepted',
-      };
-      return {
-        'schema': 1,
-        'apiSha256': normalizedTextDigest(apiText),
-        'kernelSha256': kernelDigest,
-        'platformSha256': platformDigest,
-        for (final mode in ['aot', 'jit'])
-          mode: {'declarations': 'pass', 'imports': imports},
-      };
-    }
-
-    Map<String, Object?> buildDeviceEvidence(
-      QualificationEnvironment environment,
-      String sdkManifestSha,
-      int Function() nextId,
-    ) {
-      final hardware = environment != QualificationEnvironment.azaharAot;
-      final jit = environment == QualificationEnvironment.consoleJit;
-      Map<String, Object?> receipt(
-        String name, {
-        int? passed,
-        bool missing = false,
-        List<String>? lines,
-        String? artifact,
-      }) {
-        final id = nextId().toRadixString(16).padLeft(32, '0');
-        return {
-          'mode': jit ? 'jit' : 'aot',
-          'environment': hardware ? 'hardware' : 'azahar',
-          'schema': 2,
-          'fixture': passed == null ? name : '$name-test',
-          'sdk_manifest_sha256': sdkManifestSha,
-          'run_id': id,
-          'build_id': id * 2,
-          'artifact_sha256': artifact ?? id * 2,
-          'outcome': name == 'exit_code' ? 'fail' : 'pass',
-          'cleanup': 'pass',
-          'command_exit': name == 'exit_code' ? 3 : (missing ? 1 : 0),
-          if (name == 'exit_code') 'exit_code': 3,
-          if (name == 'platform') 'stderr': ['stderr line'],
-          if (passed != null) ...{
-            'test_exit_code': missing ? 1 : 0,
-            'tests_passed': passed,
-            'tests_failed': missing ? 1 : 0,
-            'tests_skipped': 0,
-            if (missing)
-              'errors': [
-                'PathNotFoundException: missing-qualification-file.txt',
-              ],
-          },
-          'stdout': ?lines,
-        };
-      }
-
-      return {
-        'environment': environment.key,
-        'sdk_manifest_sha256': sdkManifestSha,
-        'fixtures': <String, Object?>{
-          for (final entry in goldens.entries)
-            entry.key: {
-              'result': 'pass',
-              'runs': {
-                'program': receipt(
-                  entry.key,
-                  lines: goldenOutput(
-                    entry.key,
-                    entry.value,
-                    console: hardware,
-                  ),
-                ),
-              },
-            },
-          'standard_input': {
-            'result': 'pass',
-            'runs': {
-              'program': receipt('standard_input', lines: terminalOutput),
-              'test': receipt('standard_input', passed: 1),
-            },
-          },
-          'dartbrew_test': {
-            'result': 'pass',
-            'runs': {'test': receipt('dartbrew_test', passed: 2)},
-          },
-          'created_project_test': {
-            'result': 'pass',
-            'runs': {
-              'template': receipt('created_project_test', passed: 3),
-              'missing_file': receipt(
-                'created_project_test',
-                passed: 0,
-                missing: true,
-              ),
-            },
-          },
-          'package_entry': {
-            'result': 'pass',
-            'runs': {
-              'compile_sha256': compileDigest,
-              for (final args in argumentVariants.entries)
-                args.key: receipt(
-                  'package_entry',
-                  artifact: compileDigest,
-                  lines: packageOutput(args.value),
-                ),
-              'test': receipt('package_entry', passed: 2),
-            },
-          },
-          'network_stack': {
-            'result': 'pass',
-            'runs': {'network': receipt('network_stack', lines: networkOutput)},
-          },
-          'snake': {
-            'result': 'pass',
-            'runs': {
-              'test': {
-                ...receipt('snake', passed: 2),
-                'test_path': snakeTestPath,
-                'entry_point': snakeEntryPoint(console: hardware),
-                'test_source_sha256': snakeIoSha256,
-              },
-            },
-          },
-          if (hardware) ...{
-            'hooks_sqlite': {
-              'result': 'pass',
-              'runs': {'sqlite': receipt('hooks_sqlite', lines: sqliteOutput)},
-            },
-            'scheduling_probe': {
-              'result': 'pass',
-              'runs': {
-                'probe': receipt(
-                  'scheduling_probe',
-                  lines: [
-                    'schedule:workers=2 progress=8 pulses=24 '
-                        'jitter_us=99999 echoes=20 slowest_us=199999',
-                  ],
-                ),
-              },
-            },
-            'resource_probe': {
-              'result': 'pass',
-              'runs': {
-                'probe': receipt(
-                  'resource_probe',
-                  lines: [
-                    'memory:baseline=130084864 peak=130097152 retained=23592960',
-                    'children:live=32 peak=130105344',
-                    'threads:initial=8 peak=12 quota=32',
-                    'oom:true:true',
-                    'isolates:true:true:true',
-                  ],
-                ),
-              },
-            },
-          } else
-            'hooks_sqlite': {'result': 'not_applicable', 'reason': azaharNoJit},
-          if (jit)
-            'kernel_uri': {
-              'result': 'pass',
-              'runs': {'kernel': receipt('kernel_uri', lines: kernelOutput)},
-            },
-        },
-      };
-    }
-
-    ({Map<String, Object?> doc, List<File> zips}) buildValidStrict({
-      Map<String, Object?>? ilOverride,
-      Map<String, Object?>? negativeOverride,
-      Map<String, Object?>? librariesOverride,
-      Map<String, Object?>? runtimeReports,
-      String? winPlatform,
-      String? winPlan,
-      String? winSnap,
-      String? winDevkit,
-      bool duplicateManifest = false,
-      bool symlinkManifest = false,
-      bool nonCanonicalManifest = false,
-      bool caseCollisionManifest = false,
-      bool unicodePathExtraField = false,
-      bool manifestDirSymlink = false,
-      bool manifestReparsePoint = false,
-      bool includeRootDirectory = false,
-      String? aliasedManifestEntry,
-      bool customNativeFile = false,
-      bool customChannelFile = false,
-      bool omitNativeSrcFiles = false,
-      String? nativeSrcOverride,
-      List<String>? linkTemplateOverride,
-    }) {
-      var seq = 0;
-      final zips = <File>[];
-      final hosts = <Map<String, Object?>>[];
-      late String linuxManifestSha;
-      for (final host in supportedHosts) {
-        final built = writeSdkZip(
-          host,
-          platform: host == 'windows-x64' ? winPlatform : null,
-          compilePlan: host == 'windows-x64' ? winPlan : null,
-          snapshotHash: host == 'windows-x64' ? winSnap : null,
-          devkitArm: host == 'windows-x64' && winDevkit != null
-              ? winDevkit
-              : 'r68-1',
-          duplicateManifest: host == 'linux-x64' && duplicateManifest,
-          symlinkManifest: host == 'linux-x64' && symlinkManifest,
-          nonCanonicalManifest: host == 'linux-x64' && nonCanonicalManifest,
-          caseCollisionManifest: host == 'linux-x64' && caseCollisionManifest,
-          unicodePathExtraField: host == 'linux-x64' && unicodePathExtraField,
-          manifestDirSymlink: host == 'linux-x64' && manifestDirSymlink,
-          manifestReparsePoint: host == 'linux-x64' && manifestReparsePoint,
-          includeRootDirectory: includeRootDirectory,
-          aliasedManifestEntry: host == 'linux-x64'
-              ? aliasedManifestEntry
-              : null,
-          customNativeFile: host == 'windows-x64' && customNativeFile,
-          customChannelFile: host == 'windows-x64' && customChannelFile,
-          omitNativeSrcFiles: omitNativeSrcFiles,
-          nativeSrcOverride: host == 'windows-x64' ? nativeSrcOverride : null,
-          linkTemplateOverride: host == 'windows-x64'
-              ? linkTemplateOverride
-              : null,
-        );
-        if (host == 'linux-x64') linuxManifestSha = built.manifestSha;
-        zips.add(built.file);
-        hosts.add({
-          'host': host,
-          'sdk_archive': 'dartbrew-$strictVersion-$host.zip',
-          'sdk_sha256': built.archiveSha,
-          'sdk_manifest_sha256': built.manifestSha,
-          'result': 'pass',
-        });
-      }
-      final doc = <String, Object?>{
-        'version': strictVersion,
-        'status': 'qualified',
-        'devkitpro': {'devkitARM': 'r68-1', 'libctru': '2.7.0-1'},
-        'hosts': hosts,
-        'features': [
-          for (final name in featureNames)
-            feature(
-              name,
-              name == 'hooks_sqlite'
-                  ? {
-                      'azahar_aot': {
-                        'result': 'not_applicable',
-                        'reason': azaharNoJit,
-                      },
-                    }
-                  : const {},
-            ),
-        ],
-        'compatibility': {
-          'schema': 1,
-          'sdk_head': sdkHead,
-          'api_sha256': normalizedTextDigest(apiText),
-          'status_sha256': normalizedTextDigest(statusText),
-          'libraries': librariesOverride ?? buildLibrariesReport(),
-          'compiler_checks': {
-            'il_aot':
-                ilOverride ??
-                {
-                  'mode': 'aot',
-                  'inventory_sha256': pinnedSuiteDigests[ConformanceMode.aot],
-                  'kernel_sha256': kernelDigest,
-                  'snapshot_sha256': snapshotDigest,
-                  'platform_sha256': platformDigest,
-                  'report_sha256': reportDigest,
-                  'passed': pinnedIlCaseCount,
-                  'total': pinnedIlCaseCount,
-                },
-            'negative_aot': ?negativeOverride,
-          },
-          'runtime_reports': ?runtimeReports,
-          for (final env in QualificationEnvironment.values)
-            env.key: buildDeviceEvidence(env, linuxManifestSha, () => ++seq),
-        },
-      };
-      return (doc: doc, zips: zips);
-    }
-
     test('passes full recalibrated gate without .json.gz dumps', () async {
-      final valid = buildValidStrict(
+      final valid = strict.buildValidStrict(
         includeRootDirectory: true,
         negativeOverride: {
           'mode': 'aot',
           'inventory_sha256': pinnedSuiteDigests[ConformanceMode.aot],
-          'kernel_sha256': kernelDigest,
-          'platform_sha256': platformDigest,
-          'report_sha256': reportDigest,
+          'kernel_sha256': _StrictReleaseFixture.kernelDigest,
+          'platform_sha256': _StrictReleaseFixture.platformDigest,
+          'report_sha256': _StrictReleaseFixture.reportDigest,
           'matched': 10245,
           'excluded': 296,
           'mismatches': 271,
@@ -1351,7 +968,7 @@ void main() {
     });
 
     test('refuses missing FeatureInventory for non-legacy versions', () async {
-      final valid = buildValidStrict();
+      final valid = strict.buildValidStrict();
       await expectLater(
         checkRelease(
           results: fixture.results(valid.doc),
@@ -1367,51 +984,60 @@ void main() {
       'refuses cross-host runtime, plan, snapshot, devkitPro, and ZIP defects',
       () async {
         for (final scenario in [
-          ('platform', buildValidStrict(winPlatform: 'f' * 64)),
-          ('compilePlan', buildValidStrict(winPlan: 'f' * 64)),
-          ('snapshot', buildValidStrict(winSnap: 'f' * 64)),
-          ('devkitPro', buildValidStrict(winDevkit: 'r67-1')),
-          ('duplicate', buildValidStrict(duplicateManifest: true)),
-          ('symlink', buildValidStrict(symlinkManifest: true)),
-          ('nonCanonical', buildValidStrict(nonCanonicalManifest: true)),
-          ('caseCollision', buildValidStrict(caseCollisionManifest: true)),
-          ('unicodeExtra', buildValidStrict(unicodePathExtraField: true)),
-          ('manifestDirSymlink', buildValidStrict(manifestDirSymlink: true)),
+          ('platform', strict.buildValidStrict(winPlatform: 'f' * 64)),
+          ('compilePlan', strict.buildValidStrict(winPlan: 'f' * 64)),
+          ('snapshot', strict.buildValidStrict(winSnap: 'f' * 64)),
+          ('devkitPro', strict.buildValidStrict(winDevkit: 'r67-1')),
+          ('duplicate', strict.buildValidStrict(duplicateManifest: true)),
+          ('symlink', strict.buildValidStrict(symlinkManifest: true)),
+          ('nonCanonical', strict.buildValidStrict(nonCanonicalManifest: true)),
+          (
+            'caseCollision',
+            strict.buildValidStrict(caseCollisionManifest: true),
+          ),
+          (
+            'unicodeExtra',
+            strict.buildValidStrict(unicodePathExtraField: true),
+          ),
+          (
+            'manifestDirSymlink',
+            strict.buildValidStrict(manifestDirSymlink: true),
+          ),
           (
             'manifestReparsePoint',
-            buildValidStrict(manifestReparsePoint: true),
+            strict.buildValidStrict(manifestReparsePoint: true),
           ),
           (
             'aliasDirIndexAlloc',
-            buildValidStrict(
+            strict.buildValidStrict(
               aliasedManifestEntry:
                   'dartbrew-$strictVersion-linux-x64::\$INDEX_ALLOCATION/sdk.json',
             ),
           ),
           (
             'aliasDirI30',
-            buildValidStrict(
+            strict.buildValidStrict(
               aliasedManifestEntry:
                   'dartbrew-$strictVersion-linux-x64:\$I30:\$INDEX_ALLOCATION/sdk.json',
             ),
           ),
           (
             'aliasDriveAfterSlash',
-            buildValidStrict(
+            strict.buildValidStrict(
               aliasedManifestEntry:
                   '/C:/dartbrew-$strictVersion-linux-x64/sdk.json',
             ),
           ),
           (
             'aliasLongPrefix',
-            buildValidStrict(
+            strict.buildValidStrict(
               aliasedManifestEntry:
                   '${'a:/' * 15000}dartbrew-$strictVersion-linux-x64/sdk.json',
             ),
           ),
           (
             'aliasExtendedDrive',
-            buildValidStrict(
+            strict.buildValidStrict(
               aliasedManifestEntry:
                   r'\\?\C:\dartbrew-'
                   '$strictVersion-linux-x64\\sdk.json',
@@ -1419,86 +1045,92 @@ void main() {
           ),
           (
             'aliasLeadingDotDot',
-            buildValidStrict(
+            strict.buildValidStrict(
               aliasedManifestEntry:
                   '../dartbrew-$strictVersion-linux-x64/sdk.json',
             ),
           ),
           (
             'aliasLeadingNestedDotDot',
-            buildValidStrict(
+            strict.buildValidStrict(
               aliasedManifestEntry:
                   'a/../../dartbrew-$strictVersion-linux-x64/sdk.json',
             ),
           ),
           (
             'aliasAdsDot',
-            buildValidStrict(
+            strict.buildValidStrict(
               aliasedManifestEntry:
                   'dartbrew-$strictVersion-linux-x64/sdk.json::\$DATA/.',
             ),
           ),
           (
             'aliasDotDot',
-            buildValidStrict(
+            strict.buildValidStrict(
               aliasedManifestEntry:
                   'dartbrew-$strictVersion-linux-x64/foo/../sdk.json',
             ),
           ),
           (
             'aliasDotDotRoot',
-            buildValidStrict(
+            strict.buildValidStrict(
               aliasedManifestEntry:
                   'other/../dartbrew-$strictVersion-linux-x64/sdk.json',
             ),
           ),
           (
             'aliasDoubleDotDot',
-            buildValidStrict(
+            strict.buildValidStrict(
               aliasedManifestEntry:
                   'dartbrew-$strictVersion-linux-x64/a/b/../../sdk.json',
             ),
           ),
           (
             'aliasDotDotSpace',
-            buildValidStrict(
+            strict.buildValidStrict(
               aliasedManifestEntry:
                   'dartbrew-$strictVersion-linux-x64/foo/.. /sdk.json',
             ),
           ),
           (
             'aliasDirDot',
-            buildValidStrict(
+            strict.buildValidStrict(
               aliasedManifestEntry:
                   'dartbrew-$strictVersion-linux-x64./sdk.json',
             ),
           ),
           (
             'aliasTrailingSpace',
-            buildValidStrict(
+            strict.buildValidStrict(
               aliasedManifestEntry:
                   'dartbrew-$strictVersion-linux-x64/sdk.json/ ',
             ),
           ),
           (
             'aliasNulByte',
-            buildValidStrict(
+            strict.buildValidStrict(
               aliasedManifestEntry:
                   'dartbrew-$strictVersion-linux-x64/sdk.json\x00x',
             ),
           ),
           (
             'aliasAds',
-            buildValidStrict(
+            strict.buildValidStrict(
               aliasedManifestEntry:
                   'dartbrew-$strictVersion-linux-x64/sdk.json::\$DATA',
             ),
           ),
-          ('nativeFile', buildValidStrict(customNativeFile: true)),
-          ('channelFile', buildValidStrict(customChannelFile: true)),
-          ('emptyNativeSrc', buildValidStrict(omitNativeSrcFiles: true)),
-          ('nativeSrc', buildValidStrict(nativeSrcOverride: 'other_src')),
-          ('linkTemplate', buildValidStrict(linkTemplateOverride: ['other'])),
+          ('nativeFile', strict.buildValidStrict(customNativeFile: true)),
+          ('channelFile', strict.buildValidStrict(customChannelFile: true)),
+          ('emptyNativeSrc', strict.buildValidStrict(omitNativeSrcFiles: true)),
+          (
+            'nativeSrc',
+            strict.buildValidStrict(nativeSrcOverride: 'other_src'),
+          ),
+          (
+            'linkTemplate',
+            strict.buildValidStrict(linkTemplateOverride: ['other']),
+          ),
         ]) {
           await expectLater(
             checkRelease(
@@ -1517,7 +1149,9 @@ void main() {
     test(
       'refuses missing/bad inline libraries and short IL or bad negative counts',
       () async {
-        final badLib = buildValidStrict(librariesOverride: {'schema': 1});
+        final badLib = strict.buildValidStrict(
+          librariesOverride: {'schema': 1},
+        );
         await expectLater(
           checkRelease(
             results: fixture.results(badLib.doc),
@@ -1534,14 +1168,14 @@ void main() {
           ),
         );
 
-        final shortIl = buildValidStrict(
+        final shortIl = strict.buildValidStrict(
           ilOverride: {
             'mode': 'aot',
             'inventory_sha256': pinnedSuiteDigests[ConformanceMode.aot],
-            'kernel_sha256': kernelDigest,
-            'snapshot_sha256': snapshotDigest,
-            'platform_sha256': platformDigest,
-            'report_sha256': reportDigest,
+            'kernel_sha256': _StrictReleaseFixture.kernelDigest,
+            'snapshot_sha256': _StrictReleaseFixture.snapshotDigest,
+            'platform_sha256': _StrictReleaseFixture.platformDigest,
+            'report_sha256': _StrictReleaseFixture.reportDigest,
             'passed': pinnedIlCaseCount - 1,
             'total': pinnedIlCaseCount,
           },
@@ -1556,13 +1190,13 @@ void main() {
           refusedWith([contains('compiler_checks.il_aot')]),
         );
 
-        final overflowNeg = buildValidStrict(
+        final overflowNeg = strict.buildValidStrict(
           negativeOverride: {
             'mode': 'aot',
             'inventory_sha256': pinnedSuiteDigests[ConformanceMode.aot],
-            'kernel_sha256': kernelDigest,
-            'platform_sha256': platformDigest,
-            'report_sha256': reportDigest,
+            'kernel_sha256': _StrictReleaseFixture.kernelDigest,
+            'platform_sha256': _StrictReleaseFixture.platformDigest,
+            'report_sha256': _StrictReleaseFixture.reportDigest,
             'matched': 9223372036854775807,
             'excluded': 9223372036854775807,
             'mismatches': 3,
@@ -1579,13 +1213,13 @@ void main() {
           refusedWith([contains('compiler_checks.negative_aot')]),
         );
 
-        final badNeg = buildValidStrict(
+        final badNeg = strict.buildValidStrict(
           negativeOverride: {
             'mode': 'aot',
             'inventory_sha256': pinnedSuiteDigests[ConformanceMode.aot],
-            'kernel_sha256': kernelDigest,
-            'platform_sha256': platformDigest,
-            'report_sha256': reportDigest,
+            'kernel_sha256': _StrictReleaseFixture.kernelDigest,
+            'platform_sha256': _StrictReleaseFixture.platformDigest,
+            'report_sha256': _StrictReleaseFixture.reportDigest,
             'matched': 10,
             'excluded': 1,
             'mismatches': 1,
@@ -1605,7 +1239,7 @@ void main() {
     );
 
     test('refuses symlinked or missing conformanceDir reports', () async {
-      final valid = buildValidStrict();
+      final valid = strict.buildValidStrict();
       final conformance = Directory(p.join(fixture.root.path, 'conformance'))
         ..createSync();
       final outside = File(p.join(fixture.root.path, 'outside.gz'))
@@ -1626,7 +1260,7 @@ void main() {
     });
 
     test('refuses symlinked archive files', () async {
-      final valid = buildValidStrict();
+      final valid = strict.buildValidStrict();
       final link = Link(
         p.join(
           fixture.root.path,
@@ -1646,7 +1280,7 @@ void main() {
 
     test('refuses reused run_id via shared seenRunIds set', () {
       final seen = <String>{'00000000000000000000000000000001'};
-      final valid = buildValidStrict();
+      final valid = strict.buildValidStrict();
       final compat = valid.doc['compatibility']! as Map<String, Object?>;
       expect(
         deviceEvidenceProblems(
@@ -1657,13 +1291,457 @@ void main() {
                 )['sdk_manifest_sha256']!
                 as String,
           },
-          goldens: goldens,
+          goldens: strict.goldens,
           seenRunIds: seen,
         ),
         isNotEmpty,
       );
     });
   });
+}
+
+final class _StrictReleaseFixture {
+  static final String sdkHead = '1' * 40;
+  static final String platformDigest = '2' * 64;
+  static final String planDigest = '3' * 64;
+  static final String kernelDigest = '4' * 64;
+  static final String snapshotDigest = '5' * 64;
+  static final String dartToolDigest = '6' * 64;
+  static final String reportDigest = '7' * 64;
+  static final String compileDigest = '8' * 64;
+
+  final String version;
+  final Directory repository;
+  final Directory outputRoot;
+  final String apiText;
+  final String statusText;
+  final Map<String, List<String>> goldens;
+  final List<String> featureNames;
+
+  _StrictReleaseFixture._({
+    required this.version,
+    required this.repository,
+    required this.outputRoot,
+    required this.apiText,
+    required this.statusText,
+    required this.goldens,
+    required this.featureNames,
+  });
+
+  factory _StrictReleaseFixture({
+    required String version,
+    required Directory repository,
+    required Directory outputRoot,
+  }) {
+    final goldens = <String, List<String>>{};
+    final expectedDir = Directory(p.join(repository.path, 'test', 'expected'));
+    for (final file in expectedDir.listSync().whereType<File>()) {
+      if (p.extension(file.path) != '.txt') continue;
+      final name = p.basenameWithoutExtension(file.path);
+      goldens[name] = const LineSplitter().convert(file.readAsStringSync());
+    }
+    final featureNames = [...goldens.keys, ...projectFixtures]..sort();
+    final apiText = File(
+      p.join(
+        repository.path,
+        'test',
+        'conformance',
+        'public_api_inventory.json',
+      ),
+    ).readAsStringSync();
+    final statusText = File(
+      p.join(repository.path, 'test', 'conformance', 'ctr.status'),
+    ).readAsStringSync();
+    return _StrictReleaseFixture._(
+      version: version,
+      repository: repository,
+      outputRoot: outputRoot,
+      apiText: apiText,
+      statusText: statusText,
+      goldens: goldens,
+      featureNames: featureNames,
+    );
+  }
+
+  ({File file, String archiveSha, String manifestSha}) writeSdkZip(
+    String host, {
+    String? platform,
+    String? compilePlan,
+    String? snapshotHash,
+    String? manifestHost,
+    String? manifestVersion,
+    String devkitArm = 'r68-1',
+    String libctru = '2.7.0-1',
+    bool duplicateManifest = false,
+    bool symlinkManifest = false,
+    bool nonCanonicalManifest = false,
+    bool caseCollisionManifest = false,
+    bool unicodePathExtraField = false,
+    bool manifestDirSymlink = false,
+    bool manifestReparsePoint = false,
+    bool includeRootDirectory = false,
+    String? aliasedManifestEntry,
+    bool customNativeFile = false,
+    bool customChannelFile = false,
+    bool omitNativeSrcFiles = false,
+    String? nativeSrcOverride,
+    List<String>? linkTemplateOverride,
+  }) {
+    final manifestMap = {
+      'version': manifestVersion ?? version,
+      ...SdkManifest(
+        host: manifestHost ?? host,
+        tools: const {
+          SdkTool.kernel: 'kernel',
+          SdkTool.snapshot: 'snapshot',
+          SdkTool.dart: 'dart',
+        },
+        runtime: SdkRuntime(
+          sdkHead: sdkHead,
+          platform: 'platform.dill',
+          aot: const RuntimeMode(compatibility: 'aot-compat'),
+          jit: const RuntimeMode(compatibility: 'jit-compat'),
+          snapshotHash: snapshotHash ?? 'snap-hash',
+          compilePlan: 'compile_plan.json',
+          nativeSrc: nativeSrcOverride ?? 'native_src',
+          linkTemplate: linkTemplateOverride ?? const ['link'],
+          devkitPro: DevkitProVersions(devkitARM: devkitArm, libctru: libctru),
+        ),
+        files: {
+          'platform.dill': platform ?? platformDigest,
+          'compile_plan.json': compilePlan ?? planDigest,
+          'kernel': kernelDigest,
+          'snapshot': snapshotDigest,
+          'dart': dartToolDigest,
+          if (!omitNativeSrcFiles)
+            'native_src/main.cc': customNativeFile ? 'f' * 64 : '9' * 64,
+          'hook-sources/a.c': '0' * 64,
+          'packages/dartbrew_channels/hook/build.dart': customChannelFile
+              ? 'e' * 64
+              : '8' * 64,
+        },
+      ).toJson(),
+    };
+    final manifestBytes = utf8.encode(jsonEncode(manifestMap));
+    final zipPath = 'dartbrew-$version-$host/sdk.json';
+    final archive = Archive();
+    if (includeRootDirectory) {
+      archive.addFile(ArchiveFile.directory('dartbrew-$version-$host/'));
+    }
+    final entryPath = nonCanonicalManifest ? 'foo/../$zipPath' : zipPath;
+    final entry = ArchiveFile.bytes(entryPath, manifestBytes);
+    if (symlinkManifest) entry.symbolicLink = 'target';
+    archive.addFile(entry);
+    if (caseCollisionManifest) {
+      archive.addFile(
+        ArchiveFile.bytes('dartbrew-$version-$host/SDK.JSON', manifestBytes),
+      );
+    }
+    if (aliasedManifestEntry != null) {
+      archive.addFile(ArchiveFile.bytes(aliasedManifestEntry, manifestBytes));
+    }
+    if (manifestDirSymlink) {
+      archive.addFile(
+        ArchiveFile.bytes('dartbrew-$version-$host', const [])
+          ..symbolicLink = 'evil',
+      );
+    }
+    var zipBytes = ZipEncoder().encode(archive);
+    if (duplicateManifest) {
+      zipBytes = _duplicateZipEntryInCentralDirectory(zipBytes);
+    }
+    if (unicodePathExtraField) {
+      zipBytes = _addUnicodePathExtraFieldToCentralDirectory(zipBytes);
+    }
+    if (manifestReparsePoint) {
+      zipBytes = _setCentralDirectoryReparsePoint(zipBytes);
+    }
+    final file = File(p.join(outputRoot.path, 'dartbrew-$version-$host.zip'))
+      ..writeAsBytesSync(zipBytes);
+    return (
+      file: file,
+      archiveSha: sha256.convert(zipBytes).toString(),
+      manifestSha: sha256.convert(manifestBytes).toString(),
+    );
+  }
+
+  Map<String, Object?> buildLibrariesReport() {
+    final api = PublicApiInventory.parse(apiText);
+    final imports = {
+      for (final entry in api.libraries)
+        entry.library: entry.failureMode == LibraryFailureMode.importTime
+            ? 'rejected'
+            : 'accepted',
+    };
+    return {
+      'schema': 1,
+      'apiSha256': normalizedTextDigest(apiText),
+      'kernelSha256': kernelDigest,
+      'platformSha256': platformDigest,
+      for (final mode in ['aot', 'jit'])
+        mode: {'declarations': 'pass', 'imports': imports},
+    };
+  }
+
+  Map<String, Object?> buildDeviceEvidence(
+    QualificationEnvironment environment,
+    String sdkManifestSha,
+    int Function() nextId,
+  ) {
+    final hardware = environment != QualificationEnvironment.azaharAot;
+    final jit = environment == QualificationEnvironment.consoleJit;
+    Map<String, Object?> receipt(
+      String name, {
+      int? passed,
+      bool missing = false,
+      List<String>? lines,
+      String? artifact,
+    }) {
+      final id = nextId().toRadixString(16).padLeft(32, '0');
+      return {
+        'mode': jit ? 'jit' : 'aot',
+        'environment': hardware ? 'hardware' : 'azahar',
+        'schema': 2,
+        'fixture': passed == null ? name : '$name-test',
+        'sdk_manifest_sha256': sdkManifestSha,
+        'run_id': id,
+        'build_id': id * 2,
+        'artifact_sha256': artifact ?? id * 2,
+        'outcome': name == 'exit_code' ? 'fail' : 'pass',
+        'cleanup': 'pass',
+        'command_exit': name == 'exit_code' ? 3 : (missing ? 1 : 0),
+        if (name == 'exit_code') 'exit_code': 3,
+        if (name == 'platform') 'stderr': ['stderr line'],
+        if (passed != null) ...{
+          'test_exit_code': missing ? 1 : 0,
+          'tests_passed': passed,
+          'tests_failed': missing ? 1 : 0,
+          'tests_skipped': 0,
+          if (missing)
+            'errors': ['PathNotFoundException: missing-qualification-file.txt'],
+        },
+        'stdout': ?lines,
+      };
+    }
+
+    return {
+      'environment': environment.key,
+      'sdk_manifest_sha256': sdkManifestSha,
+      'fixtures': <String, Object?>{
+        for (final entry in goldens.entries)
+          entry.key: {
+            'result': 'pass',
+            'runs': {
+              'program': receipt(
+                entry.key,
+                lines: goldenOutput(entry.key, entry.value, console: hardware),
+              ),
+            },
+          },
+        'standard_input': {
+          'result': 'pass',
+          'runs': {
+            'program': receipt('standard_input', lines: terminalOutput),
+            'test': receipt('standard_input', passed: 1),
+          },
+        },
+        'dartbrew_test': {
+          'result': 'pass',
+          'runs': {'test': receipt('dartbrew_test', passed: 2)},
+        },
+        'created_project_test': {
+          'result': 'pass',
+          'runs': {
+            'template': receipt('created_project_test', passed: 3),
+            'missing_file': receipt(
+              'created_project_test',
+              passed: 0,
+              missing: true,
+            ),
+          },
+        },
+        'package_entry': {
+          'result': 'pass',
+          'runs': {
+            'compile_sha256': compileDigest,
+            for (final args in argumentVariants.entries)
+              args.key: receipt(
+                'package_entry',
+                artifact: compileDigest,
+                lines: packageOutput(args.value),
+              ),
+            'test': receipt('package_entry', passed: 2),
+          },
+        },
+        'network_stack': {
+          'result': 'pass',
+          'runs': {'network': receipt('network_stack', lines: networkOutput)},
+        },
+        'snake': {
+          'result': 'pass',
+          'runs': {
+            'test': {
+              ...receipt('snake', passed: 2),
+              'test_path': snakeTestPath,
+              'entry_point': snakeEntryPoint(console: hardware),
+              'test_source_sha256': snakeIoSha256,
+            },
+          },
+        },
+        if (hardware) ...{
+          'hooks_sqlite': {
+            'result': 'pass',
+            'runs': {'sqlite': receipt('hooks_sqlite', lines: sqliteOutput)},
+          },
+          'scheduling_probe': {
+            'result': 'pass',
+            'runs': {
+              'probe': receipt(
+                'scheduling_probe',
+                lines: [
+                  'schedule:workers=2 progress=8 pulses=24 '
+                      'jitter_us=99999 echoes=20 slowest_us=199999',
+                ],
+              ),
+            },
+          },
+          'resource_probe': {
+            'result': 'pass',
+            'runs': {
+              'probe': receipt(
+                'resource_probe',
+                lines: [
+                  'memory:baseline=130084864 peak=130097152 retained=23592960',
+                  'children:live=32 peak=130105344',
+                  'threads:initial=8 peak=12 quota=32',
+                  'oom:true:true',
+                  'isolates:true:true:true',
+                ],
+              ),
+            },
+          },
+        } else
+          'hooks_sqlite': {'result': 'not_applicable', 'reason': azaharNoJit},
+        if (jit)
+          'kernel_uri': {
+            'result': 'pass',
+            'runs': {'kernel': receipt('kernel_uri', lines: kernelOutput)},
+          },
+      },
+    };
+  }
+
+  ({Map<String, Object?> doc, List<File> zips}) buildValidStrict({
+    Map<String, Object?>? ilOverride,
+    Map<String, Object?>? negativeOverride,
+    Map<String, Object?>? librariesOverride,
+    Map<String, Object?>? runtimeReports,
+    String? winPlatform,
+    String? winPlan,
+    String? winSnap,
+    String? winDevkit,
+    bool duplicateManifest = false,
+    bool symlinkManifest = false,
+    bool nonCanonicalManifest = false,
+    bool caseCollisionManifest = false,
+    bool unicodePathExtraField = false,
+    bool manifestDirSymlink = false,
+    bool manifestReparsePoint = false,
+    bool includeRootDirectory = false,
+    String? aliasedManifestEntry,
+    bool customNativeFile = false,
+    bool customChannelFile = false,
+    bool omitNativeSrcFiles = false,
+    String? nativeSrcOverride,
+    List<String>? linkTemplateOverride,
+  }) {
+    var seq = 0;
+    final zips = <File>[];
+    final hosts = <Map<String, Object?>>[];
+    late String linuxManifestSha;
+    for (final host in supportedHosts) {
+      final built = writeSdkZip(
+        host,
+        platform: host == 'windows-x64' ? winPlatform : null,
+        compilePlan: host == 'windows-x64' ? winPlan : null,
+        snapshotHash: host == 'windows-x64' ? winSnap : null,
+        devkitArm: host == 'windows-x64' && winDevkit != null
+            ? winDevkit
+            : 'r68-1',
+        duplicateManifest: host == 'linux-x64' && duplicateManifest,
+        symlinkManifest: host == 'linux-x64' && symlinkManifest,
+        nonCanonicalManifest: host == 'linux-x64' && nonCanonicalManifest,
+        caseCollisionManifest: host == 'linux-x64' && caseCollisionManifest,
+        unicodePathExtraField: host == 'linux-x64' && unicodePathExtraField,
+        manifestDirSymlink: host == 'linux-x64' && manifestDirSymlink,
+        manifestReparsePoint: host == 'linux-x64' && manifestReparsePoint,
+        includeRootDirectory: includeRootDirectory,
+        aliasedManifestEntry: host == 'linux-x64' ? aliasedManifestEntry : null,
+        customNativeFile: host == 'windows-x64' && customNativeFile,
+        customChannelFile: host == 'windows-x64' && customChannelFile,
+        omitNativeSrcFiles: omitNativeSrcFiles,
+        nativeSrcOverride: host == 'windows-x64' ? nativeSrcOverride : null,
+        linkTemplateOverride: host == 'windows-x64'
+            ? linkTemplateOverride
+            : null,
+      );
+      if (host == 'linux-x64') linuxManifestSha = built.manifestSha;
+      zips.add(built.file);
+      hosts.add({
+        'host': host,
+        'sdk_archive': 'dartbrew-$version-$host.zip',
+        'sdk_sha256': built.archiveSha,
+        'sdk_manifest_sha256': built.manifestSha,
+        'result': 'pass',
+      });
+    }
+    final doc = <String, Object?>{
+      'version': version,
+      'status': 'qualified',
+      'devkitpro': {'devkitARM': 'r68-1', 'libctru': '2.7.0-1'},
+      'hosts': hosts,
+      'features': [
+        for (final name in featureNames)
+          feature(
+            name,
+            name == 'hooks_sqlite'
+                ? {
+                    'azahar_aot': {
+                      'result': 'not_applicable',
+                      'reason': azaharNoJit,
+                    },
+                  }
+                : const {},
+          ),
+      ],
+      'compatibility': {
+        'schema': 1,
+        'sdk_head': sdkHead,
+        'api_sha256': normalizedTextDigest(apiText),
+        'status_sha256': normalizedTextDigest(statusText),
+        'libraries': librariesOverride ?? buildLibrariesReport(),
+        'compiler_checks': {
+          'il_aot':
+              ilOverride ??
+              {
+                'mode': 'aot',
+                'inventory_sha256': pinnedSuiteDigests[ConformanceMode.aot],
+                'kernel_sha256': kernelDigest,
+                'snapshot_sha256': snapshotDigest,
+                'platform_sha256': platformDigest,
+                'report_sha256': reportDigest,
+                'passed': pinnedIlCaseCount,
+                'total': pinnedIlCaseCount,
+              },
+          'negative_aot': ?negativeOverride,
+        },
+        'runtime_reports': ?runtimeReports,
+        for (final env in QualificationEnvironment.values)
+          env.key: buildDeviceEvidence(env, linuxManifestSha, () => ++seq),
+      },
+    };
+    return (doc: doc, zips: zips);
+  }
 }
 
 List<int> _duplicateZipEntryInCentralDirectory(List<int> original) {

@@ -92,9 +92,8 @@ CTR kernel. It accepts `--offline`, `--packages`, `-D` and `--enable-asserts`.
 Use `--force` to replace an existing kernel. The parent owns native libraries
 and asset packaging. It bundles the kernel through `dartbrew.assets`, copies
 it to a local file and calls `Isolate.spawnUri` with the file URI. A successful
-run ends with `kernel-uri:nested:42` and a passing verdict. This example is
-pending physical qualification. Source compilation, remote URIs and loading
-a separate kernel in AOT are unavailable.
+run ends with `kernel-uri:nested:42` and a passing verdict. Source compilation,
+remote URIs and loading a separate kernel in AOT are unavailable.
 
 ## Create a native channel example
 
