@@ -1,6 +1,9 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
+import 'package:release_tools/src/conformance/batch_executor.dart'
+    show BoundedStringCollector;
 import 'package:release_tools/src/conformance/batch_harness.dart';
 import 'package:release_tools/src/conformance/models.dart';
 import 'package:release_tools/src/conformance/runner.dart';
@@ -9,21 +12,27 @@ import 'package:test/test.dart';
 final class _FakeExecutor implements BatchExecutor {
   _FakeExecutor({
     this.compileErrorIds = const <String>{},
+    this.reportSource = false,
     this.crashDuringIds = const <String>{},
     this.preStartCrashIds = const <String>{},
     this.failIds = const <String>{},
     this.timeoutOnFirstCallAtId,
     this.alwaysTimeoutId,
     this.throwInfraError = false,
+    this.missingDone = false,
+    this.onWorkspace,
   });
 
   final Set<String> compileErrorIds;
+  final bool reportSource;
   final Set<String> crashDuringIds;
   final Set<String> preStartCrashIds;
   final Set<String> failIds;
   final String? timeoutOnFirstCallAtId;
   final String? alwaysTimeoutId;
   final bool throwInfraError;
+  final bool missingDone;
+  final Future<void> Function(Directory)? onWorkspace;
   final List<List<String>> invocations = <List<String>>[];
 
   @override
@@ -34,13 +43,19 @@ final class _FakeExecutor implements BatchExecutor {
     required String batchToken,
     required ConformanceRunConfig config,
   }) async {
+    await onWorkspace?.call(workspace);
     invocations.add([for (final test in tests) test.id]);
     if (throwInfraError) {
       throw const ConformanceInfrastructureException('Azahar missing');
     }
     if (tests.any((test) => compileErrorIds.contains(test.id))) {
-      return const BatchCompileFailed(
-        diagnostic: 'Error: synthetic compile failure',
+      final first = tests.firstWhere(
+        (test) => compileErrorIds.contains(test.id),
+      );
+      return BatchCompileFailed(
+        diagnostic: reportSource
+            ? '${first.relativePath}:1:2: Error: bad expression'
+            : 'Error: synthetic compile failure',
       );
     }
     if (tests.any((test) => preStartCrashIds.contains(test.id))) {
@@ -82,7 +97,7 @@ final class _FakeExecutor implements BatchExecutor {
         ),
       );
     }
-    events.add(BatchDoneEvent(count: tests.length));
+    if (!missingDone) events.add(BatchDoneEvent(count: tests.length));
     return BatchCompleted(events: events);
   }
 }
@@ -101,6 +116,94 @@ Future<Directory> _makeSyntheticSdk(List<String> names) async {
 
 void main() {
   group('ConformanceRunner', () {
+    test(
+      'waits for a Windows child to release the workspace after a run',
+      () async {
+        final sdk = await _makeSyntheticSdk(['hello']);
+        addTearDown(() => sdk.delete(recursive: true));
+        final script = File(p.join(sdk.path, 'holder.dart'));
+        await script.writeAsString(
+          "import 'dart:io'; void main() { print('ready'); "
+          "sleep(const Duration(milliseconds: 200)); }",
+        );
+        late Directory used;
+        late Process child;
+        final executor = _FakeExecutor(
+          onWorkspace: (directory) async {
+            used = directory;
+            child = await Process.start(Platform.resolvedExecutable, [
+              script.path,
+            ], workingDirectory: used.path);
+            addTearDown(() async {
+              await child.exitCode;
+              if (await used.exists()) await used.delete(recursive: true);
+            });
+            await child.stdout.first;
+          },
+        );
+        await ConformanceRunner(executor: executor).run(
+          ConformanceRunConfig(
+            dartSdk: sdk,
+            suites: const ['corelib'],
+            mode: ConformanceMode.aot,
+            environment: ConformanceEnvironment.azahar,
+          ),
+        );
+        expect(await child.exitCode, 0);
+        expect(await used.exists(), isFalse);
+      },
+      skip: !Platform.isWindows,
+    );
+    test(
+      'a missing final record invalidates even a fully reported batch',
+      () async {
+        final sdk = await _makeSyntheticSdk(['hello']);
+        addTearDown(() => sdk.delete(recursive: true));
+        await expectLater(
+          ConformanceRunner(executor: _FakeExecutor(missingDone: true)).run(
+            ConformanceRunConfig(
+              dartSdk: sdk,
+              suites: const ['corelib'],
+              mode: ConformanceMode.aot,
+              environment: ConformanceEnvironment.hardware,
+            ),
+          ),
+          throwsA(isA<ConformanceInfrastructureException>()),
+        );
+      },
+    );
+    test('host batches retain SDK package imports and run assertions', () async {
+      final sdk = await _makeSyntheticSdk(['import', 'assertion']);
+      addTearDown(() => sdk.delete(recursive: true));
+      final library = Directory(p.join(sdk.path, 'pkg', 'probe', 'lib'));
+      await library.create(recursive: true);
+      await File(
+        p.join(library.path, 'probe.dart'),
+      ).writeAsString('const value = 7;');
+      final suite = p.join(sdk.path, 'tests', 'corelib');
+      await File(p.join(suite, 'import_test.dart')).writeAsString(
+        "import 'package:probe/probe.dart'; void main() { if (value != 7) throw 'bad value'; }",
+      );
+      await File(
+        p.join(suite, 'assertion_test.dart'),
+      ).writeAsString('void main() { assert(false); }');
+      final report = await ConformanceRunner().run(
+        ConformanceRunConfig(
+          dartSdk: sdk,
+          suites: const ['corelib'],
+          mode: ConformanceMode.jit,
+          environment: ConformanceEnvironment.host,
+        ),
+      );
+      expect(
+        {for (final row in report.outcomes) row.id: row.actual},
+        {
+          'corelib/assertion_test': ActualOutcome.fail,
+          'corelib/import_test': ActualOutcome.pass,
+        },
+      );
+    });
+
     test(
       'bisects compile failures in O(K log N) and isolates culprit',
       () async {
@@ -138,6 +241,30 @@ void main() {
         expect(culprit.actual, ActualOutcome.compileError);
         expect(culprit.matched, isFalse);
         expect(fake.invocations.length, lessThanOrEqualTo(7));
+      },
+    );
+
+    test(
+      'a source diagnostic still requires two independent rebuilds',
+      () async {
+        final sdk = await _makeSyntheticSdk(['a0', 'a1', 'a2', 'a3']);
+        addTearDown(() => sdk.delete(recursive: true));
+        final executor = _FakeExecutor(
+          compileErrorIds: {'corelib/a2_test'},
+          reportSource: true,
+        );
+        final report = await ConformanceRunner(executor: executor).run(
+          ConformanceRunConfig(
+            dartSdk: sdk,
+            suites: const ['corelib'],
+            mode: ConformanceMode.aot,
+            environment: ConformanceEnvironment.azahar,
+          ),
+        );
+        expect(executor.invocations.map((e) => e.length), [4, 1, 3]);
+        expect(executor.invocations[1], ['corelib/a2_test']);
+        expect(report.passedCount, 3);
+        expect(report.unexpectedFailureCount, 1);
       },
     );
 
@@ -383,6 +510,7 @@ corelib/stale_test: Skip # [out-of-scope] Removed upstream.
         );
         expect(hwDefault, containsAllInOrder(['-d', 'console']));
         expect(hwDefault, isNot(contains('--ip')));
+        expect(hwDefault, isNot(contains('--link')));
 
         final hwIp = buildDartbrewBatchArgs(
           entrypoint: entry,
@@ -393,16 +521,64 @@ corelib/stale_test: Skip # [out-of-scope] Removed upstream.
             mode: ConformanceMode.jit,
             environment: ConformanceEnvironment.hardware,
             deviceIp: '192.168.8.41',
+            paired: true,
+            hostPort: 17493,
           ),
         );
         expect(hwIp, containsAllInOrder(['-d', '192.168.8.41']));
         expect(hwIp, isNot(contains('--ip')));
+        expect(
+          hwIp,
+          containsAllInOrder([
+            '--link',
+            '--host-port',
+            '17493',
+            '--enable-asserts',
+          ]),
+        );
       },
     );
+
+    test('only a final device timeout verdict attributes a timeout', () {
+      BatchExecutionOutcome classify(String diagnostic) =>
+          classifyDartbrewResult(
+            exitCode: 1,
+            timedOut: false,
+            events: const [BatchTestStart(index: 0, id: 'a')],
+            expectedTestCount: 1,
+            diagnostic: diagnostic,
+          );
+      const timeout =
+          '{"outcome":"incomplete","stream_end":"userTimeout",'
+          '"run_id":"0123456789abcdef0123456789abcdef"}';
+      expect(classify('kernel\n$timeout\n'), isA<BatchTimedOut>());
+      expect(classify('timed out'), isA<BatchCrashed>());
+      expect(
+        classify(timeout.replaceFirst('userTimeout', 'closed')),
+        isA<BatchCrashed>(),
+      );
+      expect(classify('$timeout\n{"outcome":"fail"}'), isA<BatchCrashed>());
+      expect(
+        classify(timeout.replaceFirst('01234567', 'invalid')),
+        isA<BatchCrashed>(),
+      );
+    });
 
     test(
       'classifyDartbrewResult distinguishes stage failures and infra errors',
       () {
+        expect(
+          classifyDartbrewResult(
+            exitCode: 1,
+            timedOut: false,
+            events: const <BatchEvent>[],
+            expectedTestCount: 1,
+            diagnostic:
+                'Starting in Azahar\nOS Error: File exists\n'
+                '{"outcome":"fail","run_id":"0123456789abcdef0123456789abcdef"}',
+          ),
+          isA<BatchCrashed>(),
+        );
         expect(
           () => classifyDartbrewResult(
             exitCode: 64,
@@ -443,6 +619,86 @@ corelib/stale_test: Skip # [out-of-scope] Removed upstream.
           ),
           throwsA(isA<ConformanceInfrastructureException>()),
         );
+        expect(
+          () => classifyDartbrewResult(
+            exitCode: 1,
+            timedOut: false,
+            events: const <BatchEvent>[],
+            expectedTestCount: 1,
+            diagnostic: 'Error: Missing sdk.json in SDK root',
+          ),
+          throwsA(isA<ConformanceInfrastructureException>()),
+        );
+        expect(
+          () => classifyDartbrewResult(
+            exitCode: 1,
+            timedOut: false,
+            events: const <BatchEvent>[],
+            expectedTestCount: 1,
+            diagnostic: 'Error: No CTR device found',
+          ),
+          throwsA(isA<ConformanceInfrastructureException>()),
+        );
+        expect(
+          classifyDartbrewResult(
+            exitCode: 1,
+            timedOut: false,
+            events: const <BatchEvent>[],
+            expectedTestCount: 1,
+            diagnostic:
+                '${'x' * 1500}\nlink failed (1); see log\n${'y' * 1500}',
+          ),
+          isA<BatchCompileFailed>(),
+        );
+      },
+    );
+
+    test(
+      'check_negatives rejects invalid --jobs without creating progress file',
+      () async {
+        final dir = Directory.systemTemp.createTempSync('neg-cli-test-');
+        addTearDown(() => dir.deleteSync(recursive: true));
+        final output = File(p.join(dir.path, 'out.json.gz'));
+        final result = await Process.run(Platform.resolvedExecutable, [
+          'run',
+          'bin/check_negatives.dart',
+          '--inventory',
+          p.join(dir.path, 'inv.json.gz'),
+          '--dart-sdk',
+          dir.path,
+          '--kernel',
+          p.join(dir.path, 'k'),
+          '--platform',
+          p.join(dir.path, 'p'),
+          '--mode',
+          'aot',
+          '--jobs',
+          'abc',
+          '--output',
+          output.path,
+        ]);
+        expect(result.exitCode, 64);
+        expect(File('${output.path}.jsonl').existsSync(), isFalse);
+      },
+    );
+
+    test(
+      'run_conformance rejects non-numeric --host-port with exit 64',
+      () async {
+        final result = await Process.run(Platform.resolvedExecutable, [
+          'run',
+          'bin/run_conformance.dart',
+          '--dart-sdk',
+          Directory.current.path,
+          '--environment',
+          'hardware',
+          '--dartbrew-bin',
+          'fake',
+          '--host-port',
+          'abc',
+        ]);
+        expect(result.exitCode, 64);
+        expect(result.stderr, contains('abc'));
       },
     );
 
@@ -485,6 +741,7 @@ corelib/stale_test: Skip # [out-of-scope] Removed upstream.
   "configVersion": 2,
   "packages": [
     {"name": "expect", "rootUri": "../../outside", "packageUri": "lib/"},
+    {"name": "httpIG_sample", "rootUri": "../pkg/expect", "packageUri": "lib/"},
     {"name": "escape_rel", "rootUri": "../../outside", "packageUri": "lib/"},
     {"name": "escape_http", "rootUri": "http://example.com/pkg", "packageUri": "lib/"},
     {"name": "escape_unc", "rootUri": "file://attacker.example/share/pkg", "packageUri": "lib/"},
@@ -509,6 +766,7 @@ corelib/stale_test: Skip # [out-of-scope] Removed upstream.
         expect(text, contains('"name": "expect"'));
         expect(text, contains('file:///'));
         expect(text, isNot(contains('escape_rel')));
+        expect(text, isNot(contains('httpIG_sample')));
         expect(text, isNot(contains('escape_http')));
         expect(text, isNot(contains('escape_unc')));
         expect(text, isNot(contains('bad_pkg_uri')));
@@ -636,6 +894,38 @@ void main() {
           ),
           {201, 300},
         );
+      },
+    );
+
+    test(
+      'BoundedStringCollector marks stream errors and drain timeouts truncated',
+      () async {
+        final errorStream = StreamController<List<int>>();
+        final errorCollector = BoundedStringCollector(
+          errorStream.stream,
+          maxBytes: 1024,
+        );
+        errorStream
+          ..add('ok'.codeUnits)
+          ..addError(const FileSystemException('boom'));
+        final errorResult = await errorCollector.finish(
+          const Duration(seconds: 1),
+        );
+        expect(errorResult.text, 'ok');
+        expect(errorResult.truncated, isTrue);
+
+        final hangingStream = StreamController<List<int>>();
+        final hangingCollector = BoundedStringCollector(
+          hangingStream.stream,
+          maxBytes: 1024,
+        );
+        hangingStream.add('partial'.codeUnits);
+        final timeoutResult = await hangingCollector.finish(
+          const Duration(milliseconds: 20),
+        );
+        expect(timeoutResult.text, 'partial');
+        expect(timeoutResult.truncated, isTrue);
+        await hangingStream.close();
       },
     );
   });

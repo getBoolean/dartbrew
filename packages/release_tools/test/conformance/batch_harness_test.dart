@@ -11,6 +11,74 @@ void main() {
 
   group('batch_harness', () {
     test(
+      'stages binary resources per script and preserves existing files',
+      () async {
+        final root = await Directory.systemTemp.createTemp('ctr-assets-');
+        addTearDown(() => root.delete(recursive: true));
+        final source = File(p.join(root.path, 'read_test.dart'));
+        await source.writeAsString(r'''
+import 'dart:io';
+void main() {
+  final file = File.fromUri(Platform.script.resolve('fixtures/input.dat'));
+  if (file.readAsBytesSync().join(',') != '0,255,10') throw 'wrong bytes';
+}
+''');
+        TestCase fixture(String name) => TestCase(
+          id: 'standalone/io/read_test',
+          suite: 'standalone/io',
+          relativePath: 'read_test.dart',
+          absolutePath: source.path,
+          disposition: TestDisposition.runnable,
+          resourceData: {
+            name: base64.encode([0, 255, 10]),
+          },
+        );
+        final testCase = fixture('fixtures/input.dat');
+        final batch = File(p.join(root.path, 'batch.dart'));
+        await batch.writeAsString(
+          generateBatchEntrypoint([testCase, testCase], batchToken: testToken),
+        );
+        Future<ProcessResult> run() =>
+            Process.run(Platform.resolvedExecutable, [batch.path]);
+        final result = await run();
+        expect(result.exitCode, 0, reason: result.stderr.toString());
+        expect(
+          RegExp('"status":"pass"').allMatches(result.stdout as String),
+          hasLength(2),
+        );
+        final existing = File(p.join(root.path, 'fixtures', 'input.dat'));
+        expect(existing.parent.existsSync(), isFalse);
+        existing.parent.createSync();
+        existing.writeAsBytesSync([0, 255, 10]);
+        expect((await run()).exitCode, 0);
+        expect(existing.readAsBytesSync(), [0, 255, 10]);
+        existing.writeAsBytesSync([0, 255, 11]);
+        expect((await run()).exitCode, isNot(0));
+        expect(existing.readAsBytesSync(), [0, 255, 11]);
+        if (!Platform.isWindows) {
+          final sibling = File(p.join(root.path, 'private.dat'))
+            ..writeAsBytesSync([0, 255, 10]);
+          existing.deleteSync();
+          final link = Link(existing.path)..createSync(sibling.path);
+          expect((await run()).exitCode, isNot(0));
+          expect(link.existsSync(), isTrue);
+          expect(sibling.readAsBytesSync(), [0, 255, 10]);
+          link.deleteSync();
+        }
+        existing.writeAsStringSync('user data');
+        expect((await run()).exitCode, isNot(0));
+        expect(existing.readAsStringSync(), 'user data');
+        for (final path in ['../x', '/x', 'a/../x', r'C:\x', 'a%2fx']) {
+          expect(
+            () =>
+                generateBatchEntrypoint([fixture(path)], batchToken: testToken),
+            throwsFormatException,
+          );
+        }
+      },
+    );
+
+    test(
       'runs generated isolate-per-test batch on host Dart VM and blocks spoofing & interpolation',
       () async {
         final tmp = await Directory.systemTemp.createTemp('conformance-batch-');
@@ -29,18 +97,41 @@ void main() {
         }
 
         final tests = [
-          await writeTest(
-            'sync_pass',
-            'void main() { final x = 2 + 2; if (x != 4) throw x; }',
-          ),
+          await writeTest('sync_pass', '''
+import 'dart:async';
+void main() {
+  if (!identical(Zone.current, Zone.root)) throw 'unexpected test zone';
+}
+'''),
           await writeTest(
             r'dollar_${1+1}_$id',
             'void main() { final x = 1; if (x != 1) throw x; }',
           ),
-          await writeTest(
-            'args_pass',
-            'void main(List<String> args) { if (args.isNotEmpty) throw args; }',
-          ),
+          await writeTest('args_pass', '''
+void main(List<String> args) {
+  if (args.isNotEmpty) throw args;
+  try {
+    args.add('unexpected');
+    throw 'main received a growable list';
+  } on UnsupportedError {}
+}
+'''),
+          await writeTest('two_required', '''
+main(List<String> args, message, {String named = 'default'}) {
+  if (message != null || named != 'default' || args.isNotEmpty) {
+    throw 'wrong two-argument invocation';
+  }
+  try {
+    args.add('unexpected');
+    throw 'main received a growable list';
+  } on UnsupportedError {}
+}
+'''),
+          await writeTest('two_optional', '''
+void main([List<String>? args, Object? message = 'omitted']) {
+  if (args == null || message != null) throw 'wrong optional arguments';
+}
+'''),
           await writeTest('async_port_pass', '''
 import 'dart:async';
 import 'dart:isolate';
@@ -121,6 +212,10 @@ void main() {
           ActualOutcome.pass,
         );
         expect(ends['synthetic/args_pass_test']?.outcome, ActualOutcome.pass);
+        for (final name in ['two_required', 'two_optional']) {
+          final event = ends['synthetic/${name}_test']!;
+          expect(event.outcome, ActualOutcome.pass, reason: event.error);
+        }
         expect(
           ends['synthetic/async_port_pass_test']?.outcome,
           ActualOutcome.pass,

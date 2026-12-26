@@ -92,6 +92,12 @@ result and any action the user had to take.
 
 ## 5. Qualify the candidate applications
 
+Collect [feature and compatibility evidence](qualification/README.md#compatibility-evidence)
+with the extracted archive using `dart run release_tools:qualify_fixtures`
+across all three target environments (`azahar_aot`, `console_aot`,
+`console_jit`) and embed the `check_libraries` report and `compiler_checks`
+summaries in `results.json`. Keep a partial candidate marked `blocked`.
+
 Run each standalone fixture with a golden file in `test/expected` using the
 extracted SDK. For example, from the repository root:
 
@@ -120,11 +126,12 @@ and check the final revision. Rebuild and requalify artifacts affected by a
 fix. Include the completed qualification record in the reviewed change.
 
 Run the guard against the three actual archives. In the Linux shell, set
-`version` to the candidate version and collect each host's archive under
-`/state/qualified/<host>/`.
+`version` to the candidate version, collect each host's archive under
+`/state/qualified/<host>/`, and pass `--conformance-dir` pointing at the
+release build's retained `corpus-*.json.gz` and compiler reports:
 
 ```sh
-dart run release_tools:check_release --results "../../docs/qualification/$version/results.json" /state/qualified/*/dartbrew-"$version"-*.zip
+dart run release_tools:check_release --results "../../docs/qualification/$version/results.json" --conformance-dir "$OUT" /state/qualified/*/dartbrew-"$version"-*.zip
 ```
 
 Confirm the guard printed the three expected archive names and returned

@@ -243,7 +243,7 @@ TestCase classifyTestSource({
     environments: List<String>.unmodifiable(environments),
     requirements: List<String>.unmodifiable(requirements),
     otherResources: List<String>.unmodifiable(otherResources),
-    isMultitest: isMultitest,
+    requiresOwnApp: isMultitest,
     isStaticErrorTest: isStaticErrorTest,
   );
 }

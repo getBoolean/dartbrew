@@ -1,19 +1,24 @@
 # Upstream Dart SDK conformance expectations for CTR (3DS).
 #
 # Every non-Pass entry MUST carry an R19 category tag and reason:
-#   [unsupported-by-design] Platform cannot support this feature (e.g. spawnUri, Process.start, mirrors).
+#   [unsupported-by-design] Platform cannot support this feature (e.g. Process.start, mirrors).
 #   [out-of-scope]          Deferred to a later compatibility milestone or external to CTR scope.
 #   [azahar-limitation]     Works on real CTR hardware but not emulated by Azahar.
 #   [resource-limit]        Exceeds CTR's 128 MiB RAM / 32-child isolate / Horizon thread budget.
 
 # ---- Isolate.spawnUri & package/source URI loading ----
-lib/isolate/*spawn_uri*: Skip # [unsupported-by-design] CTR ships linked AOT/JIT images without runtime source/URI isolate groups.
-lib/isolate/package_*: Skip # [unsupported-by-design] Package URI resolution tests depend on Isolate.spawnUri.
-lib/isolate/deferred_in_isolate*: Skip # [unsupported-by-design] Deferred library loading in isolates requires spawnUri.
+lib/isolate/kill_self_synchronously_test: Skip # [unsupported-by-design] Launches a child Dart executable with Process.runSync and inspects its stderr and exit code.
+lib/isolate/spawn_uri_test: Skip # [unsupported-by-design] This test loads Dart source. CTR JIT accepts self-contained kernels and AOT uses a linked image.
+lib/isolate/spawn_uri__package_uri__test: Skip # [unsupported-by-design] Resolves package source at runtime.
+lib/isolate/spawn_uri_exported_main_test: Skip # [unsupported-by-design] Loads the source of an exported main function.
+lib/isolate/spawn_uri_multi_test: Skip # [unsupported-by-design] Compiles source in multiple new isolate groups.
+lib/isolate/spawn_uri_nested_vm_test: Skip # [unsupported-by-design] Child isolate loads source URIs.
+lib/isolate/spawn_uri_type*_test: Skip # [unsupported-by-design] Loads Dart source before testing type identity.
+lib/isolate/spawn_uri_vm_test: Skip # [unsupported-by-design] Spawns an isolate from a source URI.
+lib/isolate/package_*: Skip # [unsupported-by-design] These tests load a runtime package configuration. Package resolution for CTR happens at compile time.
+lib/isolate/deferred_in_isolate_test: Skip # [unsupported-by-design] This deferred library case loads a source URI.
 lib/isolate/scenarios/**: Skip # [unsupported-by-design] Multi-file spawnUri package config scenarios are unsupported on CTR.
-lib/isolate/detect_nullsafety_*: Skip # [unsupported-by-design] Depends on Isolate.spawnUri and package config loading.
-lib/isolate/resolve_package_uri_*: Skip # [unsupported-by-design] Isolate.resolvePackageUri requires runtime package config.
-lib/isolate/issue_21398_parent_isolate_test: Skip # [unsupported-by-design] Depends on Isolate.spawnUri.
+lib/isolate/issue_21398_parent_isolate_test: Skip # [unsupported-by-design] Loads issue_21398_child_isolate.dart from source.
 
 # ---- Mirrors, browser, and VM service / developer-only suites ----
 lib/mirrors/**: Skip # [unsupported-by-design] dart:mirrors is unavailable in AOT and not shipped on CTR.
@@ -23,25 +28,443 @@ lib/js_interop_unsafe/**: Skip # [unsupported-by-design] Browser-only JS interop
 lib/web/**: Skip # [unsupported-by-design] Browser-only dart:web suite.
 
 # ---- Networking (IPv4 TCP/UDP/DNS/HTTP/WS/TLS supported; IPv6/Unix/process excluded) ----
-standalone/io/*ipv6*: Skip # [unsupported-by-design] CTR soc:U is IPv4-only; IPv6 socket syscalls fail with EAFNOSUPPORT.
+standalone/io/http_connection_factory_test: Skip # [unsupported-by-design] Requires a successful IPv6 bind. CTR soc:U exposes only IPv4 sockets.
+standalone/io/http_ipv6_test/*: Skip # [unsupported-by-design] Requires a successful IPv6 bind. CTR soc:U exposes only IPv4 sockets.
+standalone/io/http_linklocal_ipv6_test: Skip # [unsupported-by-design] Requires a successful IPv6 bind. CTR soc:U exposes only IPv4 sockets.
+standalone/io/http_loopback_test: Skip # [unsupported-by-design] Requires a successful IPv6 bind. CTR soc:U exposes only IPv4 sockets.
+standalone/io/shared_socket_test: Skip # [unsupported-by-design] Requires a successful IPv6 bind. CTR soc:U exposes only IPv4 sockets.
+standalone/io/socket_bind_test: Skip # [unsupported-by-design] Requires a successful IPv6 bind. CTR soc:U exposes only IPv4 sockets.
+standalone/io/socket_info_ipv6_test: Skip # [unsupported-by-design] Requires a successful IPv6 bind. CTR soc:U exposes only IPv4 sockets.
+standalone/io/socket_ipv6_test/01: Skip # [unsupported-by-design] Requires a successful IPv6 bind. CTR soc:U exposes only IPv4 sockets.
+standalone/io/socket_ipv6_test/02: Skip # [unsupported-by-design] Requires a successful IPv6 bind. CTR soc:U exposes only IPv4 sockets.
+standalone/io/socket_ipv6_test/07: Skip # [unsupported-by-design] Requires a successful IPv6 bind. CTR soc:U exposes only IPv4 sockets.
+standalone/io/socket_local_port_test: Skip # [unsupported-by-design] Requires a successful IPv6 bind. CTR soc:U exposes only IPv4 sockets.
+standalone/io/socket_source_address_test: Skip # [unsupported-by-design] Requires a successful IPv6 bind. CTR soc:U exposes only IPv4 sockets.
 standalone/io/*unix_socket*: Skip # [unsupported-by-design] CTR soc:U does not support AF_UNIX domain sockets.
 standalone/io/http_cross_process_test: Skip # [unsupported-by-design] Spawns a helper subprocess; CTR Horizon OS has no child processes.
 standalone/io/process_*: Skip # [unsupported-by-design] CTR Horizon OS has no child process spawning.
 standalone/io/signals_*: Skip # [unsupported-by-design] CTR Horizon OS has no POSIX process signals.
 standalone/io/link_*: Skip # [unsupported-by-design] CTR FAT32 SD storage has no symbolic links.
-standalone/io/directory_watch_*: Skip # [unsupported-by-design] CTR has no kernel filesystem watch API.
+standalone/io/file_system_watcher*_test: Skip # [unsupported-by-design] CTR has no kernel filesystem watch API.
+standalone/io/delete_symlink_test: Skip # [unsupported-by-design] CTR FAT32 has no symbolic links.
+standalone/io/issue_30687_test: Skip # [unsupported-by-design] Requires creating and renaming two symbolic links on the FAT32 SD card.
+standalone/io/non_utf8_link_test: Skip # [unsupported-by-design] CTR FAT32 has no symbolic links.
+standalone/io/resolve_symbolic_links_test: Skip # [unsupported-by-design] Creates symbolic links that CTR FAT32 cannot represent.
 
-# ---- Cooperative Horizon OS scheduling & CTR resource caps ----
-lib/isolate/kill_self_synchronously_test: Pass, Timeout # [resource-limit] Non-preemptive core-0 cooperative scheduling on CTR.
-lib/isolate/count_test: Skip # [resource-limit] Spawns more than CTR's 32 concurrent child isolate cap.
-lib/isolate/large_byte_data_leak_test: Skip # [resource-limit] Allocates buffers exceeding CTR's 128 MiB RAM budget.
-lib/isolate/oom_error_test: Skip # [resource-limit] Intentionally triggers OOM beyond CTR's memory budget.
+# ---- CTR resource caps ----
+# Only the depth-10 workloads retain 2 * 4^10 - 1 nodes per tree. Keep the depth-9 async and sync* variants enabled.
+vm/dart/gc/chunked_binary_trees_test/*: Skip # [resource-limit] Azahar AOT ran out of memory in buildTopDown. The 2,097,151 live nodes alone require about 32 MiB.
+vm/dart/gc/chunked_binary_trees_array_test/*: Skip # [resource-limit] Azahar AOT ran out of memory in buildTopDown. The 2,097,151 live three-element lists require about 48 MiB.
+vm/dart/gc/chunked_binary_trees_isolates_test/*: Skip # [resource-limit] Two workers each run the depth-10 node test. Even one tree exceeds the capped heap.
+vm/dart/gc/chunked_binary_trees_array_isolates_test/*: Skip # [resource-limit] Two workers each run the depth-10 array test. Even one tree exceeds the capped heap.
+corelib/finalizer_test: Skip # [resource-limit] produceGarbage requests a single 25 MiB list. Azahar AOT reported OutOfMemoryError at that allocation with a 24 MiB old-gen cap.
+corelib/weak_reference_test: Skip # [resource-limit] Reuses finalizer_test's 25 MiB list. Azahar AOT raised OutOfMemoryError in produceGarbage.
+language/closure/cycles_test: Skip # [resource-limit] Y allocates 10,485,760 references in one list. Its 40 MiB payload exceeds the 24 MiB old generation. Azahar AOT raised OutOfMemoryError in Y.
+standalone/io/regress_50206_test: Skip # [resource-limit] Holds 8,192 arrays of 8,192 bytes before writing. Azahar AOT exhausted the 24 MiB old generation while building the 64 MiB input.
+corelib/regexp/unicode-regexp-unanchored-advance_test: Skip # [resource-limit] Concatenating a 10 million byte string with a two-byte character needs over 28 MiB live at once. Azahar AOT exhausted the capped heap before entering the regex engine.
+lib/async/slow_consumer*_test: Skip # [resource-limit] These variants require a 64 MiB old generation. The CTR launcher caps it at 24 MiB for catchable exhaustion and recovery.
+@vm-option/--old-gen-heap-size=32: Skip # [resource-limit] Requires a 32 MiB old generation, above the verified 24 MiB cap.
+@vm-option/--old-gen-heap-size=50: Skip # [resource-limit] Requires a 50 MiB old generation, above the verified 24 MiB cap.
+@vm-option/--old-gen-heap-size=100: Skip # [resource-limit] Requires a 100 MiB old generation, above the verified 24 MiB cap.
+@vm-option/--old-gen-heap-size=150: Skip # [resource-limit] Requires a 150 MiB old generation, above the verified 24 MiB cap.
+@vm-option/--old-gen-heap-size=512: Skip # [resource-limit] Requires a 512 MiB old generation, above the verified 24 MiB cap.
+
+[ $mode == aot ]
+vm/dart/use_resolve_dwarf_paths_flag_test: Skip # [out-of-scope] Checks host compiler source paths on disk via TEST_COMPILATION_DIR. CTR exposes an empty environment and only the SD card and RomFS. DWARF stack decoding runs separately.
+
+[ $mode == jit ]
+@vm-option/--always-generate-trampolines-for-testing: Skip # [out-of-scope] This option exercises the AOT precompiler's branch trampolines. Run its AOT variant.
 
 # ---- Azahar-only emulator limits (run on physical Luma3DS consoles) ----
 [ $environment == azahar ]
 ffi/*callback*: Skip # [azahar-limitation] FFI callback trampolines require Luma3DS executable memory SVCs.
 ffi/*dynamic_library*: Skip # [azahar-limitation] Runtime .so loading via DynamicLibrary.open requires Luma3DS executable memory SVCs.
 
-# ---- Host-fixture FFI tests excluded on both Azahar and hardware (last-match-wins) ----
+# Match the SDK's SharedObjects directive across suites. Pure Dart FFI tests
+# and those using the runtime's own exported symbols still execute.
 [ $environment == azahar || $environment == hardware ]
-ffi/vmspecific_*: Skip # [out-of-scope] Upstream VM test fixtures require host-built ffi_test_functions shared library.
+@vm-option/--experimental-shared-data: Skip # [out-of-scope] EnableExperimentSharedData in runtime/vm/flags.cc aborts on the pinned beta SDK. Only main and dev builds accept this experiment.
+@shared-object/ffi_test_functions: Skip # [out-of-scope] SDK test library uses host threads and the SDK's dylib_utils.dart has no CTR loader path. Target ABI, callbacks and dynamic loading have separate device fixtures.
+ffi/vmspecific_enable_ffi_test: Skip # [unsupported-by-design] Invokes the standalone Dart executable as a subprocess.
+ffi/native_assets/asset_executable_test: Skip # [unsupported-by-design] Starts JIT and AOT subprocesses to test executable asset IDs. Horizon cannot spawn either process.
+ffi/native_assets/asset_process_test: Skip # [unsupported-by-design] Compiles and starts JIT, AppJIT and AOT subprocesses to test process asset IDs. Horizon cannot launch these programs.
+ffi/native_assets/asset_system_test: Skip # [unsupported-by-design] Starts a second Dart process with a system library mapping. Horizon cannot spawn it.
+ffi/vmspecific_highmem_32bit_test: Skip # [unsupported-by-design] Requires POSIX mmap and munmap at fixed high addresses.
+corelib/bitops_unsigned_js_test: Skip # [out-of-scope] Requires the JavaScript number model instead of native VM integers.
+@vm-option/--use-sse41: Skip # [out-of-scope] SSE4.1 code generation only applies to x86 targets.
+@vm-option/--no-use-sse41: Skip # [out-of-scope] The x86 SSE4.1 toggle is absent on ARM.
+@vm-option/--enable-vm-service=0: Skip # [out-of-scope] The VM service and debugger belong to the hot reload milestone.
+@vm-option/--sim-buffer-memory: Skip # [out-of-scope] Exercises the SDK's instruction simulator. CTR executes native ARM instructions.
+
+# ---- SDK tooling which needs a standalone host VM or a tracing service ----
+@vm-option/--profiler: Skip # [out-of-scope] Requires VM profiling or timeline recording and service events, outside the Dart milestone.
+lib/developer/timeline_recorders_test/*: Skip # [out-of-scope] Requires VM profiling or timeline recording and service events, outside the Dart milestone.
+vm/dart/stream_timeline_to_test/*: Skip # [out-of-scope] Requires VM profiling or timeline recording and service events, outside the Dart milestone.
+vm/dart/in_memory_elf_test: Skip # [out-of-scope] Tests the standalone VM ELF snapshot loader. CTR embeds linked snapshot instructions in the app.
+vm/dart/split_aot_kernel_generation_test: Skip # [unsupported-by-design] Starts gen_kernel, gen_snapshot and dartaotruntime subprocesses.
+vm/dart/split_aot_kernel_generation2_test: Skip # [unsupported-by-design] Starts gen_kernel, gen_snapshot and dartaotruntime subprocesses.
+vm/dart/unrecognized_flag_leak_test: Skip # [out-of-scope] Tests the standalone SDK command line parser with deliberately invalid options. The embedded VM accepts validated options only.
+vm/dart/write_traces_to_invalid_file_test/*: Skip # [out-of-scope] Exercises failures writing compiler and profiler traces from standalone SDK tools.
+
+# ---- SDK fixture libraries and ABI assumptions ----
+co19/LibTest/ffi/DynamicLibrary/DynamicLibrary.open_A01_t01: Skip # [out-of-scope] The co19 ffi_utils.dart helper rejects CTR before opening its host test library. See ffi_interop for the target ABI.
+co19/LibTest/ffi/DynamicLibrary/DynamicLibrary.open_A03_t01: Skip # [out-of-scope] The co19 ffi_utils.dart helper rejects CTR before opening its host test library. See ffi_interop for the target ABI.
+co19/LibTest/ffi/DynamicLibrary/DynamicLibrary.operator_equal_A01_t01: Skip # [out-of-scope] The co19 ffi_utils.dart helper rejects CTR before opening its host test library. See ffi_interop for the target ABI.
+co19/LibTest/ffi/DynamicLibrary/handle_A01_t02: Skip # [out-of-scope] The co19 ffi_utils.dart helper rejects CTR before opening its host test library. See ffi_interop for the target ABI.
+co19/LibTest/ffi/DynamicLibrary/lookup_A01_t01: Skip # [out-of-scope] The co19 ffi_utils.dart helper rejects CTR before opening its host test library. See ffi_interop for the target ABI.
+co19/LibTest/ffi/Struct/Struct_A03_t01: Skip # [out-of-scope] The co19 ffi_utils.dart helper rejects CTR before opening its host test library. See ffi_interop for the target ABI.
+co19/LibTest/ffi/Struct/Struct_A04_t01: Skip # [out-of-scope] The co19 ffi_utils.dart helper rejects CTR before opening its host test library. See ffi_interop for the target ABI.
+co19/LibTest/ffi/Struct/Struct_A04_t02: Skip # [out-of-scope] The co19 ffi_utils.dart helper rejects CTR before opening its host test library. See ffi_interop for the target ABI.
+co19/LibTest/ffi/Char/Char_A01_t01: Skip # [out-of-scope] Assumes signed char. devkitARM and the Dart ffi_interop fixture both read -42 as 214.
+co19/LibTest/ffi/WChar/WChar_A01_t01: Skip # [out-of-scope] Offers only signed or 16-bit wchar_t. The CTR C and Dart fixture reads 4294967254 on this unsigned 32-bit ABI.
+co19/LibTest/ffi/UintPtr/UintPtr_A01_t02: Skip # [out-of-scope] Expects 2147483648 to read back as negative on a 32-bit unsigned pointer. The C and Dart fixture verifies the unsigned value.
+
+# ---- The network service supports IPv4 sockets only ----
+co19/LibTest/io/RawDatagramSocket/address_A01_t01: Skip # [unsupported-by-design] Requires a successful IPv6 datagram bind. soc:U exposes only IPv4 sockets.
+co19/LibTest/io/RawDatagramSocket/broadcastEnable_A01_t01: Skip # [unsupported-by-design] Requires a successful IPv6 datagram bind. soc:U exposes only IPv4 sockets.
+co19/LibTest/io/RawDatagramSocket/multicastHops_A01_t01: Skip # [unsupported-by-design] Requires a successful IPv6 datagram bind. soc:U exposes only IPv4 sockets.
+co19/LibTest/io/RawDatagramSocket/multicastHops_A01_t02: Skip # [unsupported-by-design] Requires a successful IPv6 datagram bind. soc:U exposes only IPv4 sockets.
+co19/LibTest/io/RawDatagramSocket/port_A01_t01: Skip # [unsupported-by-design] Requires a successful IPv6 datagram bind. soc:U exposes only IPv4 sockets.
+co19/LibTest/io/RawDatagramSocket/readEventsEnable_A01_t01: Skip # [unsupported-by-design] Requires a successful IPv6 datagram bind. soc:U exposes only IPv4 sockets.
+co19/LibTest/io/RawDatagramSocket/writeEventsEnable_A01_t01: Skip # [unsupported-by-design] Requires a successful IPv6 datagram bind. soc:U exposes only IPv4 sockets.
+co19/LibTest/io/RawDatagramSocket/bind_A03_t08: Skip # [unsupported-by-design] Requires SO_REUSEPORT independently of SO_REUSEADDR. libctru has no such socket option.
+
+# ---- SD storage. Constructor, path and missing-link cases still run. ----
+co19/LibTest/io/Directory/createSync_A04_t02: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Directory/createSync_A04_t03: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Directory/createSync_A04_t04: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Directory/create_A04_t02: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Directory/create_A04_t03: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Directory/create_A04_t04: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Directory/deleteSync_A02_t03: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Directory/deleteSync_A02_t06: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Directory/delete_A02_t03: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Directory/delete_A02_t05: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Directory/existsSync_A02_t02: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Directory/exists_A02_t02: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Directory/renameSync_A02_t03: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Directory/renameSync_A04_t*: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Directory/rename_A02_t03: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Directory/rename_A04_t*: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Directory/resolveSymbolicLinksSync_A01_t01: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Directory/resolveSymbolicLinks_A01_t01: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Directory/statSync_A01_t05: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Directory/stat_A01_t05: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/File/createSync_A03_t03: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/File/createSync_A03_t04: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/File/createSync_A03_t06: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/File/createSync_A04_t02: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/File/create_A03_t03: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/File/create_A03_t04: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/File/create_A03_t06: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/File/create_A04_t02: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/File/deleteSync_A02_t03: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/File/deleteSync_A02_t04: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/File/delete_A02_t03: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/File/delete_A02_t05: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/File/existsSync_A02_t02: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/File/exists_A02_t02: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/File/renameSync_A04_t*: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/File/rename_A04_t*: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/File/resolveSymbolicLinksSync_A01_t01: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/File/resolveSymbolicLinks_A01_t01: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/File/statSync_A01_t05: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/File/stat_A01_t05: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/FileSystemEntity/identicalSync_A01_t07: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/FileSystemEntity/identicalSync_A01_t08: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/FileSystemEntity/identicalSync_A01_t09: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/FileSystemEntity/identicalSync_A02_t03: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/FileSystemEntity/identical_A01_t07: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/FileSystemEntity/identical_A01_t08: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/FileSystemEntity/identical_A01_t09: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/FileSystemEntity/isDirectorySync_A01_t03: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/FileSystemEntity/isDirectory_A01_t03: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/FileSystemEntity/isFileSync_A01_t03: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/FileSystemEntity/isFile_A01_t03: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/FileSystemEntity/isLinkSync_A01_t01: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/FileSystemEntity/isLink_A01_t03: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/FileSystemEntity/typeSync_A03_t*: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/FileSystemEntity/type_A03_t*: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/Link_A03_t*: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/absolute_A01_t01: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/createSync_A01_t*: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/createSync_A02_t02: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/createSync_A02_t03: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/createSync_A03_t01: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/createSync_A03_t02: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/createSync_A03_t03: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/createSync_A03_t04: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/createSync_A03_t05: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/createSync_A03_t06: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/createSync_A03_t08: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/createSync_A03_t10: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/createSync_A03_t12: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/createSync_A03_t14: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/createSync_A03_t16: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/createSync_A03_t18: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/createSync_A04_t*: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/createSync_A06_t*: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/create_A01_t*: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/create_A02_t02: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/create_A02_t03: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/create_A03_t01: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/create_A03_t02: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/create_A03_t03: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/create_A03_t04: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/create_A03_t05: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/create_A03_t06: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/create_A03_t07: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/create_A03_t08: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/create_A03_t15: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/create_A03_t16: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/create_A03_t17: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/create_A04_t*: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/create_A06_t*: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/deleteSync_A01_t01: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/deleteSync_A02_t01: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/deleteSync_A03_t01: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/deleteSync_A04_t01: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/delete_A01_t01: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/delete_A02_t01: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/delete_A03_t01: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/delete_A04_t01: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/existsSync_A01_t01: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/exists_A01_t01: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/parent_A01_t02: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/renameSync_A*: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/rename_A*: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/resolveSymbolicLinksSync_A*: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/resolveSymbolicLinks_A*: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/statSync_A01_t02: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/stat_A01_t02: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/targetSync_A01_t*: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/target_A01_t*: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/updateSync_A01_t*: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/updateSync_A02_t02: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/update_A01_t*: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/update_A02_t02: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/Link/watch_A01_t01: Skip # [unsupported-by-design] Sets up a real symbolic link on FAT, which cannot store links.
+co19/LibTest/io/RandomAccessFile/lockSync_A*: Skip # [unsupported-by-design] Checks file locks by launching another process. Horizon cannot spawn that process.
+co19/LibTest/io/RandomAccessFile/lock_A01_t02: Skip # [unsupported-by-design] Checks file locks by launching another process. Horizon cannot spawn that process.
+co19/LibTest/io/RandomAccessFile/lock_A01_t03: Skip # [unsupported-by-design] Checks file locks by launching another process. Horizon cannot spawn that process.
+co19/LibTest/io/RandomAccessFile/lock_A01_t04: Skip # [unsupported-by-design] Checks file locks by launching another process. Horizon cannot spawn that process.
+co19/LibTest/io/RandomAccessFile/lock_A02_t*: Skip # [unsupported-by-design] Checks file locks by launching another process. Horizon cannot spawn that process.
+co19/LibTest/io/RandomAccessFile/lock_A03_t*: Skip # [unsupported-by-design] Checks file locks by launching another process. Horizon cannot spawn that process.
+co19/LibTest/io/RandomAccessFile/lock_A04_t*: Skip # [unsupported-by-design] Checks file locks by launching another process. Horizon cannot spawn that process.
+co19/LibTest/io/RandomAccessFile/lock_A05_t01: Skip # [unsupported-by-design] Checks file locks by launching another process. Horizon cannot spawn that process.
+co19/LibTest/io/RandomAccessFile/unlockSync_A*: Skip # [unsupported-by-design] Checks file locks by launching another process. Horizon cannot spawn that process.
+co19/LibTest/io/RandomAccessFile/unlock_A01_t02: Skip # [unsupported-by-design] Checks file locks by launching another process. Horizon cannot spawn that process.
+co19/LibTest/io/RandomAccessFile/unlock_A01_t03: Skip # [unsupported-by-design] Checks file locks by launching another process. Horizon cannot spawn that process.
+co19/LibTest/io/RandomAccessFile/unlock_A01_t04: Skip # [unsupported-by-design] Checks file locks by launching another process. Horizon cannot spawn that process.
+co19/LibTest/io/RandomAccessFile/unlock_A02_t01: Skip # [unsupported-by-design] Checks file locks by launching another process. Horizon cannot spawn that process.
+co19/LibTest/io/Directory/watch_A*: Skip # [unsupported-by-design] Requires operating system file change notifications. CTR has no watcher service.
+co19/LibTest/io/FileSystemEntity/isWatchSupported_A01_t01: Skip # [unsupported-by-design] Requires operating system file change notifications. CTR has no watcher service.
+co19/LibTest/io/FileSystemCreateEvent/*: Skip # [unsupported-by-design] Requires operating system file change notifications. CTR has no watcher service.
+co19/LibTest/io/FileSystemModifyEvent/*: Skip # [unsupported-by-design] Requires operating system file change notifications. CTR has no watcher service.
+co19/LibTest/io/FileSystemMoveEvent/*: Skip # [unsupported-by-design] Requires operating system file change notifications. CTR has no watcher service.
+co19/LibTest/io/FileSystemDeleteEvent/*: Skip # [unsupported-by-design] Requires operating system file change notifications. CTR has no watcher service.
+co19/LibTest/io/File/setLastAccessedSync_A01_t01: Skip # [unsupported-by-design] Requires writable file timestamps. The SD file service returns ENOSYS for utimes.
+co19/LibTest/io/File/setLastAccessed_A01_t01: Skip # [unsupported-by-design] Requires writable file timestamps. The SD file service returns ENOSYS for utimes.
+co19/LibTest/io/File/setLastModifiedSync_A01_t01: Skip # [unsupported-by-design] Requires writable file timestamps. The SD file service returns ENOSYS for utimes.
+co19/LibTest/io/File/setLastModified_A01_t01: Skip # [unsupported-by-design] Requires writable file timestamps. The SD file service returns ENOSYS for utimes.
+
+[ $environment == azahar ]
+co19/LibTest/io/FileStat/changed_A01_t01: Skip # [azahar-limitation] Azahar returned 2000-01-01 before and after four writes spaced 1.2 seconds apart. Keep this case active on hardware.
+co19/LibTest/io/FileStat/modified_A01_t01: Skip # [azahar-limitation] Azahar returned 2000-01-01 before and after four writes spaced 1.2 seconds apart. Keep this case active on hardware.
+
+# These cases exercise process-backed test drivers, terminal control and IPv6.
+[ $environment == azahar || $environment == hardware ]
+co19/LibTest/io/Process/exitCode_A*: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Process/killPid_A*: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Process/kill_A*: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Process/pid_A01_t01: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Process/runSync_A*: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Process/run_A*: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Process/start_A01_t01: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Process/start_A01_t02: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Process/start_A02_t*: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Process/start_A03_t*: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Process/start_A04_t01: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Process/start_A05_t01: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Process/start_A06_t01: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Process/stderr_A01_t01: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Process/stdin_A01_t01: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Process/stdout_A01_t01: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/ProcessResult/ProcessResult_A01_t02: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/ProcessResult/ProcessResult_A01_t03: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/ProcessResult/exitCode_A*: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/ProcessResult/pid_A01_t01: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/ProcessResult/stderr_A*: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/ProcessResult/stdout_A*: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/ProcessSignal/watch_A*: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdin/any_A*: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdin/echoMode_A01_t02: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdin/first_A01_t01: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdin/first_A02_t*: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdin/first_A03_t*: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdin/first_A04_t01: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdin/isEmpty_A01_t*: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdin/isEmpty_A02_t01: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdin/isEmpty_A03_t01: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdin/last_A02_t01: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdin/last_A03_t01: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdin/length_A02_t*: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdin/lineMode_A01_t02: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdin/readByteSync_A*: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdin/readLineSync_A*: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdin/supportsAnsiEscapes_A02_t02: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdout/Stdout_A01_t01: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdout/addError_A01_t*: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdout/addError_A02_t02: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdout/addError_A03_t01: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdout/addStream_A01_t01: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdout/add_A01_t*: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdout/add_A02_t*: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdout/add_A04_t01: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdout/nonBlocking_A01_t01: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdout/supportsAnsiEscapes_A02_t02: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdout/writeAll_A*: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdout/writeCharCode_A01_t01: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdout/writeCharCode_A01_t03: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdout/write_A01_t01: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdout/write_A01_t02: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdout/write_A01_t03: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdout/write_A01_t04: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdout/write_A01_t05: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdout/write_A01_t07: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdout/write_A02_t01: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/Stdout/writeln_A*: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/exit/exit_A01_t01: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/exit/exit_A02_t01: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/exit/exit_A03_t*: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/exitCode/exitCode_A01_t01: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/exitCode/exitCode_A02_t01: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/exitCode/exitCode_A03_t02: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/pid/pid_A01_t01: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/stderr/stderr_A01_t01: Skip # [unsupported-by-design] The test or its driver starts a child process. CTR throws ProcessException.
+co19/LibTest/io/HttpServer/bind_A02_t03: Skip # [unsupported-by-design] Requires an IPv6 listener. The console socket service provides only IPv4.
+co19/LibTest/io/HttpServer/bind_A03_t*: Skip # [unsupported-by-design] Requires an IPv6 listener. The console socket service provides only IPv4.
+co19/LibTest/io/RawSecureServerSocket/address_A01_t01: Skip # [unsupported-by-design] Requires an IPv6 listener. The console socket service provides only IPv4.
+co19/LibTest/io/RawSecureServerSocket/close_A01_t01: Skip # [unsupported-by-design] Requires an IPv6 listener. The console socket service provides only IPv4.
+co19/LibTest/io/RawSecureServerSocket/first_A*: Skip # [unsupported-by-design] Requires an IPv6 listener. The console socket service provides only IPv4.
+co19/LibTest/io/RawSecureServerSocket/isBroadcast_A01_t01: Skip # [unsupported-by-design] Requires an IPv6 listener. The console socket service provides only IPv4.
+co19/LibTest/io/RawSecureServerSocket/isEmpty_A*: Skip # [unsupported-by-design] Requires an IPv6 listener. The console socket service provides only IPv4.
+co19/LibTest/io/RawSecureServerSocket/last_A*: Skip # [unsupported-by-design] Requires an IPv6 listener. The console socket service provides only IPv4.
+co19/LibTest/io/RawSecureServerSocket/length_A*: Skip # [unsupported-by-design] Requires an IPv6 listener. The console socket service provides only IPv4.
+co19/LibTest/io/RawSecureServerSocket/port_A01_t01: Skip # [unsupported-by-design] Requires an IPv6 listener. The console socket service provides only IPv4.
+co19/LibTest/io/RawSecureServerSocket/requestClientCertificate_A*: Skip # [unsupported-by-design] Requires an IPv6 listener. The console socket service provides only IPv4.
+co19/LibTest/io/RawSecureServerSocket/requireClientCertificate_A*: Skip # [unsupported-by-design] Requires an IPv6 listener. The console socket service provides only IPv4.
+co19/LibTest/io/RawSecureServerSocket/single_A*: Skip # [unsupported-by-design] Requires an IPv6 listener. The console socket service provides only IPv4.
+co19/LibTest/io/RawSecureServerSocket/supportedProtocols_A*: Skip # [unsupported-by-design] Requires an IPv6 listener. The console socket service provides only IPv4.
+co19/LibTest/io/Stdin/echoMode_A01_t01: Skip # [unsupported-by-design] Standard input is a stream or the software keyboard. Terminal modes throw StdinException.
+co19/LibTest/io/Stdin/lineMode_A01_t01: Skip # [unsupported-by-design] Standard input is a stream or the software keyboard. Terminal modes throw StdinException.
+
+standalone/io/create_recursive_test: Skip # [unsupported-by-design] The test creates a symbolic link. The SD file system rejects this with FileSystemException.
+standalone/io/directory_test: Skip # [unsupported-by-design] The test creates a symbolic link. The SD file system rejects this with FileSystemException.
+standalone/io/file_stat_test: Skip # [unsupported-by-design] The test creates a symbolic link. The SD file system rejects this with FileSystemException.
+standalone/io/file_system_async_links_test: Skip # [unsupported-by-design] The test creates a symbolic link. The SD file system rejects this with FileSystemException.
+standalone/io/file_system_delete_test: Skip # [unsupported-by-design] The test creates a symbolic link. The SD file system rejects this with FileSystemException.
+standalone/io/file_system_exists_test: Skip # [unsupported-by-design] The test creates a symbolic link. The SD file system rejects this with FileSystemException.
+standalone/io/file_system_links_test: Skip # [unsupported-by-design] The test creates a symbolic link. The SD file system rejects this with FileSystemException.
+standalone/io/file_test: Skip # [unsupported-by-design] The test creates a symbolic link. The SD file system rejects this with FileSystemException.
+standalone/io/file_long_path_test: Skip # [unsupported-by-design] Writes a modification timestamp. The SD file service rejects utimes.
+standalone/io/http_big_header_test: Skip # [resource-limit] The 10 MB response header exhausted the capped heap in _CopyingBytesBuilder._grow on Azahar AOT.
+
+# Native library boundaries in the pinned co19 and SDK tests.
+co19/LanguageFeatures/Augmentations/js_interop/augmenting_class_like_declarations_A*: Skip # [out-of-scope] Imports dart:js_interop. The test needs the JavaScript backend.
+co19/LanguageFeatures/Augmentations/js_interop/augmenting_constructors_A*: Skip # [out-of-scope] Imports dart:js_interop. The test needs the JavaScript backend.
+co19/LanguageFeatures/Augmentations/js_interop/augmenting_functions_A*: Skip # [out-of-scope] Imports dart:js_interop. The test needs the JavaScript backend.
+co19/LanguageFeatures/Augmentations/js_interop/augmenting_variables_getters_setters_A*: Skip # [out-of-scope] Imports dart:js_interop. The test needs the JavaScript backend.
+co19/LanguageFeatures/Augmentations/js_interop/extensions_A*: Skip # [out-of-scope] Imports dart:js_interop. The test needs the JavaScript backend.
+co19/LanguageFeatures/Augmentations/metadata_A*: Skip # [unsupported-by-design] Uses dart:mirrors for reflection. Neither CTR mode supplies it.
+
+[ $mode == jit ]
+co19/Language/Classes/Instance_Methods/Operators/unary_minus_t01: Skip # [unsupported-by-design] Uses dart:mirrors. CTR JIT does not ship reflection.
+co19/Language/Expressions/Constants/Constant_Contexts/constant_context_A02_t01: Skip # [unsupported-by-design] Uses dart:mirrors. CTR JIT does not ship reflection.
+co19/LanguageFeatures/Constructor-tear-offs/unnamed_constructor_A06_t01: Skip # [unsupported-by-design] Uses dart:mirrors. CTR JIT does not ship reflection.
+co19/LibTest/mirrors/before_class_t01: Skip # [unsupported-by-design] Uses dart:mirrors. CTR JIT does not ship reflection.
+co19/LibTest/mirrors/before_ctor_t*: Skip # [unsupported-by-design] Uses dart:mirrors. CTR JIT does not ship reflection.
+co19/LibTest/mirrors/before_export_t01: Skip # [unsupported-by-design] Uses dart:mirrors. CTR JIT does not ship reflection.
+co19/LibTest/mirrors/before_factory_t01: Skip # [unsupported-by-design] Uses dart:mirrors. CTR JIT does not ship reflection.
+co19/LibTest/mirrors/before_function_t*: Skip # [unsupported-by-design] Uses dart:mirrors. CTR JIT does not ship reflection.
+co19/LibTest/mirrors/before_import_t01: Skip # [unsupported-by-design] Uses dart:mirrors. CTR JIT does not ship reflection.
+co19/LibTest/mirrors/before_library_t01: Skip # [unsupported-by-design] Uses dart:mirrors. CTR JIT does not ship reflection.
+co19/LibTest/mirrors/before_param_t*: Skip # [unsupported-by-design] Uses dart:mirrors. CTR JIT does not ship reflection.
+co19/LibTest/mirrors/before_t*: Skip # [unsupported-by-design] Uses dart:mirrors. CTR JIT does not ship reflection.
+co19/LibTest/mirrors/before_variable_t*: Skip # [unsupported-by-design] Uses dart:mirrors. CTR JIT does not ship reflection.
+co19/LibTest/mirrors/syntax_t10: Skip # [unsupported-by-design] Uses dart:mirrors. CTR JIT does not ship reflection.
+lib/isolate/illegal_msg_mirror_test: Skip # [unsupported-by-design] Uses dart:mirrors. CTR JIT does not ship reflection.
+standalone/io/http_redirect_test: Skip # [unsupported-by-design] Uses dart:mirrors. CTR JIT does not ship reflection.
+standalone/io/issue_46436_test: Skip # [unsupported-by-design] Uses dart:mirrors. CTR JIT does not ship reflection.
+vm/dart/await_type_check_with_dynamic_loading_test: Skip # [unsupported-by-design] Uses dart:mirrors. CTR JIT does not ship reflection.
+vm/dart/redirection_type_shuffling_test/none: Skip # [unsupported-by-design] Uses dart:mirrors. CTR JIT does not ship reflection.
+
+# These drivers need working subprocesses. Negative process tests and
+# variants that never reach the subprocess on CTR stay in the run.
+[ $environment == azahar || $environment == hardware ]
+co19/Language/Libraries_and_Scripts/Scripts/top_level_main_t01: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+co19/Language/Libraries_and_Scripts/Scripts/top_level_main_t06: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+ffi/abi_specific_int_incomplete_aot_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+lib/isolate/remove_error_listener_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/raw_socket_cross_process_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/regress_50904_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/regress_54516_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/regress_flutter_57125_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/snapshot_fail_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/socket_cross_process_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/socket_hang_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+vm/dart/date_pre1970_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+vm/dart/exported_symbols_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+vm/dart/gc/out_of_memory_unhandled_exception_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+vm/dart/gc/scavenger_abort_2_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+vm/dart/gc/scavenger_abort_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+vm/dart/heap_snapshot_on_oom_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+vm/dart/hello_fuchsia_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+vm/dart/isolate_exit_sandwich_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+vm/dart/isolates/many_isolates_blocked_at_process_run_sync_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+vm/dart/isolates/shared_primitives_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+vm/dart/isolates/shared_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+vm/dart/sdk_hash_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+vm/dart/symbolized_crash_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+vm/dart/symbolized_dart_crash_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+
+[ $environment == hardware ]
+ffi/function_callbacks_leaf_test: Skip # [unsupported-by-design] This FFI test relaunches the VM and inspects the child exit status. The hardware ABI fixture exercises callbacks in-process.
+
+[ $mode == aot ]
+vm/dart/gen_snapshot_include_resolved_urls_test: Skip # [unsupported-by-design] Invokes gen_kernel and gen_snapshot as child processes in AOT mode.
+
+[ $mode == jit ]
+language/unsorted/disassemble_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+lib/isolate/no_package_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/addlatexhash_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/dart_std_io_pipe_test/0*/*: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/file_blocking_lock_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/file_lock_test/0*: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/file_lock_test/10: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/file_read_special_device_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/http_client_stays_alive_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/http_server_close_response_after_error_test/*: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/https_unauthorized_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/platform_resolved_executable_test/00: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/platform_resolved_executable_test/01: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/platform_resolved_executable_test/02: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/platform_resolved_executable_test/03: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/platform_resolved_executable_test/04: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/platform_resolved_executable_test/05: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/print_sync_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/print_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/process_stderr_test/*: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/process_stdin_transform_unsubscribe_test/*: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/process_stdout_test/*: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/regress_7191_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/regress_7679_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/secure_unauthorized_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/socket_sigpipe_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/stdin_sync_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/stdio_implicit_close_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/stdio_nonblocking_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+standalone/io/stdout_stderr_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+vm/dart/b162922506_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+vm/dart/isolates/regress_54528_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.
+vm/dart/isolates/shared_fail_without_flag_test: Skip # [unsupported-by-design] Requires a child executable or shell. CTR rejects Process.start and Process.run with ProcessException.

@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:args/args.dart';
@@ -22,9 +21,33 @@ Future<void> main(List<String> arguments) async {
     ..addMultiOption(
       'suite',
       defaultsTo: const ['lib/math'],
-      help: 'Test suite(s) under <dart-sdk>/tests/ to run (repeatable).',
+      help:
+          'Suite path or exact pinned runtime ID with --inventory (repeatable).',
     )
     ..addOption('status-file', help: 'Path to ctr.status expectations file.')
+    ..addOption(
+      'inventory',
+      help: 'Pinned per-mode SDK inventory for release qualification.',
+    )
+    ..addFlag(
+      'report-only',
+      negatable: false,
+      help:
+          'Account for every selected ID without launching a device. '
+          'Only complete matching batches from --resume-from are credited. '
+          'Pending cases produce a nonzero exit.',
+    )
+    ..addOption(
+      'progress',
+      help: 'Append completed batches to this diagnostic JSONL file.',
+    )
+    ..addOption(
+      'resume-from',
+      help:
+          'Reuse whole batches for this --inventory and --ctr-sdk. '
+          'Disjoint shard logs can be concatenated. --report-only retains '
+          'completed failures. A live run retries them.',
+    )
     ..addOption(
       'public-api-inventory',
       help:
@@ -66,6 +89,12 @@ Future<void> main(List<String> arguments) async {
       'ip',
       help: 'Hardware CTR IPv4 address (passed to dartbrew as -d <ip>).',
     )
+    ..addFlag(
+      'link',
+      negatable: false,
+      help: 'Use paired dartbrew-link on hardware.',
+    )
+    ..addOption('host-port', help: 'Port for CTR runtime output on this host.')
     ..addOption(
       'shard',
       defaultsTo: '1/1',
@@ -130,6 +159,7 @@ Future<void> main(List<String> arguments) async {
     options.option('environment')!,
   );
   final deviceIp = options.option('ip');
+  final port = options.option('host-port');
   final dartbrewBin = options.option('dartbrew-bin');
   final dartbrewScript = options.option('dartbrew-script');
 
@@ -139,7 +169,8 @@ Future<void> main(List<String> arguments) async {
     exitCode = 64;
     return;
   }
-  if (environment != ConformanceEnvironment.host &&
+  if (!options.flag('report-only') &&
+      environment != ConformanceEnvironment.host &&
       (dartbrewBin == null || dartbrewBin.isEmpty) &&
       (dartbrewScript == null || dartbrewScript.isEmpty)) {
     stderr.writeln(
@@ -176,6 +207,17 @@ Future<void> main(List<String> arguments) async {
   final perTestSeconds = int.tryParse(options.option('per-test-timeout')!);
   final batchSeconds = int.tryParse(options.option('batch-timeout')!);
   final buildSeconds = int.tryParse(options.option('build-timeout')!);
+  final int? hostPort;
+  if (port == null) {
+    hostPort = null;
+  } else {
+    hostPort = int.tryParse(port);
+    if (hostPort == null || hostPort < 1 || hostPort > 65535) {
+      stderr.writeln('Invalid --host-port "$port" (expected 1..65535).');
+      exitCode = 64;
+      return;
+    }
+  }
 
   if (shardIndex == null ||
       shardCount == null ||
@@ -285,11 +327,21 @@ Future<void> main(List<String> arguments) async {
     mode: mode,
     environment: environment,
     statusFilePath: options.option('status-file'),
+    inventoryPath: options.option('inventory'),
+    reportOnly: options.flag('report-only'),
+    progressFile: options.option('progress') == null
+        ? null
+        : File(options.option('progress')!),
+    resumeFrom: options.option('resume-from') == null
+        ? null
+        : File(options.option('resume-from')!),
     ctrSdkPath: options.option('ctr-sdk'),
     dartbrewExecutable: dartbrewBin,
     dartbrewScript: dartbrewScript,
     azaharPath: options.option('azahar'),
     deviceIp: deviceIp,
+    paired: options.flag('link'),
+    hostPort: hostPort,
     shardIndex: shardIndex,
     shardCount: shardCount,
     batchSize: batchSize,
@@ -315,14 +367,9 @@ Future<void> main(List<String> arguments) async {
     return;
   }
 
-  final encoded =
-      '${const JsonEncoder.withIndent('  ').convert(report.toJson())}\n';
-
   final outputPath = options.option('output');
   if (outputPath != null && outputPath.isNotEmpty) {
-    final outputFile = File(outputPath);
-    await outputFile.parent.create(recursive: true);
-    await outputFile.writeAsString(encoded);
+    await writeConformanceReport(File(outputPath), report.toJson());
   }
 
   stdout.writeln(
@@ -330,6 +377,7 @@ Future<void> main(List<String> arguments) async {
     'shard ${report.shardIndex}/${report.shardCount}): '
     'discovered=${report.discoveredCount} runnable=${report.runnableCount} '
     'executed=${report.executedCount} passed=${report.passedCount} '
+    'pending=${report.pendingCount} '
     'expected_fail=${report.expectedFailureCount} '
     'unexpected_fail=${report.unexpectedFailureCount} '
     'skipped=${report.skippedCount} stale_rules=${report.staleRules.length}',
@@ -339,7 +387,7 @@ Future<void> main(List<String> arguments) async {
   if (!report.succeeded) {
     failed = true;
     for (final outcome in report.outcomes) {
-      if (!outcome.matched) {
+      if (!outcome.matched && outcome.actual != ActualOutcome.pending) {
         stderr.writeln(
           'UNEXPECTED ${outcome.actual.wireName}: ${outcome.id}'
           '${outcome.error != null ? ' — ${outcome.error!.split('\n').first}' : ''}',
