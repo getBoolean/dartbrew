@@ -140,7 +140,7 @@
         {
           "member": "Isolate.spawnUri",
           "failure_mode": "call-time",
-          "behavior": "Throws IsolateSpawnException (CTR ships linked images without runtime source/URI isolate groups)."
+          "behavior": "AOT rejects new groups with IsolateSpawnException. The JIT embedder accepts self-contained kernel files from local file: URIs. It cannot compile source, resolve packages or download code at runtime. A missing file or invalid kernel raises IsolateSpawnException. Physical JIT kernel loading is pending qualification."
         },
         {
           "member": "Isolate.resolvePackageUri / resolvePackageUriSync",

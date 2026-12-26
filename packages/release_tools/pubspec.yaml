@@ -18,7 +18,12 @@ executables:
   build_runtime:
   build_precompiler:
   build_sdk:
+  check_il:
+  check_libraries:
+  check_negatives:
   check_release:
   check_upstream:
+  compare_kernels:
+  qualify_fixtures:
   run_conformance:
   update_upstream:

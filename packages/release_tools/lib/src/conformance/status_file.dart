@@ -153,15 +153,20 @@ final class StatusFile {
     String testId, {
     required ConformanceMode mode,
     required ConformanceEnvironment environment,
+    Iterable<String> fixtures = const [],
   }) {
-    StatusRule? winner;
-    for (final rule in rules) {
-      if (!_sectionMatches(rule.sectionHeader, mode, environment)) continue;
-      if (globMatches(rule.pattern, testId)) {
-        winner = rule;
+    // Most of the pinned cases have no exception. Avoid parsing conditions
+    // or allocating path segments for unrelated rules on every lookup.
+    final dependencies = fixtures.toSet();
+    for (final rule in rules.reversed) {
+      final matches = rule.pattern.startsWith('@')
+          ? dependencies.contains(rule.pattern)
+          : globMatches(rule.pattern, testId);
+      if (matches && _sectionMatches(rule.sectionHeader, mode, environment)) {
+        return rule;
       }
     }
-    return winner;
+    return null;
   }
 
   /// Returns active rules for [mode] and [environment] that did not match any
@@ -176,7 +181,7 @@ final class StatusFile {
     required ConformanceEnvironment environment,
     List<String> suites = const <String>[],
   }) {
-    final ids = discoveredTestIds.toList(growable: false);
+    final ids = discoveredTestIds.toSet();
     final normalizedSuites = [
       for (final suite in suites) normalizeSuiteName(suite),
     ];
@@ -187,7 +192,10 @@ final class StatusFile {
           !_patternCanMatchSuites(rule.pattern, normalizedSuites)) {
         continue;
       }
-      final anyMatch = ids.any((id) => globMatches(rule.pattern, id));
+      final anyMatch =
+          rule.pattern.contains('*') && !rule.pattern.startsWith('@')
+          ? ids.any((id) => globMatches(rule.pattern, id))
+          : ids.contains(rule.pattern);
       if (!anyMatch) {
         stale.add(rule);
       }
@@ -346,6 +354,11 @@ bool _evaluateTerm(
 /// - `*` matches any sequence of characters except `/`.
 /// - `**` matches any sequence of characters including `/`.
 bool globMatches(String pattern, String value) {
+  final star = pattern.indexOf('*');
+  if (star < 0) return pattern == value;
+  // A final ** may consume zero segments (e.g. foo/** also matches foo).
+  final slash = pattern.lastIndexOf('/', star);
+  if (slash > 0 && !value.startsWith(pattern.substring(0, slash))) return false;
   final patternSegments = pattern.split('/');
   final valueSegments = value.split('/');
   return _matchSegments(patternSegments, valueSegments);

@@ -1,7 +1,16 @@
+/// The spelling must work both as a relative URI and an ordinary SD path.
+bool isFixturePath(String path) => path
+    .split('/')
+    .every((part) => RegExp(r'^[A-Za-z0-9_-][A-Za-z0-9_.-]*$').hasMatch(part));
+
 /// Modes supported by the CTR upstream conformance runner.
 enum ConformanceMode {
   aot,
   jit;
+
+  /// The upstream VM matchers read the architecture from the final segment.
+  String get configurationDefine =>
+      '-Dtest_runner.configuration=vm-$name-ctr-release-arm';
 
   static ConformanceMode parse(String value) => switch (value) {
     'aot' => ConformanceMode.aot,
@@ -51,6 +60,7 @@ enum TestDisposition {
   staticErrorTest('static-error-test'),
   multitest('multitest'),
   unsupportedDirective('unsupported-directive'),
+  upstreamExcluded('upstream-excluded'),
   statusSkipped('status-skipped');
 
   const TestDisposition(this.wireName);
@@ -82,6 +92,7 @@ enum ExpectedOutcome {
 
 /// Actual execution result for one discovered test.
 enum ActualOutcome {
+  pending('pending'),
   pass('pass'),
   fail('fail'),
   compileError('compile-error'),
@@ -92,6 +103,13 @@ enum ActualOutcome {
   const ActualOutcome(this.wireName);
 
   final String wireName;
+
+  static ActualOutcome? tryParse(String value) {
+    for (final outcome in values) {
+      if (outcome.wireName == value) return outcome;
+    }
+    return null;
+  }
 
   /// Whether this actual outcome satisfies [expected].
   bool matches(ExpectedOutcome expected) => switch (expected) {
@@ -144,7 +162,13 @@ final class TestCase {
     this.environments = const <String>[],
     this.requirements = const <String>[],
     this.otherResources = const <String>[],
+    this.resourceData = const <String, String>{},
+    this.dartOptions = const <String>[],
+    this.enableAsserts = true,
+    this.expectsRuntimeError = false,
     this.isMultitest = false,
+    this.requiresOwnApp = false,
+    this.expectsExitZero = false,
     this.isStaticErrorTest = false,
   });
 
@@ -163,7 +187,7 @@ final class TestCase {
   /// Discovery-time disposition (never silently dropped).
   final TestDisposition disposition;
 
-  /// Human-readable reason when [disposition] is not [TestDisposition.runnable].
+  /// Why a case cannot run, or how legacy SDK options are fulfilled.
   final String? dispositionReason;
 
   final List<String> vmOptions;
@@ -171,7 +195,20 @@ final class TestCase {
   final List<String> environments;
   final List<String> requirements;
   final List<String> otherResources;
+
+  /// SDK-pinned input files keyed by the path relative to Platform.script.
+  /// Base64 preserves opaque binary data in the generated Dart application.
+  final Map<String, String> resourceData;
+  final List<String> dartOptions;
+  final bool enableAsserts;
+  final bool expectsRuntimeError;
+
+  /// The SDK expanded this variant into a separate Dart library.
   final bool isMultitest;
+
+  /// Program exits and known crashes require an entire application.
+  final bool requiresOwnApp;
+  final bool expectsExitZero;
   final bool isStaticErrorTest;
 }
 
@@ -218,6 +255,14 @@ final class StatusRule {
   };
 }
 
+/// The terminal device verdict which owns this result.
+typedef BatchReceipt = ({
+  String runId,
+  String artifactSha256,
+  String sdkManifestSha256,
+  int count,
+});
+
 /// Recorded result for one discovered test in the final conformance report.
 final class TestOutcome {
   const TestOutcome({
@@ -231,6 +276,7 @@ final class TestOutcome {
     this.rulePattern,
     this.reason,
     this.durationMs,
+    this.receipt,
     this.error,
   });
 
@@ -244,6 +290,7 @@ final class TestOutcome {
   final String? rulePattern;
   final String? reason;
   final int? durationMs;
+  final BatchReceipt? receipt;
   final String? error;
 
   Map<String, Object?> toJson() => {
@@ -257,6 +304,13 @@ final class TestOutcome {
     if (rulePattern != null) 'rule': rulePattern,
     if (reason != null) 'reason': reason,
     if (durationMs != null) 'duration_ms': durationMs,
+    if (receipt case final completed?)
+      'batch': {
+        'run_id': completed.runId,
+        'artifact_sha256': completed.artifactSha256,
+        'sdk_manifest_sha256': completed.sdkManifestSha256,
+        'count': completed.count,
+      },
     if (error != null) 'error': error,
   };
 }
@@ -269,6 +323,7 @@ final class ConformanceReport {
     required this.shardIndex,
     required this.shardCount,
     required this.suites,
+    this.inventorySha256,
     required this.discoveredCount,
     required this.runnableCount,
     required this.executedCount,
@@ -287,6 +342,7 @@ final class ConformanceReport {
   final int shardIndex;
   final int shardCount;
   final List<String> suites;
+  final String? inventorySha256;
   final int discoveredCount;
   final int runnableCount;
   final int executedCount;
@@ -297,10 +353,16 @@ final class ConformanceReport {
   final List<StatusRule> staleRules;
   final List<TestOutcome> outcomes;
 
-  bool get succeeded => unexpectedFailureCount == 0;
+  int get pendingCount => discoveredCount - executedCount - skippedCount;
+
+  bool get succeeded =>
+      pendingCount == 0 &&
+      unexpectedFailureCount == 0 &&
+      (inventorySha256 == null || staleRules.isEmpty);
 
   Map<String, Object?> toJson() => {
     'schema': schemaVersion,
+    if (inventorySha256 != null) 'inventorySha256': inventorySha256,
     'mode': mode.name,
     'environment': environment.name,
     'shard': {'index': shardIndex, 'count': shardCount},
@@ -309,6 +371,7 @@ final class ConformanceReport {
       'discovered': discoveredCount,
       'runnable': runnableCount,
       'executed': executedCount,
+      if (pendingCount > 0) 'pending': pendingCount,
       'passed': passedCount,
       'expected_failures': expectedFailureCount,
       'unexpected_failures': unexpectedFailureCount,

@@ -2,11 +2,14 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:dartbrew/native_build.dart'
+    show ctrDebugInfoOption, packageNamePattern;
 import 'package:path/path.dart' as p;
 
 import 'batch_harness.dart';
 import 'bounded_file.dart';
 import 'models.dart';
+import 'qualification.dart' show isRunId;
 
 /// Maximum allowed batch size to prevent resource exhaustion.
 const int maxBatchSize = 500;
@@ -37,11 +40,17 @@ final class ConformanceRunConfig {
     required this.mode,
     required this.environment,
     this.statusFilePath,
+    this.inventoryPath,
+    this.progressFile,
+    this.resumeFrom,
+    this.reportOnly = false,
     this.ctrSdkPath,
     this.dartbrewExecutable,
     this.dartbrewScript,
     this.azaharPath,
     this.deviceIp,
+    this.paired = false,
+    this.hostPort,
     this.shardIndex = 1,
     this.shardCount = 1,
     this.batchSize = 40,
@@ -55,11 +64,17 @@ final class ConformanceRunConfig {
   final ConformanceMode mode;
   final ConformanceEnvironment environment;
   final String? statusFilePath;
+  final String? inventoryPath;
+  final File? progressFile;
+  final File? resumeFrom;
+  final bool reportOnly;
   final String? ctrSdkPath;
   final String? dartbrewExecutable;
   final String? dartbrewScript;
   final String? azaharPath;
   final String? deviceIp;
+  final bool paired;
+  final int? hostPort;
   final int shardIndex;
   final int shardCount;
   final int batchSize;
@@ -81,7 +96,42 @@ sealed class BatchExecutionOutcome {
 
 /// The batch compiled and executed cleanly to `batch_done`.
 final class BatchCompleted extends BatchExecutionOutcome {
-  const BatchCompleted({required super.events, super.diagnostic});
+  const BatchCompleted({required super.events, super.diagnostic, this.receipt});
+  final BatchReceipt? receipt;
+}
+
+/// Some pinned SDK programs intentionally terminate the whole process from
+/// inside their main function. They cannot issue a harness end event.
+/// A matching start, explicit exit(0) and a clean device verdict are required.
+final class BatchProcessExit extends BatchExecutionOutcome {
+  const BatchProcessExit._({required super.events, required this.receipt});
+  final BatchReceipt receipt;
+}
+
+BatchProcessExit? verifiedProcessExit({
+  required TestCase test,
+  required BatchExecutionOutcome execution,
+  required int exitCode,
+  required String output,
+}) {
+  if (!test.expectsExitZero || execution is! BatchCrashed || exitCode != 0) {
+    return null;
+  }
+  if (execution.events case [
+    BatchTestStart(index: 0, :final id),
+  ] when id == test.id) {
+    if (_lastRecord(output) case {'exit_code': final int code} when code == 0) {
+      try {
+        return BatchProcessExit._(
+          events: execution.events,
+          receipt: readDeviceReceipt(output, 1),
+        );
+      } on FormatException {
+        return null;
+      }
+    }
+  }
+  return null;
 }
 
 /// The batch failed during compilation, snapshot generation, or linking.
@@ -132,6 +182,44 @@ bool isValidIpv4(String value) {
 ///
 /// Throws [FormatException] or [ArgumentError] on invalid values.
 void validateRunConfig(ConformanceRunConfig config) {
+  if (config.reportOnly &&
+      (config.progressFile != null ||
+          config.inventoryPath == null ||
+          config.environment == ConformanceEnvironment.host)) {
+    throw const FormatException(
+      '--report-only requires a device --inventory and cannot write --progress.',
+    );
+  }
+  if (config.resumeFrom case final input?) {
+    if (config.inventoryPath == null ||
+        config.ctrSdkPath == null ||
+        config.environment == ConformanceEnvironment.host) {
+      throw const FormatException(
+        '--resume-from requires a device environment, --inventory and --ctr-sdk.',
+      );
+    }
+    if (config.progressFile case final output?) {
+      if (p.equals(input.absolute.path, output.absolute.path) ||
+          (output.existsSync() &&
+              FileSystemEntity.identicalSync(input.path, output.path))) {
+        throw const FormatException(
+          'Use separate --resume-from and --progress files.',
+        );
+      }
+    }
+  }
+  if (config.paired && config.environment != ConformanceEnvironment.hardware) {
+    throw const FormatException('--link requires --environment hardware.');
+  }
+  final port = config.hostPort;
+  if (port != null &&
+      (port < 1 ||
+          port > 65535 ||
+          config.environment == ConformanceEnvironment.host)) {
+    throw const FormatException(
+      '--host-port requires a device run and a port from 1 to 65535.',
+    );
+  }
   if (config.shardCount < 1 ||
       config.shardIndex < 1 ||
       config.shardIndex > config.shardCount) {
@@ -264,7 +352,11 @@ Future<File> writeBatchWorkspace({
           final name = entry['name'];
           final rootUriRaw = entry['rootUri'];
           if (name is! String || rootUriRaw is! String) continue;
-          if (seen.contains(name)) continue;
+          // The SDK map includes samples whose names are not accepted by
+          // dartbrew. Tests importing an omitted package still fail to build.
+          if (!packageNamePattern.hasMatch(name) || seen.contains(name)) {
+            continue;
+          }
 
           final Uri resolvedRoot;
           try {
@@ -335,7 +427,7 @@ Future<File> writeBatchWorkspace({
     ).list(followLinks: false)) {
       if (entity is! Directory) continue;
       final name = p.basename(entity.path);
-      if (seen.contains(name)) continue;
+      if (!packageNamePattern.hasMatch(name) || seen.contains(name)) continue;
       final canonicalPackageDir = await entity.resolveSymbolicLinks();
       if (!isWithinDirectory(canonicalSdk, canonicalPackageDir)) continue;
 
@@ -391,6 +483,7 @@ List<String> buildDartbrewBatchArgs({
   required File entrypoint,
   required String packageConfigPath,
   required ConformanceRunConfig config,
+  TestCase? profile,
 }) {
   validateRunConfig(config);
   final deviceTarget = switch (config.environment) {
@@ -402,6 +495,20 @@ List<String> buildDartbrewBatchArgs({
   };
   return <String>[
     'run',
+    '--verdict',
+    if (config.paired) '--link',
+    if (config.hostPort case final port?) ...['--host-port', '$port'],
+    if (config.inventoryPath != null) config.mode.configurationDefine,
+    if (profile?.enableAsserts ?? true)
+      '--enable-asserts'
+    else
+      '--no-enable-asserts',
+    if (profile != null) ...[
+      for (final flag in profile.vmOptions)
+        if (flag != ctrDebugInfoOption || config.mode == ConformanceMode.aot)
+          '--vm-option=$flag',
+      ...profile.sharedOptions,
+    ],
     '--mode',
     config.mode.name,
     '-d',
@@ -414,6 +521,42 @@ List<String> buildDartbrewBatchArgs({
     '${config.batchTimeout.inSeconds}',
     entrypoint.path,
   ];
+}
+
+/// A zero exit from the child harness alone does not establish that the
+/// launcher finished cleaning up or that dartbrew identified the artifact.
+Object? _lastRecord(String output) {
+  final last = const LineSplitter().convert(output.trimRight()).lastOrNull;
+  if (last == null) return null;
+  try {
+    return jsonDecode(last);
+  } on FormatException {
+    return null;
+  }
+}
+
+BatchReceipt readDeviceReceipt(String output, int count) {
+  if (_lastRecord(output)
+      case {
+        'outcome': 'pass',
+        'reason': null,
+        'run_id': final String id,
+        'artifact_sha256': final String digest,
+        'sdk_manifest_sha256': final String sdk,
+      }
+      when RegExp(r'^[a-f0-9]{32}$').hasMatch(id) &&
+          RegExp(r'^[a-f0-9]{64}$').hasMatch(sdk) &&
+          RegExp(r'^[a-f0-9]{64}$').hasMatch(digest)) {
+    return (
+      runId: id,
+      artifactSha256: digest,
+      sdkManifestSha256: sdk,
+      count: count,
+    );
+  }
+  throw const ConformanceInfrastructureException(
+    'Missing or invalid final dartbrew device verdict.',
+  );
 }
 
 final RegExp _stageBuildFailurePattern = RegExp(
@@ -436,11 +579,31 @@ BatchExecutionOutcome classifyDartbrewResult({
   final hasStart = events.any((event) => event is BatchTestStart);
   final trimmed = _trimDiagnostic(diagnostic);
 
-  if (timedOut) {
+  if (diagnostic.contains('Could not confirm the return to dartbrew-link') ||
+      diagnostic.contains('dartbrew-link transfer failed') ||
+      diagnostic.contains('dartbrew-link timed out')) {
+    throw ConformanceInfrastructureException(
+      'Console did not confirm the transfer or return. Stopping before the next upload.\n$trimmed',
+    );
+  }
+
+  // dartbrew's own run deadline can expire before the outer build + run
+  // deadline. Only its final verdict distinguishes this from a lost stream.
+  final verdict = _lastRecord(diagnostic);
+  final deviceTimeout = switch (verdict) {
+    {
+      'outcome': 'incomplete',
+      'stream_end': 'userTimeout',
+      'run_id': final String id,
+    } =>
+      exitCode == 1 && isRunId(id),
+    _ => false,
+  };
+  if (timedOut || deviceTimeout) {
     return BatchTimedOut(events: events, diagnostic: trimmed);
   }
 
-  if (hasDone) {
+  if (hasDone && exitCode == 0) {
     return BatchCompleted(events: events, diagnostic: trimmed);
   }
 
@@ -450,22 +613,32 @@ BatchExecutionOutcome classifyDartbrewResult({
         'dartbrew exited with code $exitCode before executing tests:\n$trimmed',
       );
     }
-    if (_stageBuildFailurePattern.hasMatch(trimmed) ||
-        trimmed.contains('Error:') ||
-        trimmed.contains('Compile failed') ||
-        trimmed.contains('compile failed') ||
-        trimmed.contains('front_end') ||
-        trimmed.contains('gen_snapshot')) {
+    // A device can fail while installing OtherResources, before the first
+    // test starts. An "OS Error:" in that stack is not a compiler diagnostic.
+    if (verdict case {
+      'outcome': 'fail',
+      'run_id': final String runId,
+    } when isRunId(runId)) {
+      return BatchCrashed(events: events, diagnostic: trimmed);
+    }
+    if (_stageBuildFailurePattern.hasMatch(diagnostic) ||
+        diagnostic.contains('Compile failed') ||
+        diagnostic.contains('compile failed') ||
+        diagnostic.contains('front_end') ||
+        diagnostic.contains('gen_snapshot')) {
       return BatchCompileFailed(diagnostic: trimmed);
     }
-    if (trimmed.contains('Azahar') ||
-        trimmed.contains('No CTR device') ||
-        trimmed.contains('Could not connect') ||
-        trimmed.contains('sdk.json') ||
-        trimmed.contains('devkitARM')) {
+    if (diagnostic.contains('Azahar') ||
+        diagnostic.contains('No CTR device') ||
+        diagnostic.contains('Could not connect') ||
+        diagnostic.contains('sdk.json') ||
+        diagnostic.contains('devkitARM')) {
       throw ConformanceInfrastructureException(
         'Device or toolchain setup failed before running tests:\n$trimmed',
       );
+    }
+    if (diagnostic.contains('Error:')) {
+      return BatchCompileFailed(diagnostic: trimmed);
     }
   }
 
@@ -473,7 +646,7 @@ BatchExecutionOutcome classifyDartbrewResult({
 }
 
 /// Default [BatchExecutor] that runs batches via subprocesses:
-/// - [ConformanceEnvironment.host]: runs `dart run` directly on the host VM.
+/// - [ConformanceEnvironment.host]: runs the harness directly on the host VM.
 /// - [ConformanceEnvironment.azahar] / [ConformanceEnvironment.hardware]:
 ///   invokes `dartbrew run` with explicit argv (never a shell).
 final class SubprocessBatchExecutor implements BatchExecutor {
@@ -490,6 +663,7 @@ final class SubprocessBatchExecutor implements BatchExecutor {
     if (config.environment == ConformanceEnvironment.host) {
       return _executeOnHost(
         expectedTestCount: tests.length,
+        profile: config.inventoryPath == null ? null : tests.first,
         workspace: workspace,
         entrypoint: entrypoint,
         batchToken: batchToken,
@@ -498,6 +672,7 @@ final class SubprocessBatchExecutor implements BatchExecutor {
     }
     return _executeViaDartbrew(
       expectedTestCount: tests.length,
+      profile: config.inventoryPath == null ? null : tests.first,
       workspace: workspace,
       entrypoint: entrypoint,
       batchToken: batchToken,
@@ -507,6 +682,7 @@ final class SubprocessBatchExecutor implements BatchExecutor {
 
   Future<BatchExecutionOutcome> _executeOnHost({
     required int expectedTestCount,
+    required TestCase? profile,
     required Directory workspace,
     required File entrypoint,
     required String batchToken,
@@ -519,7 +695,19 @@ final class SubprocessBatchExecutor implements BatchExecutor {
     );
     final result = await _runBounded(
       Platform.resolvedExecutable,
-      ['run', '--packages=$packageConfigPath', entrypoint.path],
+      // The run subcommand regenerates the package map from the empty
+      // pubspec, losing the SDK checkout's expect and async_helper packages.
+      [
+        if (profile?.enableAsserts ?? true) '--enable-asserts',
+        if (config.inventoryPath != null)
+          '-Dtest_runner.configuration=dartk-vm-release-${Platform.operatingSystem}',
+        if (profile != null) ...[
+          ...profile.vmOptions,
+          ...profile.sharedOptions,
+        ],
+        '--packages=$packageConfigPath',
+        entrypoint.path,
+      ],
       workingDirectory: workspace.path,
       timeout: config.batchTimeout,
       batchToken: batchToken,
@@ -536,7 +724,7 @@ final class SubprocessBatchExecutor implements BatchExecutor {
     if (result.timedOut) {
       return BatchTimedOut(events: result.events, diagnostic: diagnostic);
     }
-    if (hasDone) {
+    if (hasDone && result.exitCode == 0) {
       return BatchCompleted(events: result.events, diagnostic: diagnostic);
     }
     if (!hasStart &&
@@ -549,6 +737,7 @@ final class SubprocessBatchExecutor implements BatchExecutor {
 
   Future<BatchExecutionOutcome> _executeViaDartbrew({
     required int expectedTestCount,
+    required TestCase? profile,
     required Directory workspace,
     required File entrypoint,
     required String batchToken,
@@ -577,6 +766,7 @@ final class SubprocessBatchExecutor implements BatchExecutor {
     arguments.addAll(
       buildDartbrewBatchArgs(
         entrypoint: entrypoint,
+        profile: profile,
         packageConfigPath: packageConfigPath,
         config: config,
       ),
@@ -590,12 +780,29 @@ final class SubprocessBatchExecutor implements BatchExecutor {
       batchToken: batchToken,
       maxEvents: expectedTestCount * 2 + 2,
     );
-    return classifyDartbrewResult(
+    final classification = classifyDartbrewResult(
       exitCode: result.exitCode,
       timedOut: result.timedOut,
       events: result.events,
       expectedTestCount: expectedTestCount,
       diagnostic: '${result.stderrDiagnostic}\n${result.stdoutDiagnostic}',
+    );
+    if (classification is! BatchCompleted) {
+      if (expectedTestCount == 1 && profile != null) {
+        return verifiedProcessExit(
+              test: profile,
+              execution: classification,
+              exitCode: result.exitCode,
+              output: result.stdoutDiagnostic,
+            ) ??
+            classification;
+      }
+      return classification;
+    }
+    return BatchCompleted(
+      events: classification.events,
+      diagnostic: classification.diagnostic,
+      receipt: readDeviceReceipt(result.stdoutDiagnostic, expectedTestCount),
     );
   }
 }
@@ -604,7 +811,7 @@ const int _maxDiagnosticHeadBytes = 32 * 1024;
 const int _maxDiagnosticTailBytes = 32 * 1024;
 const int _maxProtocolLineChars = 16 * 1024;
 const Duration _gracefulShutdownWindow = Duration(seconds: 3);
-const Duration _pipeDrainTimeout = Duration(seconds: 2);
+const Duration pipeDrainTimeout = Duration(seconds: 2);
 
 Future<
   ({
@@ -644,11 +851,11 @@ _runBounded(
     exitCode = await process.exitCode.timeout(timeout);
   } on TimeoutException {
     timedOut = true;
-    exitCode = await _terminateProcessTree(process);
+    exitCode = await terminateProcessTree(process);
   }
 
-  final stdoutResult = await stdoutCollector.finish(_pipeDrainTimeout);
-  final stderrDiagnostic = await stderrCollector.finish(_pipeDrainTimeout);
+  final stdoutResult = await stdoutCollector.finish(pipeDrainTimeout);
+  final stderrDiagnostic = await stderrCollector.finish(pipeDrainTimeout);
   return (
     exitCode: exitCode,
     events: stdoutResult.events,
@@ -658,7 +865,7 @@ _runBounded(
   );
 }
 
-Future<int> _terminateProcessTree(Process process) async {
+Future<int> terminateProcessTree(Process process) async {
   final rootPid = process.pid;
   if (Platform.isWindows) {
     // Run `taskkill /T /F` BEFORE `process.kill()` so the parent PID is still
@@ -674,7 +881,7 @@ Future<int> _terminateProcessTree(Process process) async {
       // Fall back to direct kill below.
     }
     process.kill(ProcessSignal.sigkill);
-    return process.exitCode.timeout(_pipeDrainTimeout, onTimeout: () => -1);
+    return process.exitCode.timeout(pipeDrainTimeout, onTimeout: () => -1);
   }
 
   // On POSIX, snapshot transitive descendants and their start timestamps BEFORE
@@ -711,7 +918,7 @@ Future<int> _terminateProcessTree(Process process) async {
   if (parentTimedOut) {
     process.kill(ProcessSignal.sigkill);
     exitCode = await process.exitCode.timeout(
-      _pipeDrainTimeout,
+      pipeDrainTimeout,
       onTimeout: () => -1,
     );
   }
@@ -809,15 +1016,15 @@ Future<Map<int, PosixProcessInfo>> _posixProcessSnapshot() async {
 final class _StreamingConformanceCollector {
   _StreamingConformanceCollector(
     Stream<List<int>> stream, {
-    required this.batchToken,
+    required String batchToken,
     required this.maxEvents,
-  }) {
+  }) : _parser = BatchOutputParser(batchToken) {
     _subscription = stream
         .transform(const Utf8Decoder(allowMalformed: true))
         .listen(_onChunk, onDone: _onDone, onError: (_) => _onDone());
   }
 
-  final String batchToken;
+  final BatchOutputParser _parser;
   final int maxEvents;
   final List<BatchEvent> _events = <BatchEvent>[];
   final _HeadTailBuffer _diagnostic = _HeadTailBuffer();
@@ -855,10 +1062,7 @@ final class _StreamingConformanceCollector {
     if (!_lineOverflowed &&
         _currentLine.isNotEmpty &&
         _events.length < maxEvents) {
-      final parsed = parseConformanceLine(
-        _currentLine.toString(),
-        expectedToken: batchToken,
-      );
+      final parsed = _parser.parse(_currentLine.toString());
       if (parsed != null) {
         _events.add(parsed);
       }
@@ -885,6 +1089,58 @@ final class _StreamingConformanceCollector {
       events: List<BatchEvent>.unmodifiable(_events),
       diagnostic: _diagnostic.build(),
     );
+  }
+}
+
+/// Collects UTF-8 subprocess output up to [maxBytes] and stops waiting if a
+/// surviving grandchild keeps the pipe open past [drainTimeout].
+final class BoundedStringCollector {
+  BoundedStringCollector(Stream<List<int>> stream, {required this.maxBytes}) {
+    _subscription = stream
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .listen(
+          _add,
+          onDone: () {
+            if (!_done.isCompleted) _done.complete();
+          },
+          onError: (_) {
+            _truncated = true;
+            if (!_done.isCompleted) _done.complete();
+          },
+        );
+  }
+
+  final int maxBytes;
+  final StringBuffer _buffer = StringBuffer();
+  int _length = 0;
+  bool _truncated = false;
+  final Completer<void> _done = Completer<void>();
+  late final StreamSubscription<String> _subscription;
+
+  void _add(String chunk) {
+    if (chunk.isEmpty || _length >= maxBytes) {
+      if (chunk.isNotEmpty) _truncated = true;
+      return;
+    }
+    final remaining = maxBytes - _length;
+    if (chunk.length <= remaining) {
+      _buffer.write(chunk);
+      _length += chunk.length;
+    } else {
+      _buffer.write(chunk.substring(0, remaining));
+      _length = maxBytes;
+      _truncated = true;
+    }
+  }
+
+  Future<({String text, bool truncated})> finish(Duration drainTimeout) async {
+    try {
+      await _done.future.timeout(drainTimeout);
+    } on TimeoutException {
+      _truncated = true;
+      await _subscription.cancel();
+    }
+    return (text: _buffer.toString(), truncated: _truncated);
   }
 }
 
