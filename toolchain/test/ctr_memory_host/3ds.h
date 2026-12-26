@@ -1,10 +1,15 @@
 // Host-only service boundary. No ARM instructions or kernel behavior is modeled.
 #pragma once
 #include <cstdint>
+#include <mutex>
 using u32 = uint32_t;
 using s64 = int64_t;
 using Handle = u32;
 using Result = int32_t;
+using LightLock = std::mutex;
+inline void LightLock_Init(LightLock*) {}
+inline void LightLock_Lock(LightLock* lock) { lock->lock(); }
+inline void LightLock_Unlock(LightLock* lock) { lock->unlock(); }
 struct MemInfo { u32 base_addr, size, perm, state; };
 struct PageInfo { u32 flags; };
 enum MemOp { MEMOP_PROT = 6 };

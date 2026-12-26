@@ -94,7 +94,7 @@ sdk-host-test: check-sdk build-dir
 	  status=$$?; test $$status -eq 134 && grep -q __tdata_align "$(BUILD)/thread_tls_alignment_test.stderr" \
 	  || { echo "unsupported TLS alignment was not rejected at the TLS boundary (exit $$status)" >&2; exit 1; }
 	# Virtual memory and cache adapters.
-	$(CXX) $(SDK_VM_FLAGS) -I$(SDK_FIXTURES)/ctr_memory_host -I$(SDK_FIXTURES)/ctr_sync_host \
+	$(CXX) $(SDK_VM_FLAGS) -pthread -I$(SDK_FIXTURES)/ctr_memory_host -I$(SDK_FIXTURES)/ctr_sync_host \
 	  -I"$(SDK)/runtime" \
 	  "$(SDK)/runtime/vm/virtual_memory.cc" "$(SDK)/runtime/vm/virtual_memory_ctr.cc" \
 	  "$(SDK)/runtime/vm/cpu_cache_ctr.cc" $(SDK_FIXTURES)/ctr_memory_host/test.cc \
