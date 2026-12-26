@@ -1,0 +1,121 @@
+diff --git a/runtime/vm/cpu_cache_ctr.cc b/runtime/vm/cpu_cache_ctr.cc
+index 23cf5cd7..06163c62 100644
+--- a/runtime/vm/cpu_cache_ctr.cc
++++ b/runtime/vm/cpu_cache_ctr.cc
+@@ -7,40 +7,52 @@
+ #include "include/ctr/runtime_hooks.h"
+ #include "platform/assert.h"
+ #include <3ds.h>
++#include <cinttypes>
+ #include <cstdarg>
++#include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ 
+-// The custom backdoor's callback runs privileged, on the calling core. The
+-// callback returns zero in r0 only after completing cache maintenance. Keep the
+-// SVC wrapper's stack 8-byte aligned and preserve the caller's return address.
+-extern "C" int32_t DartCtrFlushEntireCache();
++// Publish executable code across all ARM11 MPCore CPUs using Luma3DS 9.0+
++// custom cache SVCs: svc 0x92 (svcFlushEntireDataCache, all cores + L2C) and
++// svc 0x94 (svcInvalidateEntireInstructionCache, broadcast via SGI #7). Local
++// CP15 I-cache invalidation does not broadcast on ARMv6K MPCore.
++extern "C" void DartCtrFlushAllCoresCache(void);
+ #if defined(__arm__)
+ asm(".pushsection .text\n"
+     ".arm\n"
+     ".balign 4\n"
+-    ".global DartCtrFlushEntireCache\n"
+-    ".type DartCtrFlushEntireCache, %function\n"
+-    "DartCtrFlushEntireCache:\n"
++    ".global DartCtrFlushAllCoresCache\n"
++    ".type DartCtrFlushAllCoresCache, %function\n"
++    "DartCtrFlushAllCoresCache:\n"
+     "push {r4, lr}\n"
+-    "adr r0, .Ldart_ctr_cache_kernel\n"
+-    "svc 0x80\n"
+-    "pop {r4, pc}\n"
+-    ".size DartCtrFlushEntireCache, .-DartCtrFlushEntireCache\n"
+-    ".Ldart_ctr_cache_kernel:\n"
+-    "mrs r3, cpsr\n"
+-    "cpsid aif\n"
+     "mov r0, #0\n"
+-    "mcr p15, 0, r0, c7, c10, 0\n"  // clean D-cache
+-    "mcr p15, 0, r0, c7, c10, 4\n"  // drain write buffer
+-    "mcr p15, 0, r0, c7, c5, 0\n"   // invalidate I-cache/branch targets
+-    "mcr p15, 0, r0, c7, c5, 4\n"   // prefetch flush
+-    "msr cpsr_c, r3\n"
+-    "bx lr\n"
++    "mcr p15, 0, r0, c7, c10, 4\n"  // DSB before cache maintenance
++    "svc 0x92\n"                    // Luma3DS svcFlushEntireDataCache
++    "svc 0x94\n"                    // Luma3DS svcInvalidateEntireInstructionCache
++    "mov r0, #0\n"
++    "mcr p15, 0, r0, c7, c5, 4\n"   // ISB / prefetch flush on calling core
++    "pop {r4, pc}\n"
++    ".size DartCtrFlushAllCoresCache, .-DartCtrFlushAllCoresCache\n"
+     ".popsection\n");
+ #endif
+ 
++static constexpr u32 kLumaCfwInfoType = 0x10000;
++static constexpr int kLumaVersionParam = 0;
++static constexpr uint32_t kMinLumaCacheVersion = 0x09000000u;  // Luma3DS 9.0.0
++
++static bool HasLumaCacheSupport(Result* detected_out, uint64_t* version_out) {
++  s64 raw = 0;
++  const Result detected =
++      svcGetSystemInfo(&raw, kLumaCfwInfoType, kLumaVersionParam);
++  const uint64_t version = static_cast<uint64_t>(raw);
++  if (detected_out != nullptr) *detected_out = detected;
++  if (version_out != nullptr) *version_out = version;
++  return R_SUCCEEDED(detected) && (version >> 32) == 0 &&
++         static_cast<uint32_t>(version) >= kMinLumaCacheVersion;
++}
++
+ static char* FormatCtrError(const char* fmt, ...) {
+   char buf[160];
+   va_list args;
+@@ -59,34 +71,26 @@ static char* FormatCtrError(const char* fmt, ...) {
+ }
+ 
+ extern "C" bool DartCtrHasLumaExecSupport(void) {
+-  s64 version = 0;
+-  const Result detected = svcGetSystemInfo(&version, 0x10000, 0);
+-  return R_SUCCEEDED(detected) && version != 0;
++  return HasLumaCacheSupport(nullptr, nullptr);
+ }
+ 
+ namespace dart {
+ 
+ bool CtrTryFlushICache(uword start, uword size, char** error) {
++  (void)start;
+   if (size == 0) return true;
+-  s64 version = 0;
+-  const Result detected = svcGetSystemInfo(&version, 0x10000, 0);
+-  if (R_FAILED(detected) || version == 0) {
+-    if (error != nullptr) {
+-      *error = FormatCtrError(
+-          "CTR instruction cache maintenance needs Luma custom SVC 0x80: 0x%08x",
+-          static_cast<unsigned int>(detected));
+-    }
+-    return false;
+-  }
+-  const Result result = DartCtrFlushEntireCache();
+-  if (R_FAILED(result)) {
++  Result detected = 0;
++  uint64_t version = 0;
++  if (!HasLumaCacheSupport(&detected, &version)) {
+     if (error != nullptr) {
+       *error = FormatCtrError(
+-          "CTR instruction cache publication failed: address=%p result=0x%08x",
+-          reinterpret_cast<void*>(start), static_cast<unsigned int>(result));
++          "CTR instruction cache maintenance needs Luma3DS 9.0+ cache SVCs "
++          "(0x92/0x94): result=0x%08x version=0x%016" PRIx64,
++          static_cast<unsigned int>(detected), version);
+     }
+     return false;
+   }
++  DartCtrFlushAllCoresCache();
+   return true;
+ }
+ 

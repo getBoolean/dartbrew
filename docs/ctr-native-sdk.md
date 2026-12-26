@@ -173,6 +173,7 @@ the package API and an explicit symbol lookup in the same loaded library.
 | Dart 0061 | Release temporary VM handles after each frame of the preallocated exception trace. A deep recursive call could otherwise exhaust the native heap while raising `StackOverflowError`. | `libraries`, `language/unsorted/stack_overflow_test`, `language/unsorted/stack_overflow_stacktrace_test` |
 | Dart 0062 | Use the remaining regular-file length to size large read buffers. Issue a real read even at the reported end, as another handle may have appended data. Short synchronous reads can otherwise retain an entire large allocation. Check the 32-bit allocation limit before converting the requested length. | `files`, `standalone/io/large_file_read_small_file_test` |
 | Dart 0063 | Admit the root and busy child isolates concurrently, interrupt at 3 ms intervals and give a resumed mutator time to run. The launcher prefers core 2 for the application and retries on core 0. | `scheduling_probe`, `resource_probe` |
+| Dart 0064 | Publish executable code across all ARM11 cores using Luma3DS 9.0+ `svc 0x92` (`svcFlushEntireDataCache`) and `svc 0x94` (`svcInvalidateEntireInstructionCache`) instead of single-core `svc 0x80`. Unifies the Luma3DS version check with upper-32-bit validation. | `memory_test`, `libraries`, `scheduling_probe`, `isolates`, `ffi_interop`, `hooks_sqlite` |
 | ICU 0011 | Embeds the pinned emoji property trie for the CTR build. | `libraries` and `corelib/regexp/unicode-property-binary_test` |
 
 ## Scheduling under load

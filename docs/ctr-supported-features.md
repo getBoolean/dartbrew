@@ -99,12 +99,12 @@ The [unsupported API tests](../test/programs/unsupported_apis.dart) and [native 
 | `ServerSocket.bind` / `Socket.connect` (IPv6, Unix domain) | `SocketException` | CTR `soc:U` is IPv4-only (`AF_INET6` and `AF_UNIX` unsupported) |
 | `RawDatagramSocket.joinMulticast` (IPv6) | `OSError` / `SocketException` | CTR `soc:U` supports IPv4 multicast only |
 | `DynamicLibrary.open` (missing library) | `ArgumentError` | Names every searched path (or Luma3DS requirement on Azahar) |
-| `DynamicLibrary.open` & `NativeCallable.*` (Azahar only) | `ArgumentError` / `UnsupportedError` | Requires Luma3DS custom SVC `0x80` for executable memory; works on physical Luma3DS consoles |
+| `DynamicLibrary.open` & `NativeCallable.*` (Azahar only) | `ArgumentError` / `UnsupportedError` | Requires Luma3DS 9.0+ cache SVCs (`0x92`/`0x94`) for executable memory; works on physical Luma3DS consoles |
 
 ## Azahar vs. physical console
 
 Azahar runs AOT only. The JIT VM publishes compiled code with Luma3DS's custom
-cache SVC; Azahar does not emulate it (`svcGetSystemInfo(0x10000)` fails) and
+cache SVCs (`0x92`/`0x94`); Azahar does not emulate them (`svcGetSystemInfo(0x10000)` fails) and
 the VM aborts right after `begin`. `dartbrew run -d azahar` and
 `dartbrew test -d azahar` therefore default to AOT and refuse `--mode jit`.
 
