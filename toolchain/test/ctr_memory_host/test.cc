@@ -1,5 +1,6 @@
 #include "vm/virtual_memory.h"
 #include "vm/cpu_cache_ctr.h"
+#include "include/ctr/runtime_hooks.h"
 #include <3ds.h>
 #include <cassert>
 #include <cstdio>
@@ -21,6 +22,7 @@ static bool cache_ready;
 static bool fail_allocation;
 static int releases_before_death;
 static std::string failure;
+static s64 mock_luma_version = 0x0d050000;
 struct Protection { u32 address, size, mode; bool process; };
 static std::vector<Protection> protections;
 // Separate kernel regions may have identical permissions and memory state.
@@ -103,13 +105,12 @@ Result svcControlProcessMemory(Handle handle, u32 address, u32 other,
 }
 Result svcGetSystemInfo(s64* version, u32 type, int param) {
   assert(type == 0x10000 && param == 0);
-  *version = failure == "no-extension" ? 0 : 1;
+  *version = failure == "no-extension" ? 0 : mock_luma_version;
   return failure == "detect" ? -15 : 0;
 }
-extern "C" int32_t DartCtrFlushEntireCache() {
+extern "C" void DartCtrFlushAllCoresCache(void) {
   cache_calls++;
-  cache_ready = failure != "cache";
-  return failure == "cache" ? -16 : 0;
+  cache_ready = true;
 }
 namespace dart {
 bool FLAG_write_protect_code = true;
@@ -221,22 +222,69 @@ int main() {
   assert(cache_calls == before_cache + 1);
   CtrFlushICache(code->start(), 0);
   assert(cache_calls == before_cache + 1);
-  for (const char* error : {"detect", "no-extension", "cache"}) {
-    failure = error;
-    bool returned = false;
-    int before = cache_calls;
-    try { CtrFlushICache(code->start(), 8); returned = true; }
-    catch (const std::runtime_error&) {}
-    assert(!returned);
-    assert(cache_calls == before + (failure == "cache" ? 1 : 0));
+  char* zero_error = nullptr;
+  assert(CtrTryFlushICache(code->start(), 0, &zero_error));
+  assert(zero_error == nullptr && cache_calls == before_cache + 1);
+  struct LumaCase {
+    const char* failure_mode;
+    s64 version;
+    bool expected_ok;
+  };
+  const LumaCase luma_cases[] = {
+      {"detect", 0x0d050000, false},
+      {"no-extension", 0x0d050000, false},
+      {"", 0x08010100, false},
+      {"", 0x08ffffff, false},
+      {"", 0x0000000109000000LL, false},
+      {"", -1LL, false},
+      {"", 0x09000000, true},
+      {"", 0x0d050000, true},
+  };
+  for (const auto& tc : luma_cases) {
+    failure = tc.failure_mode;
+    mock_luma_version = tc.version;
+    assert(DartCtrHasLumaExecSupport() == tc.expected_ok);
+    if (!tc.expected_ok) {
+      int before = cache_calls;
+      char* err = nullptr;
+      assert(CtrTryFlushICache(code->start(), 0, &err));
+      assert(err == nullptr && cache_calls == before);
+      assert(!CtrTryFlushICache(code->start(), 8, &err));
+      assert(err != nullptr);
+      assert(strstr(err, "CTR") != nullptr);
+      assert(strstr(err, "Luma3DS 9.0+") != nullptr);
+      free(err);
+      assert(!CtrTryFlushICache(code->start(), 8, nullptr));
+      bool returned = false;
+      try {
+        CtrFlushICache(code->start(), 8);
+        returned = true;
+      } catch (const std::runtime_error&) {
+      }
+      assert(!returned);
+      assert(cache_calls == before);
+    } else {
+      int before = cache_calls;
+      char* err = nullptr;
+      assert(CtrTryFlushICache(code->start(), 8, &err));
+      assert(err == nullptr && cache_calls == before + 1);
+    }
   }
-  failure = "cache";
-  auto before_permissions = protections.size();
-  bool published = false;
-  try { code->WriteProtectCode(); published = true; }
-  catch (const std::runtime_error&) {}
-  assert(!published && protections.size() == before_permissions);
+  for (const auto& guard : {LumaCase{"", 0x08010100, false},
+                            LumaCase{"no-extension", 0x0d050000, false}}) {
+    failure = guard.failure_mode;
+    mock_luma_version = guard.version;
+    auto before_permissions = protections.size();
+    bool published = false;
+    try {
+      code->WriteProtectCode();
+      published = true;
+    } catch (const std::runtime_error&) {
+    }
+    assert(!published && protections.size() == before_permissions);
+  }
   failure.clear();
+  mock_luma_version = 0x0d050000;
   code->WriteProtectCode();  // Restoration must require an actual RX-to-RW change.
   pid_t child = fork();
   assert(child >= 0);

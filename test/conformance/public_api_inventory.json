@@ -59,12 +59,12 @@
       "notes": "Static @Native, DynamicLibrary.process()/executable(), dart_api_dl, Finalizable/NativeFinalizer, and ARMv6K hard-float ABI work in AOT/JIT and Azahar; runtime .so loading and NativeCallable callbacks work on Luma3DS consoles and fail catchably on Azahar.",
       "unsupported_members": [
         {
-          "member": "DynamicLibrary.open (on Azahar without Luma3DS SVC 0x80)",
+          "member": "DynamicLibrary.open (on Azahar without Luma3DS 9.0+ cache SVCs)",
           "failure_mode": "call-time",
           "behavior": "Throws ArgumentError naming Luma3DS; works on physical Luma3DS hardware for CTR ARMv6K hard-float .so files without PT_TLS or DT_NEEDED."
         },
         {
-          "member": "NativeCallable.listener / isolateLocal / isolateGroupBound (on Azahar without Luma3DS SVC 0x80)",
+          "member": "NativeCallable.listener / isolateLocal / isolateGroupBound (on Azahar without Luma3DS 9.0+ cache SVCs)",
           "failure_mode": "call-time",
           "behavior": "Throws UnsupportedError naming Luma3DS; works on physical Luma3DS hardware."
         }

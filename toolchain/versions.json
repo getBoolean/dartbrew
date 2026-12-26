@@ -257,6 +257,10 @@
     {
       "path": "patches/dart/0063-ctr-mutator-fairness.patch",
       "sha256": "3a0a58cf25a814563c0f3ce28453c0d574b93f4e91cab9b2ddda5ea1f6f8c695"
+    },
+    {
+      "path": "patches/dart/0064-ctr-multicore-icache.patch",
+      "sha256": "81e1c2058499fa9ace89a59110ccfc803fa519e6bbade60dc1360c5c54a81cbd"
     }
   ],
   "dependencies": {
