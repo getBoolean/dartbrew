@@ -261,6 +261,10 @@
     {
       "path": "patches/dart/0064-ctr-multicore-icache.patch",
       "sha256": "81e1c2058499fa9ace89a59110ccfc803fa519e6bbade60dc1360c5c54a81cbd"
+    },
+    {
+      "path": "patches/dart/0065-ctr-virtual-memory-slabs.patch",
+      "sha256": "ed857cab36c6e0f5f01c1a6c84a2fdce9a253ddb70078077c19b8ce51c53a650"
     }
   ],
   "dependencies": {

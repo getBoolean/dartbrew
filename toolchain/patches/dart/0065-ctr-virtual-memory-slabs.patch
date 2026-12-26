@@ -1,0 +1,210 @@
+diff --git a/runtime/vm/virtual_memory_ctr.cc b/runtime/vm/virtual_memory_ctr.cc
+index b549d398..69bb40c0 100644
+--- a/runtime/vm/virtual_memory_ctr.cc
++++ b/runtime/vm/virtual_memory_ctr.cc
+@@ -15,6 +15,8 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++#include <new>
++
+ namespace dart {
+ 
+ DECLARE_FLAG(bool, write_protect_code);
+@@ -169,13 +171,155 @@ bool ProtectCtrRegion(void* address,
+   return true;
+ }
+ 
++class LightLockScope {
++ public:
++  explicit LightLockScope(LightLock* lock) : lock_(lock) {
++    LightLock_Lock(lock_);
++  }
++  ~LightLockScope() { LightLock_Unlock(lock_); }
++  LightLockScope(const LightLockScope&) = delete;
++  LightLockScope& operator=(const LightLockScope&) = delete;
++
++ private:
++  LightLock* lock_;
++};
++
++// Matches Dart's heap Page::kPageSize without introducing a layering edge to
++// vm/heap/page.h. Packing 512 KiB-aligned pages into multi-page slabs avoids
++// newlib dlmalloc placing an 8-byte header before every page and checkerboarding
++// half of the C heap into 512 KiB - 16 B holes.
++constexpr intptr_t kSlabSlotSize = 512 * KB;
++constexpr int kSlabSlotCounts[] = {8, 4, 2};
++constexpr int kMaxSlabs = 128;
++
++static_assert(kSlabSlotSize > 0 &&
++                  (kSlabSlotSize & (kSlabSlotSize - 1)) == 0 &&
++                  (kSlabSlotSize % 0x1000) == 0,
++              "kSlabSlotSize must be a power-of-two multiple of 4 KiB");
++static_assert(kSlabSlotCounts[0] >= 2 && kSlabSlotCounts[0] <= 31 &&
++                  kSlabSlotCounts[1] >= 2 && kSlabSlotCounts[1] <= 31 &&
++                  kSlabSlotCounts[2] >= 2 && kSlabSlotCounts[2] <= 31,
++              "Slab slot counts must fit in a 32-bit mask");
++
++struct PageSlab {
++  uint8_t* base;
++  uint32_t used_mask;
++  int slots;
++};
++
++class PageSlabPool {
++ public:
++  void Init() {
++    ASSERT(slab_count_ == 0);
++    LightLock_Init(&lock_);
++  }
++
++  void Cleanup() { ASSERT(slab_count_ == 0); }
++
++  void* AllocateSlot() {
++    {
++      LightLockScope guard(&lock_);
++      int best_index = -1;
++      int best_free = 32;
++      for (int i = 0; i < slab_count_; ++i) {
++        const uint32_t full_mask = (1u << slabs_[i].slots) - 1u;
++        const uint32_t free_mask = (~slabs_[i].used_mask) & full_mask;
++        if (free_mask == 0) continue;
++        const int free_count = __builtin_popcount(free_mask);
++        if (free_count < best_free) {
++          best_free = free_count;
++          best_index = i;
++          if (free_count == 1) break;
++        }
++      }
++      if (best_index >= 0) {
++        PageSlab& slab = slabs_[best_index];
++        const uint32_t full_mask = (1u << slab.slots) - 1u;
++        const uint32_t free_mask = (~slab.used_mask) & full_mask;
++        const int slot = __builtin_ctz(free_mask);
++        slab.used_mask |= (1u << slot);
++        return slab.base +
++               static_cast<size_t>(slot) * static_cast<size_t>(kSlabSlotSize);
++      }
++      if (slab_count_ < kMaxSlabs) {
++        for (int count : kSlabSlotCounts) {
++          const size_t bytes =
++              static_cast<size_t>(count) * static_cast<size_t>(kSlabSlotSize);
++          void* base = memalign(static_cast<size_t>(kSlabSlotSize), bytes);
++          if (base != nullptr) {
++            slabs_[slab_count_++] = {static_cast<uint8_t*>(base), 1u, count};
++            return base;
++          }
++        }
++      }
++    }
++    return memalign(static_cast<size_t>(kSlabSlotSize),
++                    static_cast<size_t>(kSlabSlotSize));
++  }
++
++  bool TryReleaseSlot(void* ptr, intptr_t size) {
++    if (size != kSlabSlotSize) return false;
++    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
++    const uintptr_t slot_bytes = static_cast<uintptr_t>(kSlabSlotSize);
++    if ((addr & (slot_bytes - 1u)) != 0) return false;
++
++    void* to_free = nullptr;
++    bool found = false;
++    {
++      LightLockScope guard(&lock_);
++      for (int i = 0; i < slab_count_; ++i) {
++        PageSlab& slab = slabs_[i];
++        const uintptr_t base = reinterpret_cast<uintptr_t>(slab.base);
++        const uintptr_t span =
++            static_cast<uintptr_t>(slab.slots) * slot_bytes;
++        if (addr < base || (addr - base) >= span) continue;
++        const uintptr_t offset = addr - base;
++        RELEASE_ASSERT((offset & (slot_bytes - 1u)) == 0);
++        const int slot = static_cast<int>(offset / slot_bytes);
++        const uint32_t bit = 1u << slot;
++        RELEASE_ASSERT((slab.used_mask & bit) != 0);
++        slab.used_mask &= ~bit;
++        if (slab.used_mask == 0) {
++          to_free = slab.base;
++          slabs_[i] = slabs_[--slab_count_];
++        }
++        found = true;
++        break;
++      }
++    }
++    if (to_free != nullptr) {
++      ::free(to_free);
++    }
++    return found;
++  }
++
++ private:
++  LightLock lock_ = {};
++  PageSlab slabs_[kMaxSlabs] = {};
++  int slab_count_ = 0;
++};
++
++PageSlabPool slab_pool;
++
++void ReleaseBacking(void* ptr, intptr_t size) {
++  if (!slab_pool.TryReleaseSlot(ptr, size)) {
++    ::free(ptr);
++  }
++}
++
+ }  // namespace
+ 
+ intptr_t VirtualMemory::CalculatePageSize() { return 0x1000; }
+ 
+-void VirtualMemory::Init() { page_size_ = CalculatePageSize(); }
++void VirtualMemory::Init() {
++  page_size_ = CalculatePageSize();
++  slab_pool.Init();
++}
+ 
+-void VirtualMemory::Cleanup() { page_size_ = 0; }
++void VirtualMemory::Cleanup() {
++  slab_pool.Cleanup();
++  page_size_ = 0;
++}
+ 
+ VirtualMemory* VirtualMemory::AllocateAligned(intptr_t size,
+                                               intptr_t alignment,
+@@ -187,24 +331,32 @@ VirtualMemory* VirtualMemory::AllocateAligned(intptr_t size,
+   if (size <= 0 || size > kIntptrMax - (alignment - PageSize())) {
+     return nullptr;
+   }
+-  // Let libc recycle alignment padding instead of retaining it per page.
+-  void* address = memalign(alignment, size);
++  void* address =
++      (size == kSlabSlotSize && alignment == kSlabSlotSize)
++          ? slab_pool.AllocateSlot()
++          : memalign(static_cast<size_t>(alignment), static_cast<size_t>(size));
+   if (address == nullptr) return nullptr;
+-  memset(address, 0, size);
+   MemoryRegion region(address, size);
+   MemoryRegion reserved(address, size);
++  VirtualMemory* memory = new (std::nothrow) VirtualMemory(region, reserved);
++  if (memory == nullptr) {
++    ReleaseBacking(address, size);
++    return nullptr;
++  }
++  memset(address, 0, static_cast<size_t>(size));
+   if (is_executable && ExecutesGeneratedCode() && !FLAG_write_protect_code) {
+     Protect(address, size, kReadWriteExecute);
+   }
+-  return new VirtualMemory(region, reserved);
++  return memory;
+ }
+ 
+ VirtualMemory::~VirtualMemory() {
+   if (vm_owns_region()) {
+     // Restore all owned pages, including a protected/truncated tail, before
+-    // libc can touch or reuse this allocation. Images never enter this path.
++    // the slab or libc can touch or reuse this allocation. Images never
++    // enter this path.
+     Protect(reserved_.pointer(), reserved_.size(), kReadWrite);
+-    free(reserved_.pointer());
++    ReleaseBacking(reserved_.pointer(), reserved_.size());
+   }
+ }
+ 

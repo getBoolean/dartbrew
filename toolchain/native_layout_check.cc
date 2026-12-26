@@ -5,6 +5,7 @@
 #include "vm/compiler/runtime_offsets_list.h"
 #include "vm/dart_api_state.h"
 #include "vm/dart_entry.h"
+#include "vm/heap/page.h"
 #include "vm/longjump.h"
 #include "vm/native_arguments.h"
 #include "vm/native_entry.h"
@@ -28,6 +29,8 @@ static_assert(offsetof(ctr::BuildIdentity, compatibility) == 8);
 static_assert(offsetof(ctr::BuildIdentity, build_id) == 12);
 
 namespace dart {
+static_assert(Page::kPageSize == 512 * KB,
+              "Must match kSlabSlotSize in runtime/vm/virtual_memory_ctr.cc");
 namespace expected {
 #include "vm/compiler/runtime_offsets_extracted.h"
 }

@@ -18,8 +18,8 @@ inline constexpr int kMaxLiveChildIsolates = 32;
 // --old_gen_heap_size so exhaustion raises a catchable OutOfMemoryError before
 // libc/Horizon OS runs out of application heap.
 inline constexpr int kMinOldGenHeapMb = 8;
-// The free gaps between aligned pages can satisfy small native allocations
-// but not another full page. Keep headroom for GC during OOM recovery.
+// Page slabs pack 512 KiB pages while reserving headroom for GC during OOM
+// recovery.
 inline constexpr int kMaxOldGenHeapMb = 24;
 
 // Fallback old-gen caps when the C heap span cannot be queried.
