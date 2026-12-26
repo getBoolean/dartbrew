@@ -1,6 +1,6 @@
 {
-  "version": "0.1.0-preview.5",
-  "host_sdk": "3.14.0-226.0.dev",
+  "version": "0.1.0-preview.6",
+  "host_sdk": "3.14.0-315.3.beta",
   "channel": "experimental",
   "host": "Windows x64, Linux x64 and macOS arm64",
   "target": "CTR: New 3DS-family console with Luma3DS and Homebrew Launcher, or the Azahar emulator",

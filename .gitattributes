@@ -12,4 +12,5 @@ test/projects/snake/test/io_test.dart text eol=lf
 release/licenses/*.LICENSE -text whitespace=-blank-at-eol
 
 # Qualification records reference SHA-256 digests of their JSON receipts.
-docs/qualification/0.1.0-preview.5/*.json text eol=lf
+docs/qualification/*/*.json text eol=lf
+release/qualification/*.json text eol=lf

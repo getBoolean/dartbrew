@@ -103,7 +103,7 @@ packages:
       path: "../dartbrew"
       relative: true
     source: path
-    version: "0.1.0-preview.5"
+    version: "0.1.0-preview.6"
   ffi:
     dependency: transitive
     description:

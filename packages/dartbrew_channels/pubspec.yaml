@@ -1,6 +1,6 @@
 name: dartbrew_channels
 description: Flutter-compatible binary message and method channels for CTR native interop.
-version: 0.1.0-preview.5
+version: 0.1.0-preview.6
 publish_to: none
 environment:
   sdk: '>=3.11.0 <4.0.0'
