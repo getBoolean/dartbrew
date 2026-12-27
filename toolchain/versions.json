@@ -265,6 +265,10 @@
     {
       "path": "patches/dart/0065-ctr-virtual-memory-slabs.patch",
       "sha256": "ed857cab36c6e0f5f01c1a6c84a2fdce9a253ddb70078077c19b8ce51c53a650"
+    },
+    {
+      "path": "patches/dart/0066-ctr-subnormal-compiler-runtime.patch",
+      "sha256": "cdcd86bacec3ad33747f0ca3ee94620b93e856257d2ed32077d93120901c5646"
     }
   ],
   "dependencies": {
