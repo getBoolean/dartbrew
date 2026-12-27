@@ -2,10 +2,12 @@
 #define CTR_REPORT_H_
 #include "lifecycle.h"
 #include "link.h"
+#include "rosalina.h"
 #include "sync.h"
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -39,6 +41,21 @@ enum class ArgIdentity { absent, ok, invalid };
 // absent) plus --ctr-host-port. Linked build values fill omitted keys.
 ArgIdentity ReadArgs(int argc, char** argv, const BuildIdentity& build,
                      const uint8_t link_host[4], RunConfig* run);
+struct LinkReturnPlan {
+  std::optional<Launch> on_start;
+  std::optional<Launch> on_complete;
+};
+// Populates [link_host] from [netloader_host] when non-zero, otherwise
+// accepts a trailing --dartbrew-link=<nonzero-ipv4> token in [argv].
+// Returns true only when the trailing paired-link marker was accepted.
+bool ParseLinkHost(uint32_t netloader_host, int argc, char** argv,
+                   uint8_t link_host[4]);
+// Decides what Rosalina return target (if any) to arm before startup and
+// after Report::End. Receipts are only armed from hardware argv identity,
+// never from ctr-runtime-run.cfg; any other paired launch arms a plain
+// return to dartbrew-link with no receipt.
+LinkReturnPlan PlanLinkReturn(bool paired, ArgIdentity from_args,
+                              const RunConfig& identity);
 // The most text bytes one output record carries. Quote writes a control byte
 // as six, so a record line stays under the host's 64 KiB line limit
 // (RuntimeLineParser.maxLineLength in packages/dartbrew).
