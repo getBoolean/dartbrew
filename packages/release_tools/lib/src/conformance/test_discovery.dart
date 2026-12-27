@@ -101,6 +101,7 @@ Future<List<TestCase>> discoverConformanceTests({
 
       final source = await readBoundedTextFile(
         File(resolvedFile),
+        maxBytes: maxUpstreamSourceFileBytes,
         allowMalformedUtf8: true,
       );
       discovered[id] = classifyTestSource(

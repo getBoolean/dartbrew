@@ -1,0 +1,31 @@
+{
+  "version": "0.1.0-preview.6",
+  "features": [
+    "async",
+    "created_project_test",
+    "dartbrew_test",
+    "dispatch",
+    "exceptions",
+    "exit_code",
+    "ffi_interop",
+    "ffigen_libctru",
+    "files",
+    "gc_stress",
+    "hello",
+    "hooks_sqlite",
+    "isolates",
+    "libraries",
+    "limits",
+    "net_http",
+    "network_stack",
+    "numeric",
+    "package_entry",
+    "platform",
+    "romfs",
+    "snake",
+    "sockets",
+    "standard_input",
+    "subnormal",
+    "unsupported_apis"
+  ]
+}

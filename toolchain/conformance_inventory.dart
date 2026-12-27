@@ -5,6 +5,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
+import 'package:path/path.dart' as p;
 import 'package:test_runner/src/co19_test_config.dart';
 import 'package:test_runner/src/expectation_set.dart';
 import 'package:test_runner/src/options.dart';
@@ -52,12 +53,11 @@ void main(List<String> arguments) {
   if (co19 == null) throw StateError('Missing co19 revision in SDK DEPS');
   final cases = <String, Map<String, Object?>>{};
   final sources = <String, String>{};
-  const maxInputBytes = 4 * 1024 * 1024;
+  const maxInputBytes = 32 * 1024 * 1024;
   final root = Directory.current.resolveSymbolicLinksSync();
   String containedPath(String rawPath, String label) {
     final resolved = File(rawPath).resolveSymbolicLinksSync();
-    final relative = Path(resolved).relativeTo(Path(root));
-    if (relative.isAbsolute || relative.toString().startsWith('..')) {
+    if (!p.isWithin(root, resolved)) {
       throw FormatException('$label escapes SDK checkout: $rawPath');
     }
     return resolved;
@@ -65,23 +65,35 @@ void main(List<String> arguments) {
 
   String digest(String path) => sources.putIfAbsent(path, () {
     final file = File(path);
+    if (FileSystemEntity.typeSync(path, followLinks: false) !=
+        FileSystemEntityType.file) {
+      throw FormatException('Invalid or oversized input file: $path');
+    }
     final stat = file.statSync();
     if (stat.type != FileSystemEntityType.file || stat.size > maxInputBytes) {
       throw FormatException('Invalid or oversized input file: $path');
     }
     final raf = file.openSync(mode: FileMode.read);
     try {
-      final bytes = BytesBuilder(copy: false);
+      late final Digest value;
+      final hasher = sha256.startChunkedConversion(
+        ChunkedConversionSink<Digest>.withCallback((chunks) {
+          value = chunks.single;
+        }),
+      );
       final buffer = Uint8List(65536);
+      var total = 0;
       while (true) {
         final count = raf.readIntoSync(buffer);
         if (count == 0) break;
-        if (bytes.length + count > maxInputBytes) {
+        total += count;
+        if (total > maxInputBytes) {
           throw FormatException('Oversized input file while reading: $path');
         }
-        bytes.add(Uint8List.fromList(Uint8List.sublistView(buffer, 0, count)));
+        hasher.addSlice(buffer, 0, count, false);
       }
-      return sha256.convert(bytes.takeBytes()).toString();
+      hasher.close();
+      return value.toString();
     } finally {
       raf.closeSync();
     }
@@ -163,6 +175,8 @@ void main(List<String> arguments) {
             'resourceSha256': {
               for (final name in file.otherResources)
                 name: () {
+                  // Parent segments ('..') are allowed here because containedPath enforces SDK
+                  // root containment; release_tools's isFixturePath still gates device staging.
                   if (name.isEmpty ||
                       name.startsWith('/') ||
                       name.contains(r'\') ||
@@ -170,10 +184,7 @@ void main(List<String> arguments) {
                       name.contains('\x00') ||
                       name
                           .split('/')
-                          .any(
-                            (part) =>
-                                part.isEmpty || part == '.' || part == '..',
-                          )) {
+                          .any((part) => part.isEmpty || part == '.')) {
                     throw FormatException('Unsafe resource path: $name');
                   }
                   return digest(

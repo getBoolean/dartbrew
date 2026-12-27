@@ -16,9 +16,9 @@ typedef JsonObject = Map<String, Object?>;
 /// An edited or truncated inventory must never be used as its own denominator.
 const pinnedSuiteDigests = {
   ConformanceMode.aot:
-      '76dbbf547089d01c2c8b2a56bb87f7427043b446813db3e829dbdbaad0099fd6',
+      '4ad4e74db557a066e554df89367bb468f52f403e9a0750c7dcd8d194ee230391',
   ConformanceMode.jit:
-      'cd75d88fce23fb3cdcb0647f674b856050234901ac43592e174b4d427862a373',
+      '963b3bc1387f404a166824eecfcb91d6ba085727c24a0a6e9896629464d28fee',
 };
 const pinnedIlCaseCount = 49;
 const pinnedDartRevision = 'f6300bc9c8d2015d2865687987728885cd32277f';
@@ -137,8 +137,7 @@ final class UpstreamCase {
     final resolved = file.resolveSymbolicLinksSync();
     final resolvedFile = File(resolved);
     if (!isWithinDirectory(root, resolved) ||
-        sha256.convert(readBoundedBytesSync(resolvedFile)).toString() !=
-            data['sourceSha256']) {
+        sha256RegularFileSync(resolvedFile) != data['sourceSha256']) {
       throw FormatException('Moved or changed upstream source for $id');
     }
     return resolvedFile;
@@ -171,6 +170,8 @@ final class UpstreamCase {
       if (!isWithinDirectory(root, resolved)) {
         throw FormatException('Resource outside the SDK for $id: $name');
       }
+      // Resources stay capped at defaultMaxTextFileBytes (4 MiB) because they
+      // are base64-embedded into generated device batch source.
       final bytes = readBoundedBytesSync(File(resolved));
       if (sha256.convert(bytes).toString() != hashes[name]) {
         throw FormatException('Changed resource for $id: $name');
