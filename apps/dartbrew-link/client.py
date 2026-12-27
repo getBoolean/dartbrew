@@ -24,6 +24,10 @@ RETURN_TIMEOUT_SECONDS = 60
 MAX_LIST_BYTES = 1024 * 1024
 MAX_LOG_BYTES = 128 * 1024 * 1024
 MAX_LINE_BYTES = 4096
+LINK_HOST_PEER_ARG = "--dartbrew-link=peer"
+ROSALINA_ARG_BYTES = 1024
+_MAX_IPV4_PEER_ARG = "--dartbrew-link=255.255.255.255"
+_MAX_INBOX_PATH = "sdmc:/3ds/dartbrew-link/files/" + ("0" * 64) + ".3dsx"
 _PASV_PORT_RE = re.compile(r",(\d{1,3}),(\d{1,3})\)$")
 _NONCE_RE = re.compile(r"^[0-9a-f]{32}$")
 _TAG_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -327,9 +331,41 @@ def upload(ftp, host, file, digest, size):
     _verify_reply(ftp.sendcmd("SITE COMMIT"), 200)
 
 
-def deploy(host, code, path, args=None):
-    if args is not None and any("\x00" in arg for arg in args):
-        raise ValueError("Launch arguments must not contain NUL bytes.")
+def _prepare_launch_args(args, *, paired, return_to_link):
+    """Copy, optionally append the peer marker, and validate Rosalina argv limits."""
+    launch_args = list(args)
+    if paired and return_to_link and (
+        not launch_args or launch_args[-1] != LINK_HOST_PEER_ARG
+    ):
+        launch_args.append(LINK_HOST_PEER_ARG)
+    used = 4 + len(_MAX_INBOX_PATH.encode("utf-8")) + 1
+    for index, arg in enumerate(launch_args):
+        if "\x00" in arg:
+            raise ValueError("Launch arguments must not contain NUL bytes.")
+        effective = (
+            _MAX_IPV4_PEER_ARG
+            if paired and index == len(launch_args) - 1 and arg == LINK_HOST_PEER_ARG
+            else arg
+        )
+        used += len(effective.encode("utf-8")) + 1
+    if used > ROSALINA_ARG_BYTES:
+        raise ValueError(
+            f"Launch arguments take {used} bytes in the Rosalina loader block; "
+            f"the maximum is {ROSALINA_ARG_BYTES} bytes."
+        )
+    return launch_args
+
+
+def deploy(host, code, path, args=None, *, return_to_link=True):
+    launch_args = (
+        None
+        if args is None
+        else _prepare_launch_args(
+            args,
+            paired=isinstance(code, bytes),
+            return_to_link=return_to_link,
+        )
+    )
     with path.open("rb") as file:
         sha = hashlib.sha256()
         for chunk in iter(lambda: file.read(65536), b""):
@@ -348,8 +384,8 @@ def deploy(host, code, path, args=None):
                 print(f"Transfer interrupted ({_sanitize(str(exc))}). Reconnecting.", flush=True)
                 time.sleep(1)
     # Never replay a launch after an ambiguous disconnect.
-    if args is not None:
-        encoded = "".join((arg.encode() + b"\0").hex() for arg in args)
+    if launch_args is not None:
+        encoded = "".join((arg.encode() + b"\0").hex() for arg in launch_args)
         with closing(connect(host, code)) as ftp:
             payload = f"{digest} {encoded}".rstrip()
             if isinstance(code, bytes):
@@ -391,7 +427,7 @@ def probe(host, key, path, *, interrupt=False):
     receipt = secrets.token_hex(16)
     args = ["--interrupt", receipt] if interrupt else ["--auto", receipt, "two words"]
     try:
-        deploy(host, key, path, args)
+        deploy(host, key, path, args, return_to_link=False)
     except ConnectionError as exc:
         print(exc)
     wait_return(host, key, receipt, interrupted=interrupt)
@@ -446,6 +482,11 @@ def main():
     commands.add_parser("pair").add_argument("sd_root", type=Path)
     commands.add_parser("push").add_argument("file", type=Path)
     run = commands.add_parser("run")
+    run.add_argument(
+        "--no-return",
+        action="store_true",
+        help="Do not ask the launched app to return to dartbrew-link on exit (place before FILE)",
+    )
     run.add_argument("file", type=Path)
     run.add_argument("args", nargs=argparse.REMAINDER)
     options = parser.parse_args()
@@ -467,11 +508,20 @@ def main():
         probe(options.host, code, Path(__file__).resolve().parents[2] /
               "out/dartbrew-link/return-probe.3dsx", interrupt=options.interrupt)
         return
-    if options.command in ("run", "push"):
-        args = getattr(options, "args", None)
+    if options.command == "push":
+        deploy(options.host, code, options.file)
+        return
+    if options.command == "run":
+        args = options.args
         if args and args[0] == "--":
             args = args[1:]
-        deploy(options.host, code, options.file, args)
+        deploy(
+            options.host,
+            code,
+            options.file,
+            args,
+            return_to_link=not options.no_return,
+        )
         return
     with closing(connect(options.host, code)) as ftp:
         if options.command == "status":

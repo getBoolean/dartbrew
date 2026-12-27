@@ -105,7 +105,67 @@ class PairingTest(unittest.TestCase):
                  mock.patch.object(client, "deploy") as deploy_mock, \
                  mock.patch("sys.argv", ["client.py", HOST, "run", "app.3dsx", "--", "--flag", "val"]):
                 client.main()
-            deploy_mock.assert_called_once_with(HOST, b"k" * 32, Path("app.3dsx"), ["--flag", "val"])
+            deploy_mock.assert_called_once_with(
+                HOST,
+                b"k" * 32,
+                Path("app.3dsx"),
+                ["--flag", "val"],
+                return_to_link=True,
+            )
+
+    def test_cli_run_no_return_and_push_dispatch(self):
+        with tempfile.TemporaryDirectory() as folder:
+            key_dir = Path(folder) / ".dartbrew-link"
+            key_dir.mkdir(mode=0o700)
+            key = key_dir / f"{HOST}.key"
+            key.write_bytes(b"k" * 32)
+            os.chmod(key, 0o600)
+            for argv, expected_call in (
+                (
+                    ["client.py", HOST, "run", "--no-return", "app.3dsx", "--flag"],
+                    mock.call(HOST, b"k" * 32, Path("app.3dsx"), ["--flag"], return_to_link=False),
+                ),
+                (
+                    ["client.py", HOST, "run", "app.3dsx", "--no-return"],
+                    mock.call(HOST, b"k" * 32, Path("app.3dsx"), ["--no-return"], return_to_link=True),
+                ),
+                (
+                    ["client.py", HOST, "push", "app.3dsx"],
+                    mock.call(HOST, b"k" * 32, Path("app.3dsx")),
+                ),
+            ):
+                with self.subTest(argv=argv):
+                    with mock.patch.object(client, "_default_keys_dir", return_value=key_dir), \
+                         mock.patch.object(client, "deploy") as deploy_mock, \
+                         mock.patch("sys.argv", argv):
+                        client.main()
+                    self.assertEqual(deploy_mock.call_args_list, [expected_call])
+
+    def test_prepare_launch_args_budget_and_iterators(self):
+        # Fixed header is 4 (argc) + len("sdmc:/3ds/dartbrew-link/files/<64hex>.3dsx") + 1 = 104.
+        # Worst-case "--dartbrew-link=255.255.255.255\0" is 32 bytes.
+        # That leaves 1024 - 104 - 32 - 1 = 887 bytes of payload for a single arg.
+        original = ["a" * 887]
+        prepared = client._prepare_launch_args(original, paired=True, return_to_link=True)
+        self.assertEqual(original, ["a" * 887])
+        self.assertEqual(prepared, ["a" * 887, client.LINK_HOST_PEER_ARG])
+        with self.assertRaisesRegex(ValueError, "1024 bytes"):
+            client._prepare_launch_args(["a" * 888], paired=True, return_to_link=True)
+        # Opting out recovers the 32 bytes reserved for the peer IP marker.
+        self.assertEqual(
+            client._prepare_launch_args(["a" * 919], paired=True, return_to_link=False),
+            ["a" * 919],
+        )
+        with self.assertRaisesRegex(ValueError, "1024 bytes"):
+            client._prepare_launch_args(["a" * 920], paired=True, return_to_link=False)
+        # Iterator input must be materialized before validation and never fail silently.
+        with self.assertRaisesRegex(ValueError, "NUL"):
+            client._prepare_launch_args((x for x in ("ok", "bad\x00")), paired=True, return_to_link=True)
+        # Oversized args are rejected before deploy() opens the file or any socket.
+        with mock.patch.object(client, "connect") as connect_mock:
+            with self.assertRaisesRegex(ValueError, "1024 bytes"):
+                client.deploy(HOST, b"k" * 32, Path("missing.3dsx"), ["a" * 888])
+            connect_mock.assert_not_called()
 
     def test_default_keys_dir_rejects_empty_and_relative_home(self):
         var = "USERPROFILE" if os.name == "nt" else "HOME"
@@ -531,6 +591,7 @@ class LinkTest(unittest.TestCase):
                       ["--auto", receipt, "two words", "--dartbrew-link=peer"])
         self.assertEqual(self.server.wait(timeout=3), 0)
         block = (self.folder / ".launch").read_bytes()
+        self.assertEqual(struct.unpack("<I", block[:4]), (5,))
         self.assertEqual(block[4:].split(b"\0")[1:4],
                          [b"--auto", receipt.encode(), b"two words"])
         self.assertEqual(block[4:].split(b"\0")[4], b"--dartbrew-link=127.0.0.1")
@@ -542,3 +603,80 @@ class LinkTest(unittest.TestCase):
         client.wait_return(HOST, key, receipt, timeout=3)
         with self.assertRaises(TimeoutError):
             client.wait_return(HOST, key, "stale", timeout=0.5)
+
+    def test_paired_deploy_default_return_to_link(self):
+        key = b"k" * 32
+        args = ["--ctr-run=schema=2"]
+        client.deploy(HOST, key, OUT / "return-probe.3dsx", args)
+        self.assertEqual(args, ["--ctr-run=schema=2"])
+        self.assertEqual(self.server.wait(timeout=3), 0)
+        block = (self.folder / ".launch").read_bytes()
+        self.assertEqual(struct.unpack("<I", block[:4]), (3,))
+        self.assertEqual(
+            block[4:].split(b"\0")[1:3],
+            [b"--ctr-run=schema=2", b"--dartbrew-link=127.0.0.1"],
+        )
+
+    def test_paired_deploy_empty_args_appends_peer_marker(self):
+        key = b"k" * 32
+        client.deploy(HOST, key, OUT / "return-probe.3dsx", [])
+        self.assertEqual(self.server.wait(timeout=3), 0)
+        block = (self.folder / ".launch").read_bytes()
+        self.assertEqual(struct.unpack("<I", block[:4]), (2,))
+        self.assertEqual(block[4:].split(b"\0")[1], b"--dartbrew-link=127.0.0.1")
+
+    def test_paired_deploy_no_duplicate_peer_marker(self):
+        key = b"k" * 32
+        client.deploy(HOST, key, OUT / "return-probe.3dsx", ["--flag", client.LINK_HOST_PEER_ARG])
+        self.assertEqual(self.server.wait(timeout=3), 0)
+        block = (self.folder / ".launch").read_bytes()
+        self.assertEqual(struct.unpack("<I", block[:4]), (3,))
+        self.assertEqual(
+            block[4:].split(b"\0")[1:3],
+            [b"--flag", b"--dartbrew-link=127.0.0.1"],
+        )
+
+    def test_paired_deploy_return_to_link_false_omits_marker(self):
+        key = b"k" * 32
+        client.deploy(HOST, key, OUT / "return-probe.3dsx", ["--flag"], return_to_link=False)
+        self.assertEqual(self.server.wait(timeout=3), 0)
+        block = (self.folder / ".launch").read_bytes()
+        self.assertEqual(struct.unpack("<I", block[:4]), (2,))
+        self.assertEqual(block[4:].split(b"\0")[1], b"--flag")
+        self.server.stdout.close()
+        (self.folder / ".launch").unlink()
+        self.server = subprocess.Popen(
+            [OUT / "host"], cwd=self.folder, stdout=subprocess.PIPE, text=True
+        )
+        self.assertEqual(self.server.stdout.readline().strip(), "Listening")
+        client.deploy(HOST, key, OUT / "return-probe.3dsx", [], return_to_link=False)
+        self.assertEqual(self.server.wait(timeout=3), 0)
+        block = (self.folder / ".launch").read_bytes()
+        self.assertEqual(struct.unpack("<I", block[:4]), (1,))
+
+    def test_paired_deploy_args_none_does_not_launch(self):
+        key = b"k" * 32
+        client.deploy(HOST, key, OUT / "return-probe.3dsx", None)
+        self.assertFalse((self.folder / ".launch").exists())
+        with client.connect(HOST, key) as ftp:
+            self.assertEqual(ftp.voidcmd("NOOP"), "200 OK")
+
+    def test_probe_preserves_exact_argv(self):
+        key = b"k" * 32
+        for interrupt, flag, expected_argc in (
+            (False, b"--auto", 4),
+            (True, b"--interrupt", 3),
+        ):
+            with self.subTest(interrupt=interrupt):
+                with mock.patch.object(client, "wait_return"):
+                    client.probe(HOST, key, OUT / "return-probe.3dsx", interrupt=interrupt)
+                self.assertEqual(self.server.wait(timeout=3), 0)
+                block = (self.folder / ".launch").read_bytes()
+                self.assertEqual(struct.unpack("<I", block[:4]), (expected_argc,))
+                self.assertEqual(block[4:].split(b"\0")[1], flag)
+                self.server.stdout.close()
+                (self.folder / ".launch").unlink()
+                self.server = subprocess.Popen(
+                    [OUT / "host"], cwd=self.folder, stdout=subprocess.PIPE, text=True
+                )
+                self.assertEqual(self.server.stdout.readline().strip(), "Listening")

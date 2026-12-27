@@ -128,19 +128,12 @@ int main(int argc, char** argv) {
   if (R_FAILED(filesystem)) { gfxExit(); return 1; }
   Run run;
   // libctru's default argv setup moved the netloader's trailing host token into
-  // __3dslink_host (zero for SD-card and Azahar launches).
+  // __3dslink_host (zero for SD-card and Azahar launches). Only accept
+  // --dartbrew-link=<ip> when __3dslink_host is zero; never let argv override
+  // an ordinary netloader launch or accept 0.0.0.0.
   uint8_t link_host[4];
-  memcpy(link_host, &__3dslink_host.s_addr, sizeof(link_host));
-  // Only accept --dartbrew-link=<ip> when libctru did not supply an authentic
-  // 3dslink host token; never let argv override an ordinary netloader launch or
-  // accept the unspecified 0.0.0.0 address.
   const bool paired =
-      __3dslink_host.s_addr == 0 && argc > 1 &&
-      strncmp(argv[argc - 1], ctr::kLinkHostPrefix,
-              sizeof(ctr::kLinkHostPrefix) - 1) == 0 &&
-      inet_pton(AF_INET, argv[argc - 1] + sizeof(ctr::kLinkHostPrefix) - 1,
-                link_host) == 1 &&
-      (link_host[0] | link_host[1] | link_host[2] | link_host[3]) != 0;
+      ctr::ParseLinkHost(__3dslink_host.s_addr, argc, argv, link_host);
   ctr::RunConfig identity;
   ctr::ArgIdentity from_args = ctr::ReadArgs(argc, argv, ctr_program.build, link_host, &identity);
   bool identified = from_args == ctr::ArgIdentity::ok;
@@ -150,16 +143,12 @@ int main(int argc, char** argv) {
     if (config) fclose(config);
   }
   // Rosalina consumes the selected target at the next homebrew launch.
-  // An early exit in the runtime must return to the loader without issuing
-  // a receipt. The normal teardown replaces this marker after Report::End.
-  // Never arm return_to_link from a stale ctr-runtime-run.cfg fallback.
-  const bool return_to_link =
-      paired && from_args == ctr::ArgIdentity::ok &&
-      identity.environment == "hardware" &&
-      ctr::ValidRunId(identity.run_id);
-  if (return_to_link &&
-      !ctr::ScheduleLaunch(
-          ctr::ReturnToLink(identity.run_id, ctr::LinkReturn::interrupted))) {
+  // Receipts are only armed from hardware argv identity, never from a stale
+  // ctr-runtime-run.cfg fallback; any other paired launch still returns to
+  // dartbrew-link with no receipt.
+  const ctr::LinkReturnPlan link_return =
+      ctr::PlanLinkReturn(paired, from_args, identity);
+  if (link_return.on_start && !ctr::ScheduleLaunch(*link_return.on_start)) {
     printf("Could not schedule return to dartbrew-link.\n");
     fsExit();
     gfxExit();
@@ -379,9 +368,8 @@ int main(int argc, char** argv) {
   link.Close();
   sockets.Stop();
   if (journal && fclose(journal)) outcome = ctr::Outcome::fail;
-  if (return_to_link && began &&
-      !ctr::ScheduleLaunch(
-          ctr::ReturnToLink(identity.run_id, ctr::LinkReturn::completed))) {
+  if (link_return.on_complete && began &&
+      !ctr::ScheduleLaunch(*link_return.on_complete)) {
     outcome = ctr::Outcome::fail;
   }
   fsExit();

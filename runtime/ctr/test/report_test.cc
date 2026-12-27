@@ -582,6 +582,101 @@ void ConcurrentOutputFromIsolates() {
   assert(output_count == kThreads * kMessages);
   fclose(journal);
 }
+
+void LinkHostAndReturnPlan() {
+  uint8_t host[4] = {};
+  const uint32_t netloader_ip = 0x1e08a8c0u;  // 192.168.8.30 little-endian.
+  char prog[] = "app.3dsx";
+  char marker[] = "--dartbrew-link=192.168.8.30";
+  char zero_marker[] = "--dartbrew-link=0.0.0.0";
+  char leading_zero[] = "--dartbrew-link=01.2.3.4";
+  char peer_literal[] = "--dartbrew-link=peer";
+  char trailing_garbage[] = "--dartbrew-link=192.168.8.30x";
+  char extra[] = "arg";
+
+  char* valid_argv[] = {prog, marker};
+  assert(ctr::ParseLinkHost(0, 2, valid_argv, host));
+  assert(host[0] == 192 && host[1] == 168 && host[2] == 8 && host[3] == 30);
+
+  // Non-zero __3dslink_host is never overridden by argv.
+  char other_marker[] = "--dartbrew-link=10.0.0.1";
+  char* override_argv[] = {prog, other_marker};
+  uint8_t expected_netloader[4] = {};
+  memcpy(expected_netloader, &netloader_ip, 4);
+  assert(!ctr::ParseLinkHost(netloader_ip, 2, override_argv, host));
+  assert(memcmp(host, expected_netloader, 4) == 0);
+
+  // Invalid markers fail without mutating host from netloader_ip (0).
+  for (char* bad : {zero_marker, leading_zero, peer_literal, trailing_garbage}) {
+    char* bad_argv[] = {prog, bad};
+    memset(host, 0xaa, sizeof(host));
+    assert(!ctr::ParseLinkHost(0, 2, bad_argv, host));
+    assert(host[0] == 0 && host[1] == 0 && host[2] == 0 && host[3] == 0);
+  }
+  // Non-trailing marker is ignored.
+  char* middle_argv[] = {prog, marker, extra};
+  assert(!ctr::ParseLinkHost(0, 3, middle_argv, host));
+  // argc <= 1 and null argv are rejected safely.
+  char* only_prog[] = {prog};
+  assert(!ctr::ParseLinkHost(0, 1, only_prog, host));
+  assert(!ctr::ParseLinkHost(0, 2, nullptr, host));
+
+  // ReadArgs ignores trailing --dartbrew-link=<ip>.
+  char schema_arg[] = "--ctr-run=schema=2";
+  char run_id_arg[] = "--ctr-run=run_id=0123456789abcdef0123456789abcdef";
+  char sha_arg[] =
+      "--ctr-run=artifact_sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  char env_arg[] = "--ctr-run=environment=hardware";
+  char* run_argv[] = {prog, schema_arg, run_id_arg, sha_arg, env_arg, marker};
+  ctr::RunConfig parsed;
+  uint8_t parsed_host[4] = {};
+  assert(ctr::ParseLinkHost(0, 6, run_argv, parsed_host));
+  assert(ctr::ReadArgs(6, run_argv, build, parsed_host, &parsed) ==
+         ctr::ArgIdentity::ok);
+
+  // PlanLinkReturn covers unpaired, hardware receipt, cfg fallback, invalid,
+  // azahar, and bad run_id.
+  const ctr::LinkReturnPlan unpaired =
+      ctr::PlanLinkReturn(false, ctr::ArgIdentity::ok, parsed);
+  assert(!unpaired.on_start && !unpaired.on_complete);
+
+  const ctr::LinkReturnPlan receipt =
+      ctr::PlanLinkReturn(true, ctr::ArgIdentity::ok, parsed);
+  assert(receipt.on_start && receipt.on_start->path == ctr::kLinkPath);
+  assert(receipt.on_start->args.size() == 2 &&
+         receipt.on_start->args[0] == "--interrupted" &&
+         receipt.on_start->args[1] == parsed.run_id);
+  assert(receipt.on_complete && receipt.on_complete->path == ctr::kLinkPath);
+  assert(receipt.on_complete->args.size() == 2 &&
+         receipt.on_complete->args[0] == "--receipt" &&
+         receipt.on_complete->args[1] == parsed.run_id);
+
+  // Stale ctr-runtime-run.cfg (ArgIdentity::absent) never arms a receipt.
+  const ctr::LinkReturnPlan cfg_fallback =
+      ctr::PlanLinkReturn(true, ctr::ArgIdentity::absent, parsed);
+  assert(cfg_fallback.on_start && cfg_fallback.on_start->path == ctr::kLinkPath);
+  assert(cfg_fallback.on_start->args.empty());
+  assert(!cfg_fallback.on_complete);
+
+  const ctr::LinkReturnPlan invalid =
+      ctr::PlanLinkReturn(true, ctr::ArgIdentity::invalid, parsed);
+  assert(invalid.on_start && invalid.on_start->args.empty());
+  assert(!invalid.on_complete);
+
+  ctr::RunConfig azahar = parsed;
+  azahar.environment = "azahar";
+  const ctr::LinkReturnPlan azahar_plan =
+      ctr::PlanLinkReturn(true, ctr::ArgIdentity::ok, azahar);
+  assert(azahar_plan.on_start && azahar_plan.on_start->args.empty());
+  assert(!azahar_plan.on_complete);
+
+  ctr::RunConfig bad_id = parsed;
+  bad_id.run_id = "not-a-valid-run-id";
+  const ctr::LinkReturnPlan bad_id_plan =
+      ctr::PlanLinkReturn(true, ctr::ArgIdentity::ok, bad_id);
+  assert(bad_id_plan.on_start && bad_id_plan.on_start->args.empty());
+  assert(!bad_id_plan.on_complete);
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -605,4 +700,5 @@ int main(int argc, char** argv) {
   LinkedOutput();
   ArgvIdentity();
   ApplicationArgs();
+  LinkHostAndReturnPlan();
 }

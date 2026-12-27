@@ -353,6 +353,50 @@ ArgIdentity ReadArgs(int argc, char** argv, const BuildIdentity& build,
   }
   return ArgIdentity::ok;
 }
+// Strict dotted-decimal IPv4 without leading zeros or trailing characters.
+static bool ParseStrictIpv4(const char* text, uint8_t out[4]) {
+  if (!text) return false;
+  const char* part = text;
+  uint8_t parsed[4] = {};
+  for (unsigned i = 0; i < 4; ++i) {
+    const char* end = i < 3 ? strchr(part, '.') : part + strlen(part);
+    if (!end || end == part || static_cast<size_t>(end - part) > 3) {
+      return false;
+    }
+    if (end - part > 1 && part[0] == '0') return false;
+    unsigned long octet = 0;
+    if (!Number(part, end, 3, 255, 0, &octet)) return false;
+    parsed[i] = static_cast<uint8_t>(octet);
+    part = end + 1;
+  }
+  memcpy(out, parsed, sizeof(parsed));
+  return true;
+}
+bool ParseLinkHost(uint32_t netloader_host, int argc, char** argv,
+                   uint8_t link_host[4]) {
+  memcpy(link_host, &netloader_host, 4);
+  if (netloader_host != 0 || argc <= 1 || !argv || !argv[argc - 1]) {
+    return false;
+  }
+  const size_t prefix_len = sizeof(kLinkHostPrefix) - 1;
+  const char* trailing = argv[argc - 1];
+  if (strncmp(trailing, kLinkHostPrefix, prefix_len) != 0) return false;
+  uint8_t parsed[4] = {};
+  if (!ParseStrictIpv4(trailing + prefix_len, parsed)) return false;
+  if ((parsed[0] | parsed[1] | parsed[2] | parsed[3]) == 0) return false;
+  memcpy(link_host, parsed, sizeof(parsed));
+  return true;
+}
+LinkReturnPlan PlanLinkReturn(bool paired, ArgIdentity from_args,
+                              const RunConfig& identity) {
+  if (!paired) return {};
+  if (from_args == ArgIdentity::ok && identity.environment == "hardware" &&
+      ValidRunId(identity.run_id)) {
+    return {ReturnToLink(identity.run_id, LinkReturn::interrupted),
+            ReturnToLink(identity.run_id, LinkReturn::completed)};
+  }
+  return {ReturnToLink(), std::nullopt};
+}
 Report::~Report() = default;
 void Report::Emit(const std::string& record) {
   Lock lock(mutex_);

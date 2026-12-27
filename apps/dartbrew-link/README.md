@@ -30,8 +30,14 @@ The first probe deliberately exits early. It checks that the loader comes
 back with `interrupted:<run_id>` and can accept another launch. The second
 probe checks argument delivery, requests a return and passes a unique
 receipt to the new link process. The client reconnects and checks `SITE LAST`
-for that receipt. It never repeats an ambiguous launch. Use `run FILE [args...]`
-to launch another app automatically. Other apps must request their own return.
+for that receipt. It never repeats an ambiguous launch. Use
+`run [--no-return] FILE [args...]` to launch another app automatically. On
+paired launches, `client.py` appends `--dartbrew-link=peer` by default (which
+`dartbrew-link` expands to `--dartbrew-link=<peer_ip>`) so Dart apps built with
+this launcher return to `dartbrew-link` on exit. Place `--no-return` before
+`FILE` to opt out (for example, when launching a non-Dart homebrew app that
+rejects extra `argv` entries). In `--manual` mode, launch arguments are passed
+unchanged and shown on screen for approval, with no automatic return marker.
 
 Paired sessions use `USER auto <client_nonce>` and mutual HMAC-SHA256 over
 fresh nonces for login, `SITE LAST` return receipts, and launches. Launch
@@ -45,9 +51,15 @@ or B to decline. START exits normally.
 ## Recovery
 
 For paired runs, the Dart launcher sets a one-use return to dartbrew-link
-before starting the VM. It replaces the interruption marker with the run
-ID after normal teardown. The CLI requires a separate terminal result and
-a matching return receipt. An interrupted run cannot count as a pass.
+before starting the VM. When launched with valid hardware `--ctr-run=` argv
+identity, it arms an interruption marker and replaces it with the run ID
+after normal teardown; the CLI requires a separate terminal result and a
+matching return receipt, so an interrupted run cannot count as a pass. Any
+other paired launch (including missing or invalid `--ctr-run=` arguments, or
+a `ctr-runtime-run.cfg` fallback) arms a plain return to `dartbrew-link` with
+no receipt—receipts are never armed from `ctr-runtime-run.cfg`. Older SDK
+binaries built before this launcher change only auto-return when launched with
+valid hardware `--ctr-run=` argv identity.
 
 The app also retries network startup while Wi-Fi reconnects. It reopens
 the listener after a network address change. Use X to reconnect immediately

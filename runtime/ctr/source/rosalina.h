@@ -48,6 +48,8 @@ inline bool ValidRunId(const std::string& id) {
          id.find_first_not_of("0123456789abcdef") == std::string::npos;
 }
 
+inline Launch ReturnToLink() { return {kLinkPath, {}}; }
+
 inline Launch ReturnToLink(const std::string& id, LinkReturn state) {
   return {kLinkPath, {state == LinkReturn::completed ? "--receipt"
                                                     : "--interrupted",
