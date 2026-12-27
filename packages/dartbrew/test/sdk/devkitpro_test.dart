@@ -4,6 +4,8 @@ import 'package:dartbrew/src/sdk/devkitpro.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
+import '../support/test_folder.dart';
+
 import '../support/ctr_build_stubs.dart';
 
 void main() {
@@ -148,7 +150,7 @@ void main() {
     'an explicit missing install names the variables and installation guide',
     () async {
       final missing = p.join(
-        Directory.systemTemp.path,
+        testFolder('absent-devkitpro-').path,
         'absent-devkitpro-test',
         'no-sdk',
       );

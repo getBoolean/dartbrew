@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:dartbrew/src/commands/run.dart';
 import 'package:dartbrew/src/errors.dart';
@@ -13,7 +14,99 @@ import 'package:dartbrew/src/device/stream.dart';
 import 'package:dartbrew/src/device/verdict.dart';
 import 'package:dartbrew/src/targets/ctr/netloader.dart';
 import 'package:dartbrew/src/targets/ctr/pipeline.dart';
+import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
+
+import '../support/test_folder.dart';
+
+File _stubApp() => File(p.join(testFolder('device-app-').path, 'app.3dsx'));
+
+final class _ObservingSocket implements Socket {
+  final Socket _inner;
+  final void Function() _onChunkDelivered;
+
+  _ObservingSocket(this._inner, this._onChunkDelivered);
+
+  @override
+  StreamSubscription<Uint8List> listen(
+    void Function(Uint8List event)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) => _inner.listen(
+    (chunk) {
+      onData?.call(chunk);
+      _onChunkDelivered();
+    },
+    onError: onError,
+    onDone: onDone,
+    cancelOnError: cancelOnError,
+  );
+
+  @override
+  InternetAddress get remoteAddress => _inner.remoteAddress;
+  @override
+  int get remotePort => _inner.remotePort;
+  @override
+  InternetAddress get address => _inner.address;
+  @override
+  int get port => _inner.port;
+  @override
+  void write(Object? object) => _inner.write(object);
+  @override
+  void writeln([Object? object = '']) => _inner.writeln(object);
+  @override
+  void add(List<int> data) => _inner.add(data);
+  @override
+  Future<void> flush() => _inner.flush();
+  @override
+  Future<void> close() => _inner.close();
+  @override
+  void destroy() => _inner.destroy();
+  @override
+  Future<void> get done => _inner.done;
+  @override
+  Never noSuchMethod(Invocation invocation) =>
+      super.noSuchMethod(invocation) as Never;
+}
+
+final class _ObservingServerSocket implements ServerSocket {
+  final ServerSocket _inner;
+  final void Function() _onFirstChunkDelivered;
+  var _wrappedFirst = false;
+
+  _ObservingServerSocket(this._inner, this._onFirstChunkDelivered);
+
+  @override
+  StreamSubscription<Socket> listen(
+    void Function(Socket event)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) => _inner.listen(
+    (socket) {
+      if (!_wrappedFirst) {
+        _wrappedFirst = true;
+        onData?.call(_ObservingSocket(socket, _onFirstChunkDelivered));
+      } else {
+        onData?.call(socket);
+      }
+    },
+    onError: onError,
+    onDone: onDone,
+    cancelOnError: cancelOnError,
+  );
+
+  @override
+  InternetAddress get address => _inner.address;
+  @override
+  int get port => _inner.port;
+  @override
+  Future<ServerSocket> close() => _inner.close();
+  @override
+  Never noSuchMethod(Invocation invocation) =>
+      super.noSuchMethod(invocation) as Never;
+}
 
 const _identity = RunIdentity(
   schema: 2,
@@ -129,7 +222,7 @@ void main() {
               throw const DartbrewException(1, 'Loader did not return');
             },
           ),
-          app: File('unused.3dsx'),
+          app: _stubApp(),
           identity: _identity,
           listener: listener,
           deadlines: const RunDeadlines(connect: Duration(milliseconds: 10)),
@@ -161,7 +254,7 @@ void main() {
               onDispose: () =>
                   throw const DartbrewException(1, 'cleanup failed'),
             ),
-            app: File('unused.3dsx'),
+            app: _stubApp(),
             identity: _identity,
             listener: listener,
             onError: programErrors.add,
@@ -211,7 +304,7 @@ void main() {
 
       final result = await runOnDevice(
         device: device,
-        app: File('unused.3dsx'),
+        app: _stubApp(),
         identity: _identity,
         listener: listener,
         deadlines: const RunDeadlines(
@@ -283,7 +376,7 @@ void main() {
 
         final result = await runOnDevice(
           device: device,
-          app: File('unused.3dsx'),
+          app: _stubApp(),
           identity: _identity,
           listener: listener,
           input: () => Stream.fromIterable([
@@ -318,7 +411,7 @@ void main() {
 
       final result = await runOnDevice(
         device: device,
-        app: File('unused.3dsx'),
+        app: _stubApp(),
         identity: _identity,
         listener: listener,
         input: () => input.stream,
@@ -435,7 +528,7 @@ void main() {
       );
       final result = await runOnDevice(
         device: device,
-        app: File('unused.3dsx'),
+        app: _stubApp(),
         identity: _identity,
         listener: listener,
         input: () => throw StateError('Stream has already been listened to.'),
@@ -450,6 +543,10 @@ void main() {
     () async {
       final listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
       addTearDown(listener.close);
+      final rogueDelivered = Completer<void>();
+      final observed = _ObservingServerSocket(listener, () {
+        if (!rogueDelivered.isCompleted) rogueDelivered.complete();
+      });
       final rogueReceived = <int>[];
       final appReceived = <int>[];
       Socket? rogue;
@@ -462,7 +559,7 @@ void main() {
             'CTR_RUNTIME {"event":"output","run_id":"wrong","text":"x"}\n',
           );
           await rogue!.flush();
-          await Future<void>.delayed(const Duration(milliseconds: 50));
+          await rogueDelivered.future.timeout(const Duration(seconds: 5));
 
           final app = await Socket.connect(InternetAddress.loopbackIPv4, port);
           app.write(
@@ -505,9 +602,9 @@ void main() {
 
       final result = await runOnDevice(
         device: device,
-        app: File('unused.3dsx'),
+        app: _stubApp(),
         identity: _identity,
-        listener: listener,
+        listener: observed,
         input: () => Stream.fromIterable([utf8.encode('secret-stdin\n')]),
         deadlines: const RunDeadlines(
           connect: Duration(seconds: 5),
@@ -529,6 +626,7 @@ void main() {
       final listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
       addTearDown(listener.close);
       final rogues = <Socket>[];
+      final evicted = Completer<void>();
       final device = _FakeDevice(
         accepts: (_) => true,
         onLaunch: (port) async {
@@ -537,10 +635,16 @@ void main() {
               InternetAddress.loopbackIPv4,
               port,
             );
-            rogue.listen((_) {}, onError: (Object _) {});
+            rogue.listen(
+              (_) {},
+              onDone: () {
+                if (i < 2 && !evicted.isCompleted) evicted.complete();
+              },
+              onError: (Object _) {},
+            );
             rogues.add(rogue);
           }
-          await Future<void>.delayed(const Duration(milliseconds: 50));
+          await evicted.future.timeout(const Duration(seconds: 5));
           final app = await Socket.connect(InternetAddress.loopbackIPv4, port);
           app.write(_passingRun());
           await app.flush();
@@ -550,7 +654,7 @@ void main() {
 
       final result = await runOnDevice(
         device: device,
-        app: File('unused.3dsx'),
+        app: _stubApp(),
         identity: _identity,
         listener: listener,
         deadlines: const RunDeadlines(
@@ -618,7 +722,7 @@ void main() {
 
         final result = await runOnDevice(
           device: device,
-          app: File('unused.3dsx'),
+          app: _stubApp(),
           identity: _identity,
           listener: listener,
           onOutput: outputs.add,
@@ -653,7 +757,7 @@ void main() {
 
       final result = await runOnDevice(
         device: device,
-        app: File('unused.3dsx'),
+        app: _stubApp(),
         identity: _identity,
         listener: listener,
         onOutput: outputs.add,
@@ -678,6 +782,10 @@ void main() {
           0,
         );
         addTearDown(listener.close);
+        final rogueDelivered = Completer<void>();
+        final observed = _ObservingServerSocket(listener, () {
+          if (!rogueDelivered.isCompleted) rogueDelivered.complete();
+        });
         final device = _FakeDevice(
           accepts: (_) => true,
           onLaunch: (port) async {
@@ -687,7 +795,7 @@ void main() {
             );
             rogue.write(_record({'event': 'output', 'text': 'spoofed'}));
             await rogue.flush();
-            await Future<void>.delayed(const Duration(milliseconds: 50));
+            await rogueDelivered.future.timeout(const Duration(seconds: 5));
 
             final app = await Socket.connect(
               InternetAddress.loopbackIPv4,
@@ -701,9 +809,9 @@ void main() {
         );
         final result = await runOnDevice(
           device: device,
-          app: File('unused.3dsx'),
+          app: _stubApp(),
           identity: _identity,
-          listener: listener,
+          listener: observed,
           deadlines: const RunDeadlines(
             connect: Duration(seconds: 5),
             idle: Duration(seconds: 5),
@@ -747,7 +855,7 @@ void main() {
         );
         final result = await runOnDevice(
           device: device,
-          app: File('unused.3dsx'),
+          app: _stubApp(),
           identity: _identity,
           listener: listener,
           deadlines: const RunDeadlines(

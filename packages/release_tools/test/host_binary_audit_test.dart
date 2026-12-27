@@ -7,6 +7,8 @@ import 'package:release_tools/src/host.dart';
 import 'package:release_tools/src/host_binary_audit.dart';
 import 'package:test/test.dart';
 
+import 'support/test_folder.dart';
+
 /// Single-section PE32+ import directory with one descriptor and terminator.
 Uint8List fixture(String dll) {
   final bytes = Uint8List(1024);
@@ -61,8 +63,7 @@ Load command 9
     },
   );
   test('PE import closure names the unresolved dependency', () async {
-    final root = await Directory.systemTemp.createTemp('sdk-audit-');
-    addTearDown(() => root.delete(recursive: true));
+    final root = testFolder('sdk-audit-');
     final app = await File(
       p.join(root.path, 'app.exe'),
     ).writeAsBytes(fixture('missing.dll'));
@@ -80,8 +81,7 @@ Load command 9
   test(
     'PE recursively follows packaged companions to their system imports',
     () async {
-      final root = await Directory.systemTemp.createTemp('sdk-audit-');
-      addTearDown(() => root.delete(recursive: true));
+      final root = testFolder('sdk-audit-');
       final app = await File(
         p.join(root.path, 'app.exe'),
       ).writeAsBytes(fixture('companion.dll'));

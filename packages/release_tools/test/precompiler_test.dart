@@ -10,6 +10,8 @@ import 'package:release_tools/src/precompiler.dart';
 import 'package:dartbrew/native_build.dart' show StageFailure;
 import 'package:test/test.dart';
 
+import 'support/test_folder.dart';
+
 String _sha(String text) => sha256.convert(utf8.encode(text)).toString();
 
 const _head = 'abcdef0123456789abcdef0123456789abcdef01';
@@ -26,8 +28,7 @@ void main() {
   late Directory root;
 
   setUp(() {
-    root = Directory.systemTemp.createTempSync('precompiler-test-');
-    addTearDown(() => root.deleteSync(recursive: true));
+    root = testFolder('precompiler-test-');
   });
 
   File write(String relative, String content) =>

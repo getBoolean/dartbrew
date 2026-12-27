@@ -5,12 +5,13 @@ import 'package:release_tools/src/compile_plan.dart';
 import 'package:release_tools/src/release_check.dart';
 import 'package:test/test.dart';
 
+import 'support/test_folder.dart';
+
 void main() {
   test(
     'compiler inputs keep their order and omit host paths and dependency flags',
     () async {
-      final root = Directory.systemTemp.createTempSync('runtime-source-');
-      addTearDown(() => root.deleteSync(recursive: true));
+      final root = testFolder('runtime-source-');
       final profile = TargetProfile.load(
         File(p.join(await repositoryRoot(), 'toolchain', 'target-ctr.json')),
       );
@@ -87,8 +88,7 @@ void main() {
   test(
     'rejects backticks and truncated option flags with FormatException',
     () async {
-      final root = Directory.systemTemp.createTempSync('runtime-source-sec-');
-      addTearDown(() => root.deleteSync(recursive: true));
+      final root = testFolder('runtime-source-sec-');
       final profile = TargetProfile.load(
         File(p.join(await repositoryRoot(), 'toolchain', 'target-ctr.json')),
       );

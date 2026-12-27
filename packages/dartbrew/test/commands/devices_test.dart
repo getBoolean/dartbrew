@@ -8,6 +8,9 @@ import 'package:dartbrew/src/targets/ctr/netloader.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
+import '../support/fake_console.dart';
+import '../support/test_folder.dart';
+
 class DevicesRun {
   final int? code;
   final String out;
@@ -31,7 +34,7 @@ Future<DevicesRun> runDevices(
         azaharHost: AzaharHost(
           environment: environment,
           operatingSystem: Platform.operatingSystem,
-          currentDirectory: Directory.systemTemp.path,
+          currentDirectory: testFolder('dartbrew-devices-cwd-').path,
         ),
         out: out,
         err: err,
@@ -49,15 +52,6 @@ NetloaderClient loopbackClient({required int port, int replyPort = 0}) =>
       broadcastAddress: InternetAddress.loopbackIPv4,
       interfaceAddresses: () async => [InternetAddress.loopbackIPv4],
     );
-
-Future<int> freeUdpPort() async {
-  final socket = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
-  final port = socket.port;
-  socket.close();
-  // Sockets close asynchronously; give the port time to be released.
-  await Future<void>.delayed(const Duration(milliseconds: 50));
-  return port;
-}
 
 /// Answers `3dsboot` with `boot3ds` sent to [replyPort], like a console.
 Future<RawDatagramSocket> fakeConsole(int replyPort) async {
@@ -122,8 +116,7 @@ void main() {
   test(
     'Azahar found through DARTBREW_AZAHAR is listed with its path',
     () async {
-      final dir = Directory.systemTemp.createTempSync('dartbrew-devices-');
-      addTearDown(() => dir.deleteSync(recursive: true));
+      final dir = testFolder('dartbrew-devices-');
       final azahar = File(p.join(dir.path, 'azahar.exe'))
         ..writeAsStringSync('');
 
@@ -140,8 +133,7 @@ void main() {
   );
 
   test('Azahar found on PATH is listed', () async {
-    final dir = Directory.systemTemp.createTempSync('dartbrew-devices-');
-    addTearDown(() => dir.deleteSync(recursive: true));
+    final dir = testFolder('dartbrew-devices-');
     final name = Platform.isWindows ? 'azahar.exe' : 'azahar';
     final azahar = File(p.join(dir.path, name))..writeAsStringSync('');
 

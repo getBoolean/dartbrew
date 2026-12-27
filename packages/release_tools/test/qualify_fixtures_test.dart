@@ -6,14 +6,12 @@ import 'package:path/path.dart' as p;
 import 'package:release_tools/src/qualify_runner.dart';
 import 'package:test/test.dart';
 
+import 'support/test_folder.dart';
+
 const _emptyObjSha =
     '44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a';
 
-Directory _tempDir(String prefix) {
-  final dir = Directory.systemTemp.createTempSync(prefix);
-  addTearDown(() => dir.deleteSync(recursive: true));
-  return dir;
-}
+Directory _tempDir(String prefix) => testFolder(prefix);
 
 File _fakeAzaharExe(Directory parent) {
   final dir = Directory(p.join(parent.path, 'emu-bin'))..createSync();

@@ -6,6 +6,8 @@ import 'package:dartbrew/src/targets/ctr/pipeline.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
+import '../support/test_folder.dart';
+
 const _runId = '0123456789abcdef0123456789abcdef';
 
 final _build = CtrBuild(
@@ -28,8 +30,7 @@ final _b = 'b' * 64;
 void main() {
   group('golden bytes', () {
     test('run.json of a schema-2 console run', () {
-      final directory = Directory.systemTemp.createTempSync('run-identity-');
-      addTearDown(() => directory.deleteSync(recursive: true));
+      final directory = testFolder('run-identity-');
       RunIdentity.ofBuild(
         _build,
         schema: 2,

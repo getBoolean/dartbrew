@@ -7,6 +7,8 @@ import 'package:release_tools/src/release_check.dart';
 import 'package:release_tools/src/upstream.dart';
 import 'package:test/test.dart';
 
+import '../support/test_folder.dart';
+
 void main() {
   group('PublicApiInventory', () {
     test(
@@ -329,7 +331,7 @@ void main() {
           '--environment',
           'host',
           '--dart-sdk',
-          Directory.systemTemp.path,
+          testFolder('ctr-inv-empty-').path,
           '--public-api-inventory',
           '',
         ]);
@@ -341,8 +343,7 @@ void main() {
     test(
       'run_conformance rejects symlinked sdk/lib/libraries.json escaping --dart-sdk',
       () async {
-        final temp = Directory.systemTemp.createTempSync('ctr-inv-symlink-');
-        addTearDown(() => temp.deleteSync(recursive: true));
+        final temp = testFolder('ctr-inv-symlink-');
         final fakeSdk = Directory(p.join(temp.path, 'sdk_root'))
           ..createSync(recursive: true);
         final outsideSecret = File(p.join(temp.path, 'secret.txt'))

@@ -3,12 +3,13 @@ import 'package:path/path.dart' as p;
 import 'package:release_tools/src/notices.dart';
 import 'package:test/test.dart';
 
+import 'support/test_folder.dart';
+
 void main() {
   test(
     'indexes pinned Dart and every transitive production dependency once',
     () async {
-      final root = await Directory.systemTemp.createTemp('notices-');
-      addTearDown(() => root.delete(recursive: true));
+      final root = testFolder('notices-');
       final sdk = Directory(p.join(root.path, 'sdk'))..createSync();
       final licenses = Directory(p.join(root.path, 'release', 'licenses'))
         ..createSync(recursive: true);

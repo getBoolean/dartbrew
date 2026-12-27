@@ -14,12 +14,9 @@ import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
 import '../../support/ctr_build_stubs.dart';
+import '../../support/test_folder.dart';
 
-Directory _tempDir(String prefix) {
-  final dir = Directory.systemTemp.createTempSync(prefix);
-  addTearDown(() => dir.deleteSync(recursive: true));
-  return dir;
-}
+Directory _tempDir(String prefix) => testFolder(prefix);
 
 void _writeFreshPackageProject(
   Directory project, {

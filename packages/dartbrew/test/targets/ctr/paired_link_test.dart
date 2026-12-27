@@ -7,6 +7,8 @@ import 'package:dartbrew/src/errors.dart';
 import 'package:dartbrew/src/targets/ctr/paired_link.dart';
 import 'package:test/test.dart';
 
+import '../../support/test_folder.dart';
+
 String _tag(List<int> key, String nonce, String message) =>
     Hmac(sha256, key).convert(utf8.encode('$nonce $message')).toString();
 
@@ -24,19 +26,15 @@ void main() {
   final secret = List.generate(32, (i) => i);
 
   setUp(() async {
-    final raw = await Directory.systemTemp.createTemp('paired-link-');
+    final raw = testFolder('paired-link-');
     keys = Directory(await raw.resolveSymbolicLinks());
     if (!Platform.isWindows) {
       await Process.run('chmod', ['0700', keys.path]);
     }
     app = await File('${keys.path}/probe').writeAsString('3DSX');
     server = await ServerSocket.bind(host, 0);
+    addTearDown(server.close);
     link = PairedLink(keys: keys, port: server.port);
-  });
-
-  tearDown(() async {
-    await server.close();
-    await keys.delete(recursive: true);
   });
 
   Future<void> writeKey(List<int> bytes, {String? name}) async {

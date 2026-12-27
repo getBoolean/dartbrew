@@ -8,6 +8,7 @@ import 'package:test/test.dart';
 
 import '../support/ctr_build_stubs.dart';
 import '../support/fake_sdk.dart';
+import '../support/test_folder.dart';
 
 Matcher _formatError(Object message) => throwsA(
   isA<FormatException>().having((e) => e.message, 'message', message),
@@ -80,8 +81,7 @@ void main() {
     });
 
     test('an asset symlink that leaves the SDK is rejected', () async {
-      final outside = Directory.systemTemp.createTempSync('dartbrew-outside-');
-      addTearDown(() => outside.deleteSync(recursive: true));
+      final outside = testFolder('dartbrew-outside-');
       final target = File(p.join(outside.path, 'tool'))
         ..writeAsStringSync(payload);
       final root = fakeSdk(files: {'bin/link': payloadDigest}).root;

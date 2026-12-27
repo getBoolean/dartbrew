@@ -15,6 +15,8 @@ import 'package:release_tools/src/conformance/status_file.dart';
 import 'package:release_tools/src/conformance/upstream_inventory.dart';
 import 'package:test/test.dart';
 
+import '../support/test_folder.dart';
+
 UpstreamCase example(String suite, [JsonObject fields = const {}]) =>
     UpstreamCase({
       'id': '$suite/example_test',
@@ -104,8 +106,7 @@ void main() {
   });
 
   test('the compressed report is bounded after decoding', () async {
-    final root = await Directory.systemTemp.createTemp('compressed-report-');
-    addTearDown(() => root.delete(recursive: true));
+    final root = testFolder('compressed-report-');
     final file = File.fromUri(root.uri.resolve('nested/report.json.gz'));
     await writeConformanceReport(file, report);
     final text = await readBoundedTextFile(file, compressed: true);
@@ -209,8 +210,7 @@ void main() {
   });
 
   test('progress only resumes clean whole batches of the same SDK', () async {
-    final dir = await Directory.systemTemp.createTemp('progress-test-');
-    addTearDown(() => dir.delete(recursive: true));
+    final dir = testFolder('progress-test-');
     final file = File.fromUri(dir.uri.resolve('batch.jsonl'));
     final tests = cases.map((c) => c.asRuntimeTest(dir)).toList();
     const timeout = Duration(seconds: 1);
@@ -478,8 +478,7 @@ void main() {
   });
 
   test('multitest resources use the original directory and pinned bytes', () {
-    final root = Directory.systemTemp.createTempSync('ctr-source-');
-    addTearDown(() => root.deleteSync(recursive: true));
+    final root = testFolder('ctr-source-');
     final resource = File.fromUri(root.uri.resolve('tests/lib/input.dat'));
     resource.parent.createSync(recursive: true);
     resource.writeAsStringSync('original');

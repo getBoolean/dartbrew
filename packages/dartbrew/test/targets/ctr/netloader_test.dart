@@ -9,6 +9,9 @@ import 'package:dartbrew/src/targets/ctr/netloader.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
+import '../../support/fake_console.dart';
+import '../../support/test_folder.dart';
+
 void main() {
   group('discovery', () {
     test('finds a console that replies to the reply port', () async {
@@ -62,8 +65,7 @@ void main() {
 
   group('upload', () {
     late Directory dir;
-    setUp(() => dir = Directory.systemTemp.createTempSync('netloader_test'));
-    tearDown(() => dir.deleteSync(recursive: true));
+    setUp(() => dir = testFolder('netloader_test'));
 
     File app(List<int> bytes) =>
         File(p.join(dir.path, 'hello.3dsx'))..writeAsBytesSync(bytes);
@@ -243,22 +245,6 @@ NetloaderClient loopbackClient({required int port, int replyPort = 0}) =>
       broadcastAddress: InternetAddress.loopbackIPv4,
       interfaceAddresses: () async => [InternetAddress.loopbackIPv4],
     );
-
-Future<int> freeUdpPort() async {
-  final socket = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
-  final port = socket.port;
-  socket.close();
-  // Sockets close asynchronously; give the port time to be released.
-  await Future<void>.delayed(const Duration(milliseconds: 50));
-  return port;
-}
-
-Future<int> freeTcpPort() async {
-  final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-  final port = server.port;
-  await server.close();
-  return port;
-}
 
 /// A console netloader's discovery side: answers `3dsboot` with `boot3ds`
 /// sent to [replyPort] on the sender's address, like the real netloader.

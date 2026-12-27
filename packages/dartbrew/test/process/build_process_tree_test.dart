@@ -8,6 +8,8 @@ import 'package:dartbrew/src/process/process.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
+import '../support/test_folder.dart';
+
 Future<void> _runUntilIsolateDeath((String, int) args) async {
   await BuildProcesses.scoped(startProcess, (scope) async {
     final process = await scope.start(Platform.resolvedExecutable, [
@@ -20,8 +22,7 @@ Future<void> _runUntilIsolateDeath((String, int) args) async {
 
 void main() {
   test('killing the builder isolate reaps its live tools', () async {
-    final work = await Directory.systemTemp.createTemp('dartbrew-owner-death-');
-    addTearDown(() => work.delete(recursive: true));
+    final work = testFolder('dartbrew-owner-death-');
     final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(server.close);
     final tool = File(p.join(work.path, 'witness.dart'));
@@ -51,8 +52,7 @@ Future<void> main(List<String> args) async {
   test(
     'parallel tools retain argv, cwd, environment and separate byte streams',
     () async {
-      final work = await Directory.systemTemp.createTemp('dartbrew-worker-');
-      addTearDown(() => work.delete(recursive: true));
+      final work = testFolder('dartbrew-worker-');
       final tool = File(p.join(work.path, 'echo.dart'));
       await tool.writeAsString('''
 import 'dart:convert';
@@ -94,10 +94,7 @@ void main(List<String> args) {
   test(
     'interrupt reaps an orphaned descendant holding the build pipes',
     () async {
-      final work = await Directory.systemTemp.createTemp(
-        'dartbrew-process-tree-',
-      );
-      addTearDown(() => work.delete(recursive: true));
+      final work = testFolder('dartbrew-process-tree-');
       final witness = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
       addTearDown(witness.close);
       final disconnected = witness.first.then((socket) async {

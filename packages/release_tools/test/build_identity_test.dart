@@ -5,14 +5,15 @@ import 'package:path/path.dart' as p;
 import 'package:release_tools/src/build_identity.dart';
 import 'package:test/test.dart';
 
+import 'support/test_folder.dart';
+
 import 'support/sample_toolchain.dart';
 
 void main() {
   late Directory directory;
 
   setUp(() {
-    directory = Directory.systemTemp.createTempSync('build-identity-');
-    addTearDown(() => directory.deleteSync(recursive: true));
+    directory = testFolder('build-identity-');
   });
 
   /// Writes [profile] and [specs] into [into] and loads the profile.

@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
 import '../support/fake_sdk.dart';
+import '../support/test_folder.dart';
 
 void main() {
   late FakeSdk fake;
@@ -16,13 +17,12 @@ void main() {
   setUp(() async {
     fake = fakeSdk(tools: {'kernel': 0, 'ld': 3});
     final sdk = await NativeSdk.load(fake.root.path);
-    work = Directory.systemTemp.createTempSync('dartbrew-work-');
+    work = testFolder('dartbrew-work-');
     final progressFile = File('${work.path}.progress');
     final progress = progressFile.openWrite();
     addTearDown(() async {
       await progress.close();
       progressFile.deleteSync();
-      work.deleteSync(recursive: true);
     });
     run = SdkStageRunner(sdk, work, start: startStub, progress: progress);
   });
@@ -111,8 +111,7 @@ void main() {
 
   test('refuses to write into a symlinked work directory', () async {
     final sdk = await NativeSdk.load(fake.root.path);
-    final outside = Directory.systemTemp.createTempSync('dartbrew-stage-');
-    addTearDown(() => outside.deleteSync(recursive: true));
+    final outside = testFolder('dartbrew-stage-');
     final linkedWork = p.join(work.path, 'linked-work');
     if (Platform.isWindows) {
       final result = Process.runSync('cmd', [

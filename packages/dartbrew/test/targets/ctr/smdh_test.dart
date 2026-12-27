@@ -8,11 +8,12 @@ import 'package:image/image.dart' as img;
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
+import '../../support/test_folder.dart';
+
 const _small = 0x2040, _large = 0x24c0;
 
 String _project({String? pubspec}) {
-  final root = Directory.systemTemp.createTempSync('dartbrew-smdh-');
-  addTearDown(() => root.deleteSync(recursive: true));
+  final root = testFolder('dartbrew-smdh-');
   if (pubspec != null) {
     File(p.join(root.path, 'pubspec.yaml')).writeAsStringSync(pubspec);
   }

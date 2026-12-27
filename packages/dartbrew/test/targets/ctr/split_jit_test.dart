@@ -17,6 +17,7 @@ import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
 import '../../support/ctr_build_stubs.dart';
+import '../../support/test_folder.dart';
 
 Future<Process> _startSplitStub(
   String executable,
@@ -128,8 +129,7 @@ void main() {
         environment: sdkEnv,
         start: startBuildStub,
       );
-      final cacheDir = Directory.systemTemp.createTempSync('split-jit-cache-');
-      addTearDown(() => cacheDir.deleteSync(recursive: true));
+      final cacheDir = testFolder('split-jit-cache-');
       final native = await NativeBuild(
         sdk: sdkObj,
         devkitPro: devkit,
@@ -179,8 +179,7 @@ void main() {
     'buildCtrApplication selects split JIT ignoring custom SMDH and baseline symbols',
     () async {
       final sdk = ctrBuildSdk();
-      final owner = Directory.systemTemp.createTempSync('split-jit-app-');
-      addTearDown(() => owner.deleteSync(recursive: true));
+      final owner = testFolder('split-jit-app-');
       final project = Directory(p.join(owner.path, 'project'))..createSync();
       File(p.join(project.path, 'pubspec.yaml')).writeAsStringSync(
         'name: snake\ndartbrew:\n  title: Custom Title\n  description: Custom\n',
@@ -242,8 +241,7 @@ void main() {
     'buildCtrApplication falls back to embedded .3dsx on non-baseline @Native symbol',
     () async {
       final sdk = ctrBuildSdk();
-      final owner = Directory.systemTemp.createTempSync('split-jit-fallback-');
-      addTearDown(() => owner.deleteSync(recursive: true));
+      final owner = testFolder('split-jit-fallback-');
       final project = Directory(p.join(owner.path, 'project'))..createSync();
       File(
         p.join(project.path, 'pubspec.yaml'),
@@ -294,8 +292,7 @@ void main() {
     'buildCtrApplication keeps embedded .3dsx for RomFS assets and allowSplitJit false',
     () async {
       final sdk = ctrBuildSdk();
-      final owner = Directory.systemTemp.createTempSync('split-jit-assets-');
-      addTearDown(() => owner.deleteSync(recursive: true));
+      final owner = testFolder('split-jit-assets-');
       final project = Directory(p.join(owner.path, 'project'))..createSync();
       File(p.join(project.path, 'pubspec.yaml')).writeAsStringSync(
         'name: asset_app\ndartbrew:\n  assets:\n    - data/\n',
@@ -361,8 +358,7 @@ void main() {
         environment: sdkEnv,
         start: startBuildStub,
       );
-      final cacheDir = Directory.systemTemp.createTempSync('split-jit-fail-');
-      addTearDown(() => cacheDir.deleteSync(recursive: true));
+      final cacheDir = testFolder('split-jit-fail-');
       final native = await NativeBuild(
         sdk: sdkObj,
         devkitPro: devkit,
@@ -422,8 +418,7 @@ void main() {
   test(
     'ConsoleDevice.splitJit delegates to uploadSplitJit and waits for return',
     () async {
-      final dir = Directory.systemTemp.createTempSync('console-split-');
-      addTearDown(() => dir.deleteSync(recursive: true));
+      final dir = testFolder('console-split-');
       final runnerFile = File(p.join(dir.path, 'runner.3dsx'))
         ..writeAsStringSync('runner');
       final kernelFile = File(p.join(dir.path, 'app.dill'))

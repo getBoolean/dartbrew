@@ -16,6 +16,7 @@ import 'package:test/test.dart';
 
 import '../support/ctr_build_stubs.dart';
 import '../support/fake_console.dart';
+import '../support/test_folder.dart';
 
 const _deadlines = RunDeadlines(
   connect: Duration(milliseconds: 600),
@@ -34,8 +35,7 @@ final class _Run {
 }
 
 String _project() {
-  final root = Directory.systemTemp.createTempSync('dartbrew-run-');
-  addTearDown(() => root.deleteSync(recursive: true));
+  final root = testFolder('dartbrew-run-');
   File(p.join(root.path, 'pubspec.yaml')).writeAsStringSync('name: hello\n');
   File(p.join(root.path, 'bin', 'main.dart'))
     ..createSync(recursive: true)
@@ -52,21 +52,6 @@ NetloaderClient _loopbackClient({required int port, int replyPort = 0}) =>
       interfaceAddresses: () async => [InternetAddress.loopbackIPv4],
     );
 
-Future<int> _freeTcpPort() async {
-  final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-  final port = server.port;
-  await server.close();
-  return port;
-}
-
-Future<int> _freeUdpPort() async {
-  final socket = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
-  final port = socket.port;
-  socket.close();
-  await Future<void>.delayed(const Duration(milliseconds: 50));
-  return port;
-}
-
 /// Runs `dartbrew run` against a fake SDK with [transport] and a free
 /// loopback host port.
 Future<_Run> _run(
@@ -77,7 +62,7 @@ Future<_Run> _run(
 }) async {
   final sdk = ctrBuildSdk();
   final root = project ?? _project();
-  final hostPort = await _freeTcpPort();
+  final hostPort = await freeTcpPort();
   final out = StringBuffer();
   final err = StringBuffer();
   final runner = CommandRunner<int>('dartbrew', '')
@@ -422,7 +407,7 @@ void main() {
   test('AE5: no console answering within --wait exits 1 with guidance to '
       'press Y', () async {
     final r = await _run(
-      _loopbackClient(port: await _freeUdpPort(), replyPort: 0),
+      _loopbackClient(port: await freeUdpPort(), replyPort: 0),
       ['--wait', '0.3'],
     );
 
@@ -433,7 +418,7 @@ void main() {
   });
 
   test('a console found by discovery receives the upload', () async {
-    final replyPort = await _freeUdpPort();
+    final replyPort = await freeUdpPort();
     final console = await _discoverableConsole(replyPort, _passing);
 
     final r = await _run(
@@ -498,7 +483,7 @@ void main() {
   test(
     'an upload the console refuses exits 1 with the netloader message',
     () async {
-      final r = await _run(_loopbackClient(port: await _freeTcpPort()), [
+      final r = await _run(_loopbackClient(port: await freeTcpPort()), [
         '-d',
         '127.0.0.1',
       ]);
@@ -558,7 +543,7 @@ void main() {
       '--project-directory',
       root,
       '--host-port',
-      '${await _freeTcpPort()}',
+      '${await freeTcpPort()}',
       '-d',
       'azahar',
       '--azahar',
@@ -758,8 +743,7 @@ void main() {
       final root = _project();
       final tool = File(p.join(root, 'bin', 'tool.dart'))
         ..writeAsStringSync('void main() {}');
-      final depRoot = Directory.systemTemp.createTempSync('dartbrew-dep-');
-      addTearDown(() => depRoot.deleteSync(recursive: true));
+      final depRoot = testFolder('dartbrew-dep-');
       final depBin = File(p.join(depRoot.path, 'bin', 'helper.dart'))
         ..createSync(recursive: true)
         ..writeAsStringSync('void main() {}');
@@ -1079,7 +1063,7 @@ void main() {
     );
 
     final console = await _console(_passing);
-    final hostPort = await _freeTcpPort();
+    final hostPort = await freeTcpPort();
     final runOut = StringBuffer();
     final runErr = StringBuffer();
     final runner = CommandRunner<int>('dartbrew', '')

@@ -4,10 +4,11 @@ import 'package:dartbrew/src/cache/native_directory.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
+import '../support/test_folder.dart';
+
 void main() {
   test('exclusive directory creation preserves an existing owner', () {
-    final parent = Directory.systemTemp.createTempSync('dartbrew directory ');
-    addTearDown(() => parent.deleteSync(recursive: true));
+    final parent = testFolder('dartbrew directory ');
     final path = p.join(parent.path, 'build');
     createDirectoryExclusively(path);
     final owner = File(p.join(path, 'owner'))..writeAsStringSync('keep');
@@ -20,10 +21,7 @@ void main() {
   });
 
   test('paths with dot segments reserve their normalized directory', () {
-    final parent = Directory.systemTemp.createTempSync(
-      'dartbrew directory dots ',
-    );
-    addTearDown(() => parent.deleteSync(recursive: true));
+    final parent = testFolder('dartbrew directory dots ');
     Directory(p.join(parent.path, 'sub')).createSync();
     createDirectoryExclusively(p.join(parent.path, '.', 'sub', '..', 'build'));
     expect(Directory(p.join(parent.path, 'build')).existsSync(), isTrue);
@@ -35,24 +33,16 @@ void main() {
   });
 
   test('a relative output resolves against the working directory', () {
-    final parent = Directory.systemTemp.createTempSync(
-      'dartbrew directory rel ',
-    );
+    final parent = testFolder('dartbrew directory rel ');
     final previous = Directory.current;
-    addTearDown(() {
-      Directory.current = previous;
-      parent.deleteSync(recursive: true);
-    });
+    addTearDown(() => Directory.current = previous);
     Directory.current = parent;
     createDirectoryExclusively('./build');
     expect(Directory(p.join(parent.path, 'build')).existsSync(), isTrue);
   });
 
   test('independent callers cannot both reserve the same directory', () async {
-    final parent = Directory.systemTemp.createTempSync(
-      'dartbrew directory race ',
-    );
-    addTearDown(() => parent.deleteSync(recursive: true));
+    final parent = testFolder('dartbrew directory race ');
     final path = p.join(parent.path, 'build');
     Future<bool> reserve() => Isolate.run(() {
       try {

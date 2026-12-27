@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
 import '../support/fake_sdk.dart';
+import '../support/test_folder.dart';
 
 class Created {
   final int? code;
@@ -24,8 +25,7 @@ Future<Created> create(
   void Function(Directory)? prepare,
 }) async {
   final sdk = fakeSdk(tools: {'dart': 0}, assets: assets);
-  final parent = Directory.systemTemp.createTempSync('dartbrew-create-test-');
-  addTearDown(() => parent.deleteSync(recursive: true));
+  final parent = testFolder('dartbrew-create-test-');
   final root = Directory(p.join(parent.path, name));
   if (prepare != null) {
     root.createSync();
@@ -95,8 +95,7 @@ void main() {
   for (final name in ['Snake', '1snake', 'my-app', 'class', 'a b']) {
     test('invalid name "$name" exits 64 without writing', () async {
       final sdk = fakeSdk(tools: {'dart': 0});
-      final parent = Directory.systemTemp.createTempSync('dartbrew-create-');
-      addTearDown(() => parent.deleteSync(recursive: true));
+      final parent = testFolder('dartbrew-create-');
       final target = p.join(parent.path, name);
       final runner = CommandRunner<int>('dartbrew', 'test')
         ..addCommand(createCommand(sdkDir: () => sdk.root.path));
@@ -250,8 +249,7 @@ void main() {
   );
 
   test('--force refuses symlinked directory or template target', () async {
-    final outside = Directory.systemTemp.createTempSync('dartbrew-outside-');
-    addTearDown(() => outside.deleteSync(recursive: true));
+    final outside = testFolder('dartbrew-outside-');
     final secret = File(p.join(outside.path, 'secret.txt'))
       ..writeAsStringSync('keep');
     await expectLater(
@@ -298,10 +296,7 @@ void main() {
     'works when created inside a parent directory containing spaces',
     () async {
       final sdk = fakeSdk(tools: {'dart': 0});
-      final parent = Directory.systemTemp.createTempSync(
-        'dartbrew create spaces ',
-      );
-      addTearDown(() => parent.deleteSync(recursive: true));
+      final parent = testFolder('dartbrew create spaces ');
       final root = Directory(p.join(parent.path, 'hello_app'));
       final runner = CommandRunner<int>('dartbrew', 'test')
         ..addCommand(createCommand(sdkDir: () => sdk.root.path));

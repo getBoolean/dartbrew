@@ -16,6 +16,8 @@ import 'package:release_tools/src/release_check.dart';
 import 'package:release_tools/src/upstream.dart';
 import 'package:test/test.dart';
 
+import 'support/test_folder.dart';
+
 const version = '0.1.0-preview.5';
 const supportedHosts = ['windows-x64', 'linux-x64', 'macos-arm64'];
 const azaharNoJit =
@@ -58,8 +60,7 @@ final class Fixture {
   Fixture._(this.root);
 
   factory Fixture() {
-    final root = Directory.systemTemp.createTempSync('release-check-test-');
-    addTearDown(() => root.deleteSync(recursive: true));
+    final root = testFolder('release-check-test-');
     return Fixture._(root);
   }
 
@@ -454,8 +455,7 @@ void main() {
     late List<Map<String, Object?>> rows;
 
     setUp(() async {
-      repo = Directory.systemTemp.createTempSync('release-repo-test-');
-      addTearDown(() => repo.deleteSync(recursive: true));
+      repo = testFolder('release-repo-test-');
       final names = [
         for (final file in Directory(
           '../../test/expected',
@@ -904,8 +904,7 @@ void main() {
     late _StrictReleaseFixture strict;
 
     setUp(() {
-      repo = Directory.systemTemp.createTempSync('strict-release-repo-');
-      addTearDown(() => repo.deleteSync(recursive: true));
+      repo = testFolder('strict-release-repo-');
       void copyInto(String relative) {
         final target = File(p.join(repo.path, relative))
           ..parent.createSync(recursive: true);
