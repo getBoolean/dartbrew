@@ -11,6 +11,7 @@ import '../../process/process.dart';
 import '../../process/stage_runner.dart';
 import '../../sdk/devkitpro.dart';
 import '../../sdk/sdk.dart';
+import 'build_cache.dart';
 import 'build_options.dart';
 import 'hooks.dart';
 import 'jit_runner.dart';
@@ -64,6 +65,7 @@ List<String> kernelArguments(
   String? verbosity,
   String? nativeAssets,
   String? writeNativeSymbols,
+  String? depfile,
 }) => [
   if (mode == BuildMode.aot) '--aot',
   if (!linkPlatform) '--no-link-platform',
@@ -72,6 +74,7 @@ List<String> kernelArguments(
   if (verbosity != null) '--verbosity=$verbosity',
   if (nativeAssets != null) '--native-assets=$nativeAssets',
   if (writeNativeSymbols != null) '--write-native-symbols=$writeNativeSymbols',
+  if (depfile != null) '--depfile=$depfile',
   '--platform=${sdk.asset(sdk.manifest.runtime.platform)}',
   if (packageConfig.existsSync()) '--packages=${packageConfig.path}',
   for (final MapEntry(:key, :value) in defines.entries) '-D$key=$value',
@@ -95,6 +98,8 @@ final class CtrBuildRequest {
   final StringSink? warnings;
   final Map<String, String>? environment;
   final BuildProcesses? processes;
+  final DevkitPro? devkitPro;
+  final ValidatedCtrBuildInputs? validatedInputs;
 
   const CtrBuildRequest({
     required this.sdk,
@@ -111,6 +116,8 @@ final class CtrBuildRequest {
     this.warnings,
     this.environment,
     this.processes,
+    this.devkitPro,
+    this.validatedInputs,
   });
 }
 
@@ -163,6 +170,10 @@ final class CtrBuild implements BuildRecord {
   /// Dynamic `.so` libraries produced by project declarations or build hooks.
   final List<StagedSharedLibrary> sharedLibraries;
 
+  /// Complete list of input files captured for incremental cache validation,
+  /// or `null` when dependency tracking was incomplete.
+  final List<String>? trackedInputs;
+
   CtrBuild({
     required this.application,
     required this.artifact,
@@ -177,6 +188,7 @@ final class CtrBuild implements BuildRecord {
     required this.sdkHead,
     this.romfsSha256,
     this.sharedLibraries = const [],
+    this.trackedInputs,
     CtrLaunchArtifact? launchArtifact,
   }) : launchArtifact = launchArtifact ?? const EmbeddedAppArtifact();
 }
@@ -280,7 +292,8 @@ Future<void> _resolvePackages(
             p.join(project, 'pubspec.yaml'),
             followLinks: false,
           ) !=
-          FileSystemEntityType.file) {
+          FileSystemEntityType.file ||
+      isPackageConfigFresh(project)) {
     return;
   }
   await run(
@@ -302,6 +315,7 @@ Future<void> _compileKernel(
   String stage = 'kernel',
   String? nativeAssets,
   String? writeNativeSymbols,
+  String? depfile,
 }) => run(
   'kernel',
   kernelArguments(
@@ -317,9 +331,61 @@ Future<void> _compileKernel(
     verbosity: options.verbosity,
     nativeAssets: nativeAssets,
     writeNativeSymbols: writeNativeSymbols,
+    depfile: depfile,
   ),
   stage,
 );
+
+/// Validated project inputs shared between cache lookups and full builds.
+typedef ValidatedCtrBuildInputs = ({
+  Uint8List smdh,
+  RomfsAssetTree? declaredAssets,
+  CtrNativeConfig nativeConfig,
+  File? debugInfo,
+  File packageConfig,
+});
+
+/// Validates SMDH metadata, `dartbrew.assets`, `dartbrew.native`, VM options,
+/// and package paths before any build stage or cache lookup runs.
+ValidatedCtrBuildInputs validateCtrBuildInputs({
+  required String project,
+  required String entry,
+  required BuildMode mode,
+  required Directory work,
+  required BuildOptions buildOptions,
+  StringSink? warnings,
+}) {
+  final smdh = projectSmdh(
+    project,
+    fallbackTitle: p.basenameWithoutExtension(entry),
+    warnings: warnings ?? stderr,
+  );
+  final declaredAssets = resolveProjectAssets(project);
+  final nativeConfig = readCtrNativeConfig(project);
+  final aot = mode == BuildMode.aot;
+  if (!aot &&
+      buildOptions.vmOptions.any(
+        (s) =>
+            s.replaceAll('_', '-') ==
+            '--always-generate-trampolines-for-testing',
+      )) {
+    throw const FormatException('Branch trampoline testing requires AOT.');
+  }
+  final debugInfo = buildOptions.vmOptions.contains(ctrDebugInfoOption)
+      ? File(p.join(work.path, 'debug.so'))
+      : null;
+  if (debugInfo != null && !aot) {
+    throw const FormatException('Separate debugging information requires AOT.');
+  }
+  final packageConfig = _packageConfig(project, buildOptions);
+  return (
+    smdh: smdh,
+    declaredAssets: declaredAssets,
+    nativeConfig: nativeConfig,
+    debugInfo: debugInfo,
+    packageConfig: packageConfig,
+  );
+}
 
 /// Builds a standalone CTR kernel for a JIT isolate. The parent application
 /// owns all assets and native libraries, including this kernel if bundled.
@@ -369,37 +435,26 @@ Future<CtrBuild> buildCtrApplication(
   final fixture = request.fixture;
   final work = request.work;
 
-  final smdh = projectSmdh(
-    project,
-    fallbackTitle: p.basenameWithoutExtension(entry),
-    warnings: request.warnings ?? stderr,
-  );
-  final declaredAssets = resolveProjectAssets(project);
-  final nativeConfig = readCtrNativeConfig(project);
-
   final buildOptions = request.buildOptions;
   final aot = mode == BuildMode.aot;
-  if (!aot &&
-      buildOptions.vmOptions.any(
-        (s) =>
-            s.replaceAll('_', '-') ==
-            '--always-generate-trampolines-for-testing',
-      )) {
-    throw const FormatException('Branch trampoline testing requires AOT.');
-  }
-  final debugInfo = buildOptions.vmOptions.contains(ctrDebugInfoOption)
-      ? File(p.join(work.path, 'debug.so'))
-      : null;
-  if (debugInfo != null && !aot) {
-    throw const FormatException('Separate debugging information requires AOT.');
-  }
-  final packageConfig = _packageConfig(project, buildOptions);
+  final (:smdh, :declaredAssets, :nativeConfig, :debugInfo, :packageConfig) =
+      request.validatedInputs ??
+      validateCtrBuildInputs(
+        project: project,
+        entry: entry,
+        mode: mode,
+        work: work,
+        buildOptions: buildOptions,
+        warnings: request.warnings,
+      );
 
   final run = SdkStageRunner(sdk, work, start: processes.start);
-  final devkitPro = await DevkitPro.discover(
-    environment: request.environment,
-    start: processes.start,
-  );
+  final devkitPro =
+      request.devkitPro ??
+      await DevkitPro.discover(
+        environment: request.environment,
+        start: processes.start,
+      );
   final advice = devkitPro.mismatchAdvice(sdk.manifest.runtime.devkitPro);
   final toolchain = CtrToolchainConfig.resolve(devkitPro: devkitPro, sdk: sdk);
 
@@ -462,6 +517,24 @@ Future<CtrBuild> buildCtrApplication(
   final compatibility = profile.compatibility;
   final sdkHash = sdk.manifestSha256;
 
+  final kernelDepfile = File(p.join(work.path, 'kernel.d'));
+  final kernelLinkedDepfile = File(p.join(work.path, 'kernel-linked.d'));
+  List<String>? kernelDeps;
+
+  List<String>? collectTrackedInputs() {
+    if (kernelDeps == null ||
+        !hookResult.hasCompleteDependencies ||
+        !compiledNative.hasCompleteDependencies) {
+      return null;
+    }
+    return (<String>{
+      p.normalize(p.absolute(entry)),
+      ...kernelDeps,
+      ...hookResult.dependencies,
+      ...compiledNative.dependencies,
+    }.toList()..sort());
+  }
+
   if (canTrySplitJit) {
     await _compileKernel(
       run,
@@ -472,7 +545,9 @@ Future<CtrBuild> buildCtrApplication(
       linkPlatform: false,
       options: buildOptions,
       writeNativeSymbols: nativeSymbolsFile.path,
+      depfile: kernelDepfile.path,
     );
+    kernelDeps = parseDepfile(kernelDepfile);
     final kernelSymbols = _readKernelNativeSymbols(nativeSymbolsFile);
     final kernelSize = File(kernel).lengthSync();
     final needsEmbedded =
@@ -536,6 +611,7 @@ Future<CtrBuild> buildCtrApplication(
         payloadSha256: kernelSha256,
         sdkManifestSha256: sdkHash,
         sdkHead: runtime.sdkHead,
+        trackedInputs: collectTrackedInputs(),
         launchArtifact: SplitJitArtifact(
           runner: splitRunner.runner,
           kernel: splitKernelFile,
@@ -552,7 +628,9 @@ Future<CtrBuild> buildCtrApplication(
       stage: 'kernel-linked',
       options: buildOptions,
       writeNativeSymbols: nativeSymbolsFile.path,
+      depfile: kernelLinkedDepfile.path,
     );
+    kernelDeps = parseDepfile(kernelLinkedDepfile);
   } else {
     await _compileKernel(
       run,
@@ -563,7 +641,9 @@ Future<CtrBuild> buildCtrApplication(
       options: buildOptions,
       nativeAssets: hookResult.nativeAssetsFile?.path,
       writeNativeSymbols: nativeSymbolsFile.path,
+      depfile: kernelDepfile.path,
     );
+    kernelDeps = parseDepfile(kernelDepfile);
   }
   final assembly = File(p.join(work.path, 'payload.S'));
   if (aot) {
@@ -739,6 +819,7 @@ Future<CtrBuild> buildCtrApplication(
     sdkHead: runtime.sdkHead,
     romfsSha256: romfsHash,
     sharedLibraries: allSharedLibraries,
+    trackedInputs: collectTrackedInputs(),
   );
 }, parent: request.processes);
 

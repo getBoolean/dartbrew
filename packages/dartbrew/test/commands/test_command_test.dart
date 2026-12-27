@@ -15,6 +15,7 @@ import 'package:test/test.dart';
 
 import '../support/ctr_build_stubs.dart';
 import '../support/fake_console.dart';
+import '../support/fake_sdk.dart';
 import '../support/test_events.dart';
 
 const _deadlines = RunDeadlines(
@@ -109,8 +110,9 @@ Future<_Result> _test(
   StringBuffer? out,
   Stream<Object?> Function()? interrupts,
   Future<void> Function(int exitCode)? exitProcess,
+  FakeSdk? sdk,
 }) async {
-  final sdk = ctrBuildSdk();
+  final activeSdk = sdk ?? ctrBuildSdk();
   out ??= StringBuffer();
   final err = StringBuffer();
   NetloaderClient transport() => NetloaderClient(
@@ -122,7 +124,7 @@ Future<_Result> _test(
   final runner = CommandRunner<int>('dartbrew', '')
     ..addCommand(
       testCommand(
-        environment: sdk.environment,
+        environment: activeSdk.environment,
         start: start,
         transport: transport,
         listenAddress: InternetAddress.loopbackIPv4,
@@ -136,7 +138,7 @@ Future<_Result> _test(
     )
     ..addCommand(
       runCommand(
-        environment: sdk.environment,
+        environment: activeSdk.environment,
         start: start,
         transport: transport,
         listenAddress: InternetAddress.loopbackIPv4,
@@ -148,7 +150,7 @@ Future<_Result> _test(
   final code = await runner.run([
     command,
     '--sdk',
-    sdk.root.path,
+    activeSdk.root.path,
     '--project-directory',
     project,
     '--host-port',
@@ -1130,6 +1132,60 @@ presets:
       final r = await _test(project, [], console: console);
       expect(r.code, 0, reason: r.err);
       expect(r.out, contains('from stderr'));
+    });
+
+    test('--build-only skips device/port, warms build cache for test, and '
+        '--build-only --verdict exits 64', () async {
+      final sdk = ctrBuildSdk();
+      final project = _project({'test/a_test.dart': _testFile});
+      writeFreshPackageManifests(project, packageName: 'hello');
+      final counts = <String, int>{};
+      Future<Process> depStub(
+        String exe,
+        List<String> args, {
+        String? workingDirectory,
+        Map<String, String>? environment,
+        ProcessStartMode mode = ProcessStartMode.normal,
+      }) => startDepfileBuildStub(
+        exe,
+        args,
+        workingDirectory: workingDirectory,
+        environment: environment,
+        mode: mode,
+        counts: counts,
+      );
+
+      final pre = await _test(
+        project,
+        [
+          '--build-only',
+          '-d',
+          'azahar',
+          '--azahar',
+          p.join(project, 'does-not-exist-azahar'),
+        ],
+        sdk: sdk,
+        start: depStub,
+      );
+      expect(pre.code, 0, reason: pre.err);
+      expect(pre.out, isEmpty);
+      expect(counts['kernel'], 1);
+
+      final console = await _console(RecordedStream.passing(1));
+      final launched = await _test(
+        project,
+        ['--offline', '--mode', 'aot'],
+        sdk: sdk,
+        console: console,
+        start: depStub,
+      );
+      expect(launched.code, 0, reason: launched.err);
+      expect(counts['kernel'], 1);
+
+      await expectLater(
+        _test(project, ['--build-only', '--verdict'], sdk: sdk),
+        throwsA(isA<UsageException>()),
+      );
     });
   });
 }

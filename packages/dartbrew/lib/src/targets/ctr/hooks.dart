@@ -7,6 +7,12 @@ import '../../errors.dart';
 import '../../process/stage_runner.dart';
 import '../../sdk/package_config.dart';
 import '../../sdk/sdk.dart';
+import 'build_cache.dart'
+    show
+        buildCachePathKey,
+        isUncOrDevicePath,
+        maxTrackedBuildInputs,
+        relativePathSegmentsWithin;
 import 'elf_audit.dart';
 import 'hook_defaults.dart';
 import 'native_config.dart';
@@ -30,11 +36,20 @@ final class CtrHookResult {
   /// Deterministic SHA-256 digests of all produced static and dynamic assets.
   final List<String> assetDigests;
 
+  /// Hook script and declared dependency files recorded by `output.json`.
+  final List<String> dependencies;
+
+  /// Whether every executed hook declared a complete set of regular-file
+  /// dependencies.
+  final bool hasCompleteDependencies;
+
   const CtrHookResult({
     this.staticLibraries = const [],
     this.sharedLibraries = const [],
     this.nativeAssetsFile,
     this.assetDigests = const [],
+    this.dependencies = const [],
+    this.hasCompleteDependencies = true,
   });
 
   static const empty = CtrHookResult();
@@ -87,6 +102,8 @@ Future<CtrHookResult> runCtrBuildHooks({
   final seenSharedNames = <String>{};
   final assetDigests = <String>[];
   final nativeAssetsMap = <String, List<String>>{};
+  final dependencies = <String>{};
+  var hasCompleteDependencies = true;
 
   for (final (:pkg, :buildHook) in hookPackages) {
     final pkgWorkPath = p.normalize(p.join(packagesWorkDir.path, pkg.name));
@@ -133,15 +150,27 @@ Future<CtrHookResult> runCtrBuildHooks({
       'hook-${pkg.name}',
       cwd: pkg.rootPath,
     );
-    final parsed = _parseHookOutput(
+    final (
+      :assets,
+      dependencies: hookDeps,
+      hasCompleteDependencies: depsOk,
+    ) = _parseHookOutput(
       packageName: pkg.name,
+      pkgRootPath: pkg.rootPath,
+      pkgWorkPath: pkgWork.path,
       outputFile: outputFile,
     );
+    if (depsOk) {
+      dependencies.add(buildHook.path);
+      dependencies.addAll(hookDeps);
+    } else {
+      hasCompleteDependencies = false;
+    }
     final allowedAssetRoots = [
       p.normalize(p.absolute(pkgWork.path)),
       p.normalize(p.absolute(pkg.rootPath)),
     ];
-    for (final asset in parsed) {
+    for (final asset in assets) {
       final assetFile = asset.file != null
           ? _validateHookAssetFile(
               asset.file!,
@@ -242,6 +271,8 @@ Future<CtrHookResult> runCtrBuildHooks({
     sharedLibraries: List.unmodifiable(sharedLibraries),
     nativeAssetsFile: nativeAssetsFile,
     assetDigests: List.unmodifiable(assetDigests),
+    dependencies: List.unmodifiable(dependencies.toList()..sort()),
+    hasCompleteDependencies: hasCompleteDependencies,
   );
 }
 
@@ -402,28 +433,35 @@ File _validateHookAssetFile(
   required List<String> allowedRoots,
 }) {
   final rawPath = assetFile.path;
-  if (rawPath.contains('\x00')) {
+  if (rawPath.contains('\x00') || isUncOrDevicePath(rawPath)) {
     throw FormatException(
       'Build hook for package "$packageName" returned invalid asset path for '
       '"$assetId".',
     );
   }
   final absPath = p.normalize(p.absolute(rawPath));
+  if (isUncOrDevicePath(absPath)) {
+    throw FormatException(
+      'Build hook for package "$packageName" returned invalid asset path for '
+      '"$assetId".',
+    );
+  }
   String? matchingRoot;
+  List<String>? segments;
   for (final root in allowedRoots) {
-    if (p.isWithin(root, absPath)) {
+    final relSegments = relativePathSegmentsWithin(root, absPath);
+    if (relSegments != null) {
       matchingRoot = root;
+      segments = relSegments;
       break;
     }
   }
-  if (matchingRoot == null) {
+  if (matchingRoot == null || segments == null) {
     throw FormatException(
       'Build hook for package "$packageName" returned asset "$assetId" outside '
       'its build or package directory: $rawPath',
     );
   }
-  final rel = p.relative(absPath, from: matchingRoot);
-  final segments = p.split(rel);
   final (:resolvedPath, :type) = resolveSafeProjectEntry(
     matchingRoot,
     segments,
@@ -439,8 +477,15 @@ File _validateHookAssetFile(
   return File(resolvedPath);
 }
 
-List<_ParsedCodeAsset> _parseHookOutput({
+({
+  List<_ParsedCodeAsset> assets,
+  List<String> dependencies,
+  bool hasCompleteDependencies,
+})
+_parseHookOutput({
   required String packageName,
+  required String pkgRootPath,
+  required String pkgWorkPath,
   required File outputFile,
 }) {
   final type = FileSystemEntity.typeSync(outputFile.path, followLinks: false);
@@ -476,8 +521,92 @@ List<_ParsedCodeAsset> _parseHookOutput({
       'Hook output from package "$packageName" must be a JSON object.',
     );
   }
+  final rawDeps = decoded['dependencies'];
+  final dependencies = <String>[];
+  final seenDepKeys = <String>{};
+  final normalizedPkgRoot = p.normalize(p.absolute(pkgRootPath));
+  final normalizedPkgWork = p.normalize(p.absolute(pkgWorkPath));
+  var hasCompleteDependencies = false;
+  if (rawDeps is List<Object?> &&
+      rawDeps.isNotEmpty &&
+      rawDeps.length <= maxTrackedBuildInputs) {
+    hasCompleteDependencies = true;
+    for (final rawDep in rawDeps) {
+      if (rawDep is! String ||
+          rawDep.isEmpty ||
+          rawDep.contains('\x00') ||
+          isUncOrDevicePath(rawDep)) {
+        hasCompleteDependencies = false;
+        break;
+      }
+      final depPath = p.normalize(
+        p.isAbsolute(rawDep) ? rawDep : p.join(normalizedPkgRoot, rawDep),
+      );
+      if (isUncOrDevicePath(depPath)) {
+        hasCompleteDependencies = false;
+        break;
+      }
+      if (!seenDepKeys.add(buildCachePathKey(depPath))) continue;
+      String? enclosingRoot;
+      List<String>? relSegments;
+      final rootSegments = relativePathSegmentsWithin(
+        normalizedPkgRoot,
+        depPath,
+      );
+      if (rootSegments != null) {
+        enclosingRoot = normalizedPkgRoot;
+        relSegments = rootSegments;
+      } else {
+        final workSegments = relativePathSegmentsWithin(
+          normalizedPkgWork,
+          depPath,
+        );
+        if (workSegments != null) {
+          enclosingRoot = normalizedPkgWork;
+          relSegments = workSegments;
+        }
+      }
+      if (enclosingRoot != null && relSegments != null) {
+        try {
+          final (:resolvedPath, :type) = resolveSafeProjectEntry(
+            enclosingRoot,
+            relSegments,
+            declaration: rawDep,
+            field: 'hook dependency from package "$packageName"',
+          );
+          if (type != FileSystemEntityType.file) {
+            hasCompleteDependencies = false;
+            break;
+          }
+          dependencies.add(resolvedPath);
+        } on Object {
+          hasCompleteDependencies = false;
+          break;
+        }
+      } else {
+        if (FileSystemEntity.typeSync(depPath, followLinks: false) !=
+            FileSystemEntityType.file) {
+          hasCompleteDependencies = false;
+          break;
+        }
+        dependencies.add(depPath);
+      }
+      if (dependencies.length > maxTrackedBuildInputs) {
+        hasCompleteDependencies = false;
+        break;
+      }
+    }
+    if (!hasCompleteDependencies) dependencies.clear();
+  }
+  final depList = dependencies;
   final rawAssets = decoded['assets'];
-  if (rawAssets == null) return const [];
+  if (rawAssets == null) {
+    return (
+      assets: const [],
+      dependencies: depList,
+      hasCompleteDependencies: hasCompleteDependencies,
+    );
+  }
   if (rawAssets is! List<Object?>) {
     throw FormatException(
       'Hook output `assets` from package "$packageName" must be a list.',
@@ -518,7 +647,11 @@ List<_ParsedCodeAsset> _parseHookOutput({
       systemUri: uri is String ? uri : null,
     ));
   }
-  return result;
+  return (
+    assets: result,
+    dependencies: depList,
+    hasCompleteDependencies: hasCompleteDependencies,
+  );
 }
 
 List<({PackageConfigEntry pkg, File buildHook})> _discoverHookPackages(

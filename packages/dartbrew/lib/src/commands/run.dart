@@ -93,6 +93,12 @@ class _RunCommand extends Command<int> {
       usage,
       globalResults: globalResults,
     );
+    if (parsedSettings.buildOnly && args.flag('verdict')) {
+      throw UsageException(
+        '--build-only cannot be combined with --verdict.',
+        usage,
+      );
+    }
     final (:target, :appArguments) = parseRunTarget(args.rest, usage);
     final resolved = await resolveRunTarget(
       target: target,
@@ -105,6 +111,22 @@ class _RunCommand extends Command<int> {
       usage: usage,
     );
     final settings = parsedSettings.withProject(resolved.project);
+
+    if (settings.buildOnly) {
+      try {
+        await _runner.build(
+          settings,
+          entry: resolved.entry,
+          fixture: resolved.fixture,
+          appArguments: appArguments,
+          err: _err,
+        );
+      } on DartbrewException catch (error) {
+        _err.writeln(error.message);
+        return error.exitCode;
+      }
+      return 0;
+    }
 
     final DeviceRun run;
     try {

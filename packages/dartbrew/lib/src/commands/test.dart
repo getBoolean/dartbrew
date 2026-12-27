@@ -193,6 +193,12 @@ class _TestCommand extends Command<int> {
       globalResults: globalResults,
       runTimeoutOption: 'run-timeout',
     );
+    if (settings.buildOnly && args.flag('verdict')) {
+      throw UsageException(
+        '--build-only cannot be combined with --verdict.',
+        usage,
+      );
+    }
     final project = settings.project;
     final yamlConfig = loadDartTestConfig(project);
     final plan = mergeTestConfiguration(
@@ -220,6 +226,28 @@ class _TestCommand extends Command<int> {
 
     if (_testEntrypointWarning(project) case final warning?) {
       _err.writeln(warning);
+    }
+
+    if (settings.buildOnly) {
+      final entry = _writeEntrypoint(
+        project,
+        suites,
+        plan.entrypointConfig,
+        firstId: 0,
+      );
+      try {
+        await _runner.build(
+          settings,
+          entry: entry.path,
+          fixture: _fixture(project, entry.path),
+          err: _err,
+          buildDirectory: 'test',
+        );
+      } on DartbrewException catch (error) {
+        _err.writeln(error.message);
+        return error.exitCode;
+      }
+      return 0;
     }
 
     final json = plan.reporter == 'json';
@@ -276,22 +304,11 @@ class _TestCommand extends Command<int> {
     DeviceRun run;
     var checked = false;
     while (true) {
-      final entry = writeTestEntrypoint(
-        project: project,
-        testFiles: [for (final suite in suites) suite.file],
-        config: TestEntrypointConfig(
-          names: baseConfig.names,
-          plainNames: baseConfig.plainNames,
-          tags: baseConfig.tags,
-          excludeTags: baseConfig.excludeTags,
-          timeout: baseConfig.timeout,
-          failFast: baseConfig.failFast,
-          runSkipped: baseConfig.runSkipped,
-          chainStackTraces: baseConfig.chainStackTraces,
-          randomizeOrderingSeed: baseConfig.randomizeOrderingSeed,
-          suiteFilters: [for (final suite in suites) suite.filter],
-          firstId: session.nextId,
-        ),
+      final entry = _writeEntrypoint(
+        project,
+        suites,
+        baseConfig,
+        firstId: session.nextId,
       );
       try {
         run = await _runner(
@@ -430,6 +447,29 @@ class _TestCommand extends Command<int> {
         'fails or results look wrong, use a test package version that '
         'resolves test_api $testedTestApi.';
   }
+
+  static File _writeEntrypoint(
+    String project,
+    List<SelectedTestSuite> suites,
+    TestEntrypointConfig baseConfig, {
+    required int firstId,
+  }) => writeTestEntrypoint(
+    project: project,
+    testFiles: [for (final suite in suites) suite.file],
+    config: TestEntrypointConfig(
+      names: baseConfig.names,
+      plainNames: baseConfig.plainNames,
+      tags: baseConfig.tags,
+      excludeTags: baseConfig.excludeTags,
+      timeout: baseConfig.timeout,
+      failFast: baseConfig.failFast,
+      runSkipped: baseConfig.runSkipped,
+      chainStackTraces: baseConfig.chainStackTraces,
+      randomizeOrderingSeed: baseConfig.randomizeOrderingSeed,
+      suiteFilters: [for (final suite in suites) suite.filter],
+      firstId: firstId,
+    ),
+  );
 
   static String _suitePath(String project, String file) =>
       posixRelative(file, from: project);

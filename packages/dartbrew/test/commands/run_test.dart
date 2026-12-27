@@ -1055,6 +1055,102 @@ void main() {
       expect(waited, [runJson['run_id']]);
     },
   );
+
+  test('--build-only skips device/port, warms build cache for run, and '
+      '--build-only --verdict exits 64', () async {
+    final sdk = ctrBuildSdk();
+    final project = _project();
+    writeFreshPackageManifests(project, packageName: 'hello');
+    final counts = <String, int>{};
+    var transportCreated = false;
+    Future<Process> depStub(
+      String exe,
+      List<String> args, {
+      String? workingDirectory,
+      Map<String, String>? environment,
+      ProcessStartMode mode = ProcessStartMode.normal,
+    }) => startDepfileBuildStub(
+      exe,
+      args,
+      workingDirectory: workingDirectory,
+      environment: environment,
+      mode: mode,
+      counts: counts,
+    );
+
+    final console = await _console(_passing);
+    final hostPort = await _freeTcpPort();
+    final runOut = StringBuffer();
+    final runErr = StringBuffer();
+    final runner = CommandRunner<int>('dartbrew', '')
+      ..addCommand(
+        runCommand(
+          environment: sdk.environment,
+          start: depStub,
+          transport: () {
+            transportCreated = true;
+            return _loopbackClient(port: console.port);
+          },
+          listenAddress: InternetAddress.loopbackIPv4,
+          deadlines: _deadlines,
+          out: runOut,
+          err: runErr,
+        ),
+      );
+    expect(
+      await runner.run([
+        'run',
+        '--build-only',
+        '--sdk',
+        sdk.root.path,
+        '--project-directory',
+        project,
+        '-d',
+        'azahar',
+        '--azahar',
+        p.join(project, 'does-not-exist-azahar'),
+      ]),
+      0,
+      reason: runErr.toString(),
+    );
+    expect(transportCreated, isFalse);
+    expect(runOut.toString(), isEmpty);
+    expect(counts['kernel'], 1);
+
+    expect(
+      await runner.run([
+        'run',
+        '--offline',
+        '--mode',
+        'aot',
+        '--sdk',
+        sdk.root.path,
+        '--project-directory',
+        project,
+        '-d',
+        '127.0.0.1',
+        '--host-port',
+        '$hostPort',
+      ]),
+      0,
+      reason: runErr.toString(),
+    );
+    expect(transportCreated, isTrue);
+    expect(counts['kernel'], 1);
+
+    await expectLater(
+      runner.run([
+        'run',
+        '--build-only',
+        '--verdict',
+        '--sdk',
+        sdk.root.path,
+        '--project-directory',
+        project,
+      ]),
+      throwsA(isA<UsageException>()),
+    );
+  });
 }
 
 final class _FakeSplitKernelTransport implements SplitKernelTransport {
