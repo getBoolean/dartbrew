@@ -44,6 +44,42 @@ int main() {
   assert(file && fclose(file) == 0);
   assert(ctr::ClearDirectory(temp));
   assert(Exists(temp) && Entries(temp) == 0);
+
+  // Symlinked subdirectories are unlinked without deleting their targets.
+  const std::string outside = std::string(base) + "/outside";
+  const std::string outside_file = outside + "/keep.txt";
+  const std::string link = temp + "/link";
+  assert(mkdir(outside.c_str(), 0777) == 0);
+  file = fopen(outside_file.c_str(), "w");
+  assert(file && fputs("keep", file) >= 0 && fclose(file) == 0);
+  assert(symlink(outside.c_str(), link.c_str()) == 0);
+  assert(ctr::ClearDirectory(temp));
+  assert(Exists(temp) && Entries(temp) == 0);
+  struct stat link_info;
+  assert(lstat(link.c_str(), &link_info) != 0);
+  assert(Exists(outside_file));
+
+  // ClearDirectory fails when the target path is a symlink to a directory
+  // (with or without a trailing slash) and leaves its target untouched.
+  const std::string top_link = std::string(base) + "/top-link";
+  assert(symlink(outside.c_str(), top_link.c_str()) == 0);
+  assert(!ctr::ClearDirectory(top_link));
+  assert(!ctr::ClearDirectory(top_link + "/"));
+  assert(lstat(top_link.c_str(), &link_info) == 0 && S_ISLNK(link_info.st_mode));
+  assert(Exists(outside_file));
+  assert(Entries(outside) == 1);
+  assert(unlink(top_link.c_str()) == 0);
+  assert(!ctr::ClearDirectory(""));
+
+  // ClearDirectory fails when the target path is a regular file.
+  const std::string regular = std::string(base) + "/regular.txt";
+  file = fopen(regular.c_str(), "w");
+  assert(file && fputs("data", file) >= 0 && fclose(file) == 0);
+  assert(!ctr::ClearDirectory(regular));
+  assert(unlink(regular.c_str()) == 0);
+
+  assert(unlink(outside_file.c_str()) == 0);
+  assert(rmdir(outside.c_str()) == 0);
   assert(rmdir(temp.c_str()) == 0);
   assert(rmdir((std::string(base) + "/dartbrew").c_str()) == 0);
   assert(rmdir(base) == 0);

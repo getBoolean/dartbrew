@@ -77,6 +77,7 @@ bool Link::Write(const char* data, size_t size) {
   return socket_ >= 0;
 }
 intptr_t Link::Read(uint8_t* buffer, intptr_t length) {
+  if (!buffer || length <= 0) return 0;
   // soc's poll() may wait out its whole timeout before reporting a ready
   // socket (libctru#412), so readers wait in short slices and check for stop.
   constexpr int kSliceMs = 100;

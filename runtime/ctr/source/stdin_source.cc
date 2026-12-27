@@ -3,6 +3,7 @@
 #include <cstring>
 namespace ctr {
 intptr_t StdinSource::Read(uint8_t* buffer, intptr_t length) {
+  if (!buffer || length <= 0) return 0;
   Lock lock(reading_);
   if (start_ == end_) {
     const intptr_t received = source_.Read(buffered_, sizeof(buffered_));

@@ -71,6 +71,7 @@ final class TestSession {
   var _nextId = 0;
   var _deviceDone = false;
   var _stoppedEarly = false;
+  var _unassociatedError = false;
   var _ended = false;
   String? _lastText;
 
@@ -144,14 +145,33 @@ final class TestSession {
     if (_ended) return 1;
     if (!_deviceDone) {
       _failUnfinished(runMessage);
-    } else if (runExitCode != 0) {
-      _stoppedEarly = true;
-      renderer.note(
-        'The test program failed after its tests finished'
-        '${runMessage == null ? '.' : ': $runMessage'}',
-      );
+    } else {
+      final unfinished = [
+        for (final test in tests.values)
+          if (!test.done) test,
+      ];
+      if (unfinished.isNotEmpty) {
+        _stoppedEarly = true;
+        for (final test in unfinished) {
+          _handle(
+            _errorEvent(
+              test.id,
+              'The test program ended before this test finished.',
+            ),
+            classify: false,
+          );
+          _handle(_testDone(test.id), classify: false);
+        }
+      }
+      if (runExitCode != 0) {
+        _stoppedEarly = true;
+        renderer.note(
+          'The test program failed after its tests finished'
+          '${runMessage == null ? '.' : ': $runMessage'}',
+        );
+      }
     }
-    final ok = failed == 0 && !_stoppedEarly;
+    final ok = failed == 0 && !_stoppedEarly && !_unassociatedError;
     final code = !ok
         ? 1
         : passed + skipped == 0
@@ -240,6 +260,7 @@ final class TestSession {
         }
         return;
       case 'done':
+        if (event['success'] == false) _unassociatedError = true;
         _deviceDone = true;
         return;
       case 'suite':
@@ -251,6 +272,10 @@ final class TestSession {
         final test = event['test'];
         if (test is Map && test['id'] is int) {
           final id = test['id'] as int;
+          if (tests.containsKey(id)) {
+            _unassociatedError = true;
+            return;
+          }
           tests[id] = TestRecord(
             id,
             '${test['name']}',
@@ -271,15 +296,34 @@ final class TestSession {
           if (area != null) event['error'] = '${area.message}.\n$error';
         }
         final test = tests[event['testID']];
-        if (test != null && !test.done) test.pendingErrors.add(event);
+        if (test == null) {
+          _unassociatedError = true;
+        } else if (!test.done) {
+          test.pendingErrors.add(event);
+        } else if (test.result == 'success') {
+          test.result = 'error';
+          if (test.skipped) {
+            skipped--;
+          } else if (!test.hidden) {
+            passed--;
+          }
+          failed++;
+        }
       case 'testDone':
         final test = tests[event['testID']];
-        if (test == null || test.done) break;
+        if (test == null || test.done) {
+          if ('${event['result']}' != 'success') _unassociatedError = true;
+          return;
+        }
         test
           ..done = true
           ..hidden = event['hidden'] == true
           ..skipped = event['skipped'] == true
           ..result = '${event['result']}';
+        if (test.result == 'success' && test.pendingErrors.isNotEmpty) {
+          test.result = 'error';
+          event['result'] = 'error';
+        }
         if (test.result != 'success') {
           failed++;
         } else if (test.skipped) {
@@ -363,7 +407,11 @@ abstract base class _LineRenderer implements TestRenderer {
         out.writeln(event['message']);
       case 'error':
         final test = session.tests[event['testID']];
-        if (test != null && test.done) writeError(session, test, event);
+        if (test == null) {
+          writeUnassociatedError(session, event);
+        } else if (test.done) {
+          writeError(session, test, event);
+        }
       case 'testDone':
         final test = session.tests[event['testID']];
         if (test == null) break;
@@ -404,8 +452,20 @@ abstract base class _LineRenderer implements TestRenderer {
     TestRecord test,
     Map<String, Object?> error,
   ) {
+    _writeErrorLine(session, describe(session, test), error);
+  }
+
+  void writeUnassociatedError(TestSession session, Map<String, Object?> error) {
+    _writeErrorLine(session, 'Unknown test (ID ${error['testID']})', error);
+  }
+
+  void _writeErrorLine(
+    TestSession session,
+    String label,
+    Map<String, Object?> error,
+  ) {
     final marker = color ? '\x1B[31m[E]\x1B[0m' : '[E]';
-    writeLine(session, '${describe(session, test)} $marker');
+    writeLine(session, '$label $marker');
     out.writeln(_indent('${error['error']}'));
     final stack = '${error['stackTrace']}'.trimRight();
     if (stack.isNotEmpty) out.writeln(_indent(stack));
@@ -470,7 +530,11 @@ final class FailuresOnlyRenderer extends _LineRenderer {
     switch (event['type']) {
       case 'error':
         final test = session.tests[event['testID']];
-        if (test != null && test.done) writeError(session, test, event);
+        if (test == null) {
+          writeUnassociatedError(session, event);
+        } else if (test.done) {
+          writeError(session, test, event);
+        }
       case 'testDone':
         final test = session.tests[event['testID']];
         if (test == null) break;

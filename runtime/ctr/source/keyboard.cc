@@ -4,13 +4,14 @@
 namespace ctr {
 Keyboard::Keyboard(Prompt prompt) : prompt_(prompt) {}
 intptr_t Keyboard::Read(uint8_t* buffer, intptr_t length) {
+  if (!buffer || length <= 0) return 0;
   Lock lock(mutex_);
   while (offset_ >= line_.size() && !ended_) {
     requested_ = true;
     changed_.Signal();
     changed_.Wait(mutex_);
   }
-  if (offset_ >= line_.size() || length <= 0) return 0;
+  if (offset_ >= line_.size()) return 0;
   const size_t count = std::min(line_.size() - offset_, static_cast<size_t>(length));
   memcpy(buffer, line_.data() + offset_, count);
   offset_ += count;

@@ -53,6 +53,43 @@ int main() {
   from_host.Stop();
   assert(link.stopped);
 
+  // Invalid read requests return 0 immediately without calling the source or
+  // touching the caller's buffer.
+  HostLink guarded_link;
+  guarded_link.sent = "ignored";
+  ctr::StdinSource guarded(guarded_link);
+  uint8_t sentinel = 0x5A;
+  assert(guarded.Read(&sentinel, 0) == 0);
+  assert(guarded.Read(&sentinel, -4) == 0);
+  assert(guarded.Read(nullptr, 8) == 0);
+  assert(sentinel == 0x5A);
+  assert(guarded_link.reads == 0);
+
+  // Source errors (-1) propagate directly to the caller.
+  struct FailingSource final : ctr::Source {
+    intptr_t Read(uint8_t*, intptr_t) override { return -1; }
+    void StopReading() override {}
+  };
+  FailingSource failing_source;
+  ctr::StdinSource failing(failing_source);
+  uint8_t scratch[4];
+  assert(failing.Read(scratch, sizeof(scratch)) == -1);
+
+  // Payloads larger than the 4096-byte internal buffer span multiple reads
+  // and come back intact.
+  HostLink bulk_link;
+  std::string expected;
+  expected.reserve(10000);
+  for (size_t i = 0; i < 10000; ++i) expected.push_back(static_cast<char>('a' + (i % 26)));
+  bulk_link.sent = expected;
+  ctr::StdinSource bulk(bulk_link);
+  std::string actual;
+  uint8_t chunk[513];
+  for (intptr_t got; (got = bulk.Read(chunk, sizeof(chunk))) > 0;)
+    actual.append(reinterpret_cast<char*>(chunk), static_cast<size_t>(got));
+  assert(actual == expected);
+  assert(bulk_link.reads >= 3);
+
   // Keyboard stdin: the reader waits while the main loop shows the keyboard.
   ctr::Keyboard keyboard(Entry);
   ctr::StdinSource from_keyboard(keyboard);
