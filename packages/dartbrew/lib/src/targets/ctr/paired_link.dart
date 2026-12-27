@@ -350,7 +350,7 @@ final class PairedLink implements ReturningTransport {
       final hasher = sha256.startChunkedConversion(sink);
       await handle.setPosition(0);
       while (true) {
-        final chunk = await handle.read(65536);
+        final chunk = await handle.read(_Ftp._uploadChunkBytes);
         if (chunk.isEmpty) break;
         hasher.add(chunk);
       }
@@ -358,34 +358,35 @@ final class PairedLink implements ReturningTransport {
       final digest = sink.digest.toString();
 
       for (var attempt = 0; ; attempt++) {
+        var uploaded = false;
         try {
-          await _session(
-            device,
-            (ftp, _) => ftp.upload(handle, digest, size, onProgress),
-          );
+          await _session(device, (ftp, _) async {
+            await ftp.upload(handle, digest, size, onProgress);
+            uploaded = true;
+            // A disconnect after RUN is ambiguous. Never replay that request.
+            try {
+              await ftp.launch(digest, arguments);
+            } on IOException catch (e) {
+              throw DartbrewException(
+                1,
+                'Launch unconfirmed. Check the console before retrying ($e).',
+              );
+            } on TimeoutException {
+              throw const DartbrewException(
+                1,
+                'Launch unconfirmed. Check the console before retrying.',
+              );
+            }
+          });
           break;
         } on Exception catch (error) {
-          if (attempt >= 2 ||
+          if (uploaded ||
+              attempt >= 2 ||
               (error is! SocketException && error is! TimeoutException)) {
             rethrow;
           }
           await Future<void>.delayed(const Duration(seconds: 1));
         }
-      }
-
-      // A disconnect after RUN is ambiguous. Never replay that request.
-      try {
-        await _session(device, (ftp, _) => ftp.launch(digest, arguments));
-      } on IOException catch (e) {
-        throw DartbrewException(
-          1,
-          'Launch unconfirmed. Check the console before retrying ($e).',
-        );
-      } on TimeoutException {
-        throw const DartbrewException(
-          1,
-          'Launch unconfirmed. Check the console before retrying.',
-        );
       }
     } on IOException catch (e) {
       throw DartbrewException(1, 'dartbrew-link transfer failed: $e');
@@ -438,6 +439,18 @@ final class PairedLink implements ReturningTransport {
       'Could not confirm the return to dartbrew-link.',
     );
   }
+}
+
+final class _BytesSink implements Sink<List<int>> {
+  final BytesBuilder _target;
+
+  _BytesSink(this._target);
+
+  @override
+  void add(List<int> data) => _target.add(data);
+
+  @override
+  void close() {}
 }
 
 final class _DigestCollector implements Sink<Digest> {
@@ -585,7 +598,17 @@ final class _BoundedLineReader {
   Future<void> cancel() => _subscription.cancel();
 }
 
+final class _FtpReply {
+  final int code;
+  final String body;
+  final String raw;
+
+  const _FtpReply(this.code, this.body, this.raw);
+}
+
 final class _Ftp {
+  static const _uploadChunkBytes = 65536;
+
   final Socket socket;
   final Hmac hmac;
   final int serverPort;
@@ -600,9 +623,8 @@ final class _Ftp {
   String sign(String message, {String? withNonce}) =>
       hmac.convert(utf8.encode('${withNonce ?? nonce} $message')).toString();
 
-  Future<String> command(
-    String? request,
-    int expected, {
+  Future<_FtpReply> _send(
+    String? request, {
     Duration timeout = dartbrewLinkCommandTimeout,
   }) async {
     if (request != null) {
@@ -613,13 +635,29 @@ final class _Ftp {
     if (line == null) {
       throw const SocketException('dartbrew-link disconnected');
     }
-    if (!line.startsWith('$expected ')) {
-      if (line.startsWith('426 ')) {
-        throw const SocketException('Upload interrupted');
-      }
+    if (line.length < 4 || line.codeUnitAt(3) != 0x20) {
       throw DartbrewException(1, 'dartbrew-link: ${_sanitizeReply(line)}');
     }
-    return line.substring(4);
+    final code = int.tryParse(line.substring(0, 3));
+    if (code == null) {
+      throw DartbrewException(1, 'dartbrew-link: ${_sanitizeReply(line)}');
+    }
+    return _FtpReply(code, line.substring(4), line);
+  }
+
+  Future<String> command(
+    String? request,
+    int expected, {
+    Duration timeout = dartbrewLinkCommandTimeout,
+  }) async {
+    final reply = await _send(request, timeout: timeout);
+    if (reply.code != expected) {
+      if (reply.code == 426) {
+        throw const SocketException('Upload interrupted');
+      }
+      throw DartbrewException(1, 'dartbrew-link: ${_sanitizeReply(reply.raw)}');
+    }
+    return reply.body;
   }
 
   Future<void> login({required Duration Function() remaining}) async {
@@ -681,7 +719,17 @@ final class _Ftp {
     int size,
     void Function(int, int)? progress,
   ) async {
-    final state = await command('SITE PUT $digest $size', 200);
+    final partName = '$digest.part';
+    var compressed = true;
+    var reply = await _send('SITE PUTZ $digest $size');
+    if (reply.code == 502) {
+      compressed = false;
+      reply = await _send('SITE PUT $digest $size');
+    }
+    if (reply.code != 200) {
+      throw DartbrewException(1, 'dartbrew-link: ${_sanitizeReply(reply.raw)}');
+    }
+    final state = reply.body;
     if (state == 'ready') {
       progress?.call(size, size);
       return;
@@ -689,6 +737,9 @@ final class _Ftp {
     final start = int.tryParse(state);
     if (start == null || start < 0 || start > size) {
       throw const DartbrewException(1, 'Invalid resume offset.');
+    }
+    if (compressed && start != 0) {
+      throw const DartbrewException(1, 'Invalid compressed resume offset.');
     }
     if (start < size) {
       final response = await command('PASV', 227);
@@ -713,17 +764,45 @@ final class _Ftp {
       );
       data.done.ignore();
       try {
-        await command('REST $start', 350);
-        await command('STOR $digest.part', 150);
+        if (!compressed) {
+          await command('REST $start', 350);
+        }
+        await command('STOR $partName', 150);
         await handle.setPosition(start);
         var sent = start;
-        while (true) {
-          final chunk = await handle.read(65536);
-          if (chunk.isEmpty) break;
-          data.add(chunk);
-          await data.flush().timeout(dartbrewLinkCommandTimeout);
-          sent += chunk.length;
-          progress?.call(sent, size);
+        if (compressed) {
+          final pending = BytesBuilder(copy: false);
+          final converter = ZLibCodec(
+            level: 1,
+          ).encoder.startChunkedConversion(_BytesSink(pending));
+          Future<void> flushPending({bool force = false}) async {
+            if (pending.isEmpty ||
+                (!force && pending.length < _uploadChunkBytes)) {
+              return;
+            }
+            data.add(pending.takeBytes());
+            await data.flush().timeout(dartbrewLinkCommandTimeout);
+            progress?.call(force ? size : sent, size);
+          }
+
+          while (true) {
+            final chunk = await handle.read(_uploadChunkBytes);
+            if (chunk.isEmpty) break;
+            converter.add(chunk);
+            sent += chunk.length;
+            await flushPending();
+          }
+          converter.close();
+          await flushPending(force: true);
+        } else {
+          while (true) {
+            final chunk = await handle.read(_uploadChunkBytes);
+            if (chunk.isEmpty) break;
+            data.add(chunk);
+            await data.flush().timeout(dartbrewLinkCommandTimeout);
+            sent += chunk.length;
+            progress?.call(sent, size);
+          }
         }
         await data.close().timeout(dartbrewLinkCommandTimeout);
         await command(null, 226);

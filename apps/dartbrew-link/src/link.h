@@ -15,6 +15,24 @@ uint64_t freeBytes();
 bool launch(const ctr::Launch& request);
 std::string sha256(const std::string& file);
 std::string sha256Bytes(const void* data, size_t size);
+
+class Sha256Stream {
+ public:
+  Sha256Stream() = default;
+  Sha256Stream(const Sha256Stream&) = delete;
+  Sha256Stream& operator=(const Sha256Stream&) = delete;
+  ~Sha256Stream();
+
+  bool reset();
+  bool update(const void* data, size_t size);
+  bool seedFromFile(const std::string& path, uint64_t bytes);
+  std::string finish();
+
+ private:
+  void release();
+  void* context_ = nullptr;
+  bool active_ = false;
+};
 std::string mac(const std::string& key, const std::string& message);
 std::string challenge();
 void serve(uint32_t address, const std::string& password,

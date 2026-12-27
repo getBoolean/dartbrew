@@ -11,14 +11,17 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <memory>
 
+#include "inflate.h"
 #include "link.h"
 
 namespace {
 using SteadyClock = std::chrono::steady_clock;
 
 constexpr uint64_t kMaxFileBytes = 128 * 1024 * 1024;
+constexpr uint64_t kMaxKernelBytes = 16 * 1024 * 1024;
 constexpr uint64_t kFreeSpaceReserve = 1024 * 1024;
 constexpr auto kPreAuthTimeout = std::chrono::seconds(5);
 constexpr auto kTransferTimeout = std::chrono::seconds(15);
@@ -218,12 +221,62 @@ bool validImage(const std::string& name, int64_t bytes) {
   return true;
 }
 
+bool validKernel(const std::string& name, int64_t bytes) {
+  if (bytes < 4 || bytes > static_cast<int64_t>(kMaxKernelBytes)) return false;
+  std::unique_ptr<FILE, decltype(&fclose)> file(fopen(name.c_str(), "rb"),
+                                                fclose);
+  unsigned char magic[4];
+  if (!file || fread(magic, 1, sizeof magic, file.get()) != sizeof magic) {
+    return false;
+  }
+  return magic[0] == 0x90 && magic[1] == 0xAB && magic[2] == 0xCD &&
+         magic[3] == 0xEF;
+}
+
+enum class PayloadKind { app3dsx, kernelDill };
+
+bool validPayload(PayloadKind kind, const std::string& name, int64_t bytes) {
+  return kind == PayloadKind::app3dsx ? validImage(name, bytes)
+                                      : validKernel(name, bytes);
+}
+
 struct Upload {
   std::string digest;
   uint64_t size = 0;
-  std::string partial() const { return digest + ".part"; }
-  std::string target() const { return digest + ".3dsx"; }
+  PayloadKind kind = PayloadKind::app3dsx;
+  bool compressed = false;
+  bool hashed = false;
+  std::string streamedDigest;
+  std::string partial() const {
+    return digest +
+           (kind == PayloadKind::app3dsx ? ".part" : ".dill.part");
+  }
+  std::string target() const {
+    return digest + (kind == PayloadKind::app3dsx ? ".3dsx" : ".dill");
+  }
 };
+
+struct StreamWriteContext {
+  FILE* file = nullptr;
+  Sha256Stream* hasher = nullptr;
+  uint64_t max = 0;
+  uint64_t total = 0;
+  bool showProgress = false;
+};
+
+bool writeChunk(void* rawContext, const char* data, size_t size) {
+  if (!running()) return false;
+  auto* ctx = static_cast<StreamWriteContext*>(rawContext);
+  if (ctx->total > ctx->max || size > ctx->max - ctx->total) return false;
+  if (fwrite(data, 1, size, ctx->file) != size) return false;
+  if (ctx->hasher && !ctx->hasher->update(data, size)) return false;
+  const uint64_t before = ctx->total;
+  ctx->total += size;
+  if (ctx->showProgress && (ctx->total >> 20) != (before >> 20)) {
+    status(std::to_string(ctx->total >> 20) + " MiB received");
+  }
+  return true;
+}
 
 struct Session {
   const std::string& key;
@@ -240,8 +293,26 @@ struct Session {
   sockaddr_in peer{};
   Upload upload;
   uint64_t offset = 0;
+  std::string verifiedDigest;
+  uint64_t verifiedSize = 0;
+  time_t verifiedMtime = 0;
   SteadyClock::time_point preAuthDeadline{};
   bool userSeen = false, user = false, authenticated = false;
+  void clearVerified() {
+    verifiedDigest.clear();
+    verifiedSize = 0;
+    verifiedMtime = 0;
+  }
+  void setVerified(const std::string& digest, const std::string& path) {
+    struct stat st {};
+    if (stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+      verifiedDigest = digest;
+      verifiedSize = static_cast<uint64_t>(st.st_size);
+      verifiedMtime = st.st_mtime;
+    } else {
+      clearVerified();
+    }
+  }
   bool reply(const std::string& message) {
     const auto deadline = authenticated
                               ? SteadyClock::now() + kTransferTimeout
@@ -249,27 +320,54 @@ struct Session {
     return control.writeAll(message + "\r\n", deadline);
   }
 
-  bool prepare(std::string arg) {
+  bool prepare(std::string arg, bool compressed) {
     upload = {};
     offset = 0;
     std::string hash = take(arg);
-    uint64_t size;
+    std::string sizeToken = take(arg);
+    PayloadKind kind = PayloadKind::app3dsx;
+    if (!arg.empty()) {
+      std::string kindToken = take(arg);
+      if (!arg.empty()) return reply("501 Invalid upload arguments");
+      if (kindToken == "3dsx") {
+        kind = PayloadKind::app3dsx;
+      } else if (kindToken == "dill") {
+        kind = PayloadKind::kernelDill;
+      } else {
+        return reply("501 Invalid payload type");
+      }
+    }
+    if (kind == PayloadKind::app3dsx) clearVerified();
+    uint64_t size = 0;
+    const uint64_t minSize = kind == PayloadKind::app3dsx ? 32 : 4;
+    const uint64_t maxSize =
+        kind == PayloadKind::app3dsx ? kMaxFileBytes : kMaxKernelBytes;
     if (hash.size() != 64 ||
         hash.find_first_not_of("0123456789abcdef") != std::string::npos ||
-        !number(arg, size) || size < 32)
+        !number(sizeToken, size) || size < minSize || size > maxSize)
       return reply("501 Invalid digest or size");
-    Upload next{hash, size};
+    Upload next{hash, size, kind, compressed, false, {}};
     if (length(next.target()) >= 0) {
       if (length(next.target()) != static_cast<int64_t>(size) ||
-          !validImage(next.target(), size) || sha256(next.target()) != hash)
+          !validPayload(kind, next.target(), size) ||
+          sha256(next.target()) != hash)
         return reply("550 Corrupt destination");
+      if (kind == PayloadKind::app3dsx) setVerified(hash, next.target());
       return reply("200 ready");
+    }
+    if (compressed) {
+      remove(next.partial().c_str());
+      if (freeBytes() < size + kFreeSpaceReserve)
+        return reply("452 Insufficient SD space");
+      upload = std::move(next);
+      status("Upload 0 / " + std::to_string(size) + " bytes (zlib)");
+      return reply("200 0");
     }
     uint64_t present = std::max<int64_t>(0, length(next.partial()));
     if (present > size) return reply("550 Partial too large");
     if (freeBytes() < size - present + kFreeSpaceReserve)
       return reply("452 Insufficient SD space");
-    upload = next;
+    upload = std::move(next);
     status("Upload " + std::to_string(present) + " / " + std::to_string(size) +
            " bytes");
     return reply("200 " + std::to_string(present));
@@ -279,15 +377,21 @@ struct Session {
         length(upload.partial()) != static_cast<int64_t>(upload.size))
       return reply("550 Incomplete");
     status("Checking SD copy...");
-    const std::string actual = sha256(upload.partial());
+    const std::string actual =
+        upload.hashed ? upload.streamedDigest : sha256(upload.partial());
     if (actual.empty()) return reply("451 Cannot read SD copy");
-    if (actual != upload.digest || !validImage(upload.partial(), upload.size)) {
+    if (actual != upload.digest ||
+        !validPayload(upload.kind, upload.partial(), upload.size)) {
       remove(upload.partial().c_str());
+      upload = {};
       return reply("550 Invalid header or digest");
     }
     if (length(upload.target()) >= 0 ||
         rename(upload.partial().c_str(), upload.target().c_str()))
       return reply("550 Cannot publish");
+    if (upload.kind == PayloadKind::app3dsx) {
+      setVerified(upload.digest, upload.target());
+    }
     upload = {};
     status("Verified and saved.");
     return reply("200 ready");
@@ -300,9 +404,22 @@ struct Session {
     }
     std::string hash = take(arg);
     std::string name = hash + ".3dsx";
-    if (hash.size() != 64 || !safe(hash) || !validImage(name, length(name)) ||
-        sha256(name) != hash)
+    if (hash.size() != 64 || !safe(hash)) return reply("550 Unverified app");
+    bool verified = false;
+    if (verifiedDigest == hash) {
+      struct stat st {};
+      if (stat(name.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+          static_cast<uint64_t>(st.st_size) == verifiedSize &&
+          st.st_mtime == verifiedMtime && validImage(name, st.st_size)) {
+        verified = true;
+      } else {
+        clearVerified();
+      }
+    }
+    if (!verified &&
+        (!validImage(name, length(name)) || sha256(name) != hash)) {
       return reply("550 Unverified app");
+    }
     ctr::Launch request{std::string(kInbox) + name, {}};
     std::string value;
     constexpr char digits[] = "0123456789abcdef";
@@ -357,73 +474,117 @@ struct Session {
     }
     return true;
   }
-  bool copy(Socket& data, std::string name, bool store) {
-    static char buffer[16384];
-    bool app = store && !upload.digest.empty();
-    if (!safe(name)) return false;
-    if (store && name == kRuntimeLogName) return false;
-    if (app) {
-      if (name != upload.partial() ||
-          static_cast<int64_t>(offset) != std::max<int64_t>(0, length(name)))
-        return false;
-    } else if (store && (offset || length(name) >= 0 || name.size() >= 64)) {
+  bool sendFile(Socket& data, const std::string& name) {
+    static char buffer[65536];
+    static char ioBuf[65536];
+    std::string target;
+    if (!resolveReadPath(name, target)) return false;
+    std::unique_ptr<FILE, decltype(&fclose)> file(fopen(target.c_str(), "rb"),
+                                                  fclose);
+    if (!file) return false;
+    setvbuf(file.get(), ioBuf, _IOFBF, sizeof ioBuf);
+    if (fseek(file.get(), static_cast<long>(offset), SEEK_SET) != 0) {
       return false;
     }
-    std::string target = name;
-    if (!store && !resolveReadPath(name, target)) return false;
-    std::string path = store && !app ? ".incoming" : target;
-    FILE* file = fopen(path.c_str(), store ? (offset ? "ab" : "wb") : "rb");
-    if (!file) return false;
-    bool ok = store || !fseek(file, static_cast<long>(offset), SEEK_SET);
-    uint64_t total = offset;
-    uint64_t max = app ? upload.size : kMaxFileBytes;
-    if (store) {
-      auto space = freeBytes();
-      max = std::min(
-          max,
-          total + (space > kFreeSpaceReserve ? space - kFreeSpaceReserve : 0));
+    while (true) {
+      size_t n = fread(buffer, 1, sizeof buffer, file.get());
+      if (!n) return !ferror(file.get());
+      if (!data.writeAll(buffer, n)) return false;
     }
-    const auto readDeadline = SteadyClock::now() + kTransferTimeout;
-    auto chunkDeadline = readDeadline;
-    while (ok) {
-      if (store) {
-        if (!data.waitUntil(POLLIN, chunkDeadline)) {
-          ok = false;
-          break;
-        }
-        int n = recv(data.fd, buffer, sizeof buffer, 0);
-        if (n < 0 &&
-            (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
-          continue;
-        }
-        if (n == 0) break;
-        if (n < 0 || total + static_cast<uint64_t>(n) > max ||
-            fwrite(buffer, 1, n, file) != static_cast<size_t>(n)) {
-          ok = false;
-          break;
-        }
-        chunkDeadline = SteadyClock::now() + kTransferTimeout;
-        total += n;
-        if (app && (total >> 20) != ((total - n) >> 20))
-          status(std::to_string(total >> 20) + " MiB received");
-      } else {
-        size_t n = fread(buffer, 1, sizeof buffer, file);
-        if (!n) {
-          ok = !ferror(file);
-          break;
-        }
-        ok = data.writeAll(buffer, n);
+  }
+  bool receiveFile(Socket& data, const std::string& name) {
+    static char buffer[65536];
+    static char ioBuf[65536];
+    const bool app = !upload.digest.empty();
+    if (!safe(name) || name == kRuntimeLogName) return false;
+    if (app) {
+      if (name != upload.partial()) return false;
+      if (upload.compressed) {
+        if (offset != 0) return false;
+      } else if (static_cast<int64_t>(offset) !=
+                 std::max<int64_t>(0, length(name))) {
+        return false;
+      }
+      upload.hashed = false;
+      upload.streamedDigest.clear();
+    } else {
+      if (offset || length(name) >= 0 || name.size() >= 64) return false;
+      clearVerified();
+    }
+    const std::string path = app ? name : ".incoming";
+
+    Sha256Stream hasher;
+    ZlibInflater inflater;
+    if (app) {
+      if (!hasher.reset()) return false;
+      if (upload.compressed) {
+        if (!inflater.init(upload.size)) return false;
+      } else if (offset > 0 && !hasher.seedFromFile(name, offset)) {
+        return false;
       }
     }
-    ok = fclose(file) == 0 && ok;
-    if (app)
-      status(ok && total == upload.size ? "Received." : "Upload interrupted.");
-    if (store && !app) {
-      if (ok && !rename(path.c_str(), name.c_str())) return true;
-      remove(path.c_str());
-      return false;
+
+    const char* openMode = (offset && !upload.compressed) ? "ab" : "wb";
+    FILE* file = fopen(path.c_str(), openMode);
+    if (!file) return false;
+    setvbuf(file, ioBuf, _IOFBF, sizeof ioBuf);
+    bool ok = true;
+    uint64_t total = app && upload.compressed ? 0 : offset;
+    uint64_t max = app ? upload.size : kMaxFileBytes;
+    const auto space = freeBytes();
+    max = std::min(
+        max,
+        total + (space > kFreeSpaceReserve ? space - kFreeSpaceReserve : 0));
+    StreamWriteContext writeCtx{file, app ? &hasher : nullptr, max, total, app};
+    auto chunkDeadline = SteadyClock::now() + kTransferTimeout;
+    while (ok) {
+      if (!data.waitUntil(POLLIN, chunkDeadline)) {
+        ok = false;
+        break;
+      }
+      int n = recv(data.fd, buffer, sizeof buffer, 0);
+      if (n < 0 &&
+          (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        continue;
+      }
+      if (n == 0) break;
+      if (n < 0) {
+        ok = false;
+        break;
+      }
+      if (app && upload.compressed) {
+        if (!inflater.feed(buffer, static_cast<size_t>(n), writeChunk,
+                           &writeCtx)) {
+          ok = false;
+          break;
+        }
+      } else if (!writeChunk(&writeCtx, buffer, static_cast<size_t>(n))) {
+        ok = false;
+        break;
+      }
+      total = writeCtx.total;
+      chunkDeadline = SteadyClock::now() + kTransferTimeout;
     }
-    return ok && (!app || total == upload.size);
+    if (ok && app && upload.compressed) {
+      uint64_t finalBytes = 0;
+      ok = inflater.finish(&finalBytes) && finalBytes == upload.size;
+      total = finalBytes;
+    }
+    ok = fclose(file) == 0 && ok;
+    if (app) {
+      if (ok && total == upload.size) {
+        upload.streamedDigest = hasher.finish();
+        upload.hashed = !upload.streamedDigest.empty();
+      } else if (upload.compressed) {
+        remove(path.c_str());
+        upload = {};
+      }
+      status(ok && total == upload.size ? "Received." : "Upload interrupted.");
+      return ok && total == upload.size;
+    }
+    if (ok && !rename(path.c_str(), name.c_str())) return true;
+    remove(path.c_str());
+    return false;
   }
   bool transfer(const std::string& cmd, const std::string& arg) {
     Socket data;
@@ -449,7 +610,8 @@ struct Session {
     if (!connected) return reply("425 Open passive connection");
     if (!reply("150 Transferring")) return false;
     bool ok = (cmd == "LIST" || cmd == "NLST") ? list(data, cmd == "NLST")
-                                               : copy(data, arg, cmd == "STOR");
+              : cmd == "STOR"                  ? receiveFile(data, arg)
+                                               : sendFile(data, arg);
     if (ok && cmd != "STOR") ok = data.finishDownload();
     offset = 0;
     data.reset();
@@ -512,10 +674,17 @@ struct Session {
       return reply("550 Unavailable");
     }
     if (cmd == "DELE") {
+      clearVerified();
       if (safe(line) && !remove(line.c_str())) return reply("250 Removed");
       return reply("550 Unavailable");
     }
-    if (cmd == "REST" && number(line, offset)) return reply("350 Offset set");
+    if (cmd == "REST" && number(line, offset)) {
+      if (!upload.digest.empty() && upload.compressed && offset != 0) {
+        offset = 0;
+        return reply("501 Resume unsupported for compressed upload");
+      }
+      return reply("350 Offset set");
+    }
     if (cmd == "PASV") {
       for (int port = kPort + 1; port <= kPort + kPassivePortCount; port++) {
         if (!passive.listenOn(ip, port)) continue;
@@ -540,7 +709,8 @@ struct Session {
                                      : "200 " + tag + " " + receipt);
       }
       if (op == "FREE") return reply("200 " + std::to_string(freeBytes()));
-      if (op == "PUT") return prepare(line);
+      if (op == "PUT") return prepare(line, false);
+      if (op == "PUTZ") return prepare(line, true);
       if (op == "COMMIT") return commit();
       if (op == "RUN") return run(line);
     }

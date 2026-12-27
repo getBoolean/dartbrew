@@ -10,6 +10,7 @@ import tempfile
 import threading
 import unittest
 from unittest import mock
+import zlib
 
 import client
 
@@ -512,7 +513,7 @@ class LinkTest(unittest.TestCase):
                 ftp.sendcmd("SITE COMMIT")
         with client.connect(HOST, CODE) as ftp:
             self.assertEqual(ftp.sendcmd(f"SITE PUT {self.hash} {len(self.app)}"), "200 321")
-            client.upload(ftp, HOST, io.BytesIO(self.app), self.hash, len(self.app))
+            client.upload(ftp, HOST, io.BytesIO(self.app), self.hash, len(self.app), compress=False)
             self.assertEqual((self.folder / (self.hash + ".3dsx")).read_bytes(), self.app)
             with self.assertRaisesRegex(ftplib.error_perm, "declined"):
                 ftp.sendcmd(f"SITE RUN {self.hash}")
@@ -527,6 +528,21 @@ class LinkTest(unittest.TestCase):
             f"sdmc:/3ds/dartbrew-link/files/{self.hash}.3dsx".encode(),
             b"hello world", b"", "猫".encode()
         ])
+
+    def test_resume_multi_chunk_and_corrupt_partial(self):
+        self.assertGreater(len(self.app), 70000)
+        partial_path = self.folder / f"{self.hash}.part"
+        partial_path.write_bytes(self.app[:70000])
+        with client.connect(HOST, CODE) as ftp:
+            self.assertEqual(ftp.sendcmd(f"SITE PUT {self.hash} {len(self.app)}"), "200 70000")
+            client.upload(ftp, HOST, io.BytesIO(self.app), self.hash, len(self.app), compress=False)
+            self.assertEqual((self.folder / f"{self.hash}.3dsx").read_bytes(), self.app)
+            (self.folder / f"{self.hash}.3dsx").unlink()
+            corrupt_prefix = bytes([self.app[0] ^ 1]) + self.app[1:70000]
+            partial_path.write_bytes(corrupt_prefix)
+            with self.assertRaisesRegex(ftplib.error_perm, "Invalid header or digest"):
+                client.upload(ftp, HOST, io.BytesIO(self.app), self.hash, len(self.app), compress=False)
+            self.assertFalse(partial_path.exists())
 
     def test_invalid_images_and_reloc_size_gt_8(self):
         def change(offset, value):
@@ -573,6 +589,116 @@ class LinkTest(unittest.TestCase):
             (self.folder / (self.hash + ".3dsx")).write_bytes(bytes(len(self.app)))
             with self.assertRaisesRegex(ftplib.error_perm, "Unverified"):
                 ftp.sendcmd(f"SITE RUN {self.hash}")
+            # Same-session DELE must invalidate the cached verified digest even
+            # if a replacement with a valid 3DSX header and same size appears.
+            tampered = self.app[:-1] + bytes([self.app[-1] ^ 1])
+            (self.folder / (self.hash + ".3dsx")).write_bytes(self.app)
+            self.assertEqual(ftp.sendcmd(f"SITE PUTZ {self.hash} {len(self.app)}"), "200 ready")
+            ftp.delete(self.hash + ".3dsx")
+            (self.folder / (self.hash + ".3dsx")).write_bytes(tampered)
+            with self.assertRaisesRegex(ftplib.error_perm, "Unverified"):
+                ftp.sendcmd(f"SITE RUN {self.hash}")
+            # Same-session non-upload STOR must also invalidate verifiedDigest.
+            (self.folder / (self.hash + ".3dsx")).write_bytes(self.app)
+            self.assertEqual(ftp.sendcmd(f"SITE PUTZ {self.hash} {len(self.app)}"), "200 ready")
+            ftp.storbinary("STOR sidecar", io.BytesIO(b"ok"))
+            (self.folder / (self.hash + ".3dsx")).write_bytes(tampered)
+            with self.assertRaisesRegex(ftplib.error_perm, "Unverified"):
+                ftp.sendcmd(f"SITE RUN {self.hash}")
+        # Cold session must also detect disk tampering with a valid header.
+        with client.connect(HOST, CODE) as ftp:
+            with self.assertRaisesRegex(ftplib.error_perm, "Unverified"):
+                ftp.sendcmd(f"SITE RUN {self.hash}")
+
+    def test_putz_validation_and_rejection(self):
+        with client.connect(HOST, CODE) as ftp:
+            # REST != 0 is refused on compressed uploads.
+            self.assertEqual(ftp.sendcmd(f"SITE PUTZ {self.hash} {len(self.app)}"), "200 0")
+            with self.assertRaisesRegex(ftplib.error_perm, "501"):
+                ftp.sendcmd("REST 1")
+
+            cases = {
+                "corrupt": (self.hash, len(self.app), b"not-zlib-at-all"),
+                "bomb": (self.hash, len(self.app), zlib.compress(self.app + b"X", level=1)),
+                "truncated": (self.hash, len(self.app), zlib.compress(self.app, level=1)[:-6]),
+                "trailing": (self.hash, len(self.app), zlib.compress(self.app, level=1) + b"\x00"),
+                "short_valid": (self.hash, len(self.app), zlib.compress(self.app[:-1], level=1)),
+                "sync_flush_dos": (
+                    hashlib.sha256(b"3DSX" + b"\x00" * 28).hexdigest(),
+                    32,
+                    b"\x78\x01" + b"\x00\x00\x00\xff\xff" * 400,
+                ),
+            }
+            for label, (digest, size, wire) in cases.items():
+                with self.subTest(case=label):
+                    self.assertEqual(ftp.sendcmd(f"SITE PUTZ {digest} {size}"), "200 0")
+                    with client._open_passive(ftp, HOST) as data:
+                        client._verify_reply(ftp.sendcmd(f"STOR {digest}.part"), 150)
+                        data.sendall(wire)
+                    with self.assertRaisesRegex(ftplib.error_temp, "426"):
+                        ftp.voidresp()
+                    self.assertFalse((self.folder / f"{digest}.part").exists())
+                    self.assertFalse((self.folder / f"{digest}.3dsx").exists())
+                    self.assertEqual(ftp.voidcmd("NOOP"), "200 OK")
+
+            # Valid compressed upload cleans up stale .part and launches in one session.
+            (self.folder / f"{self.hash}.part").write_bytes(b"stale")
+            (self.folder / ".approve").touch()
+            client.upload(ftp, HOST, io.BytesIO(self.app), self.hash, len(self.app))
+            self.assertEqual((self.folder / f"{self.hash}.3dsx").read_bytes(), self.app)
+            self.assertFalse((self.folder / f"{self.hash}.part").exists())
+            self.assertEqual(ftp.sendcmd(f"SITE RUN {self.hash}"), "200 Launch scheduled")
+        self.assertEqual(self.server.wait(timeout=3), 0)
+
+    def test_client_upload_falls_back_on_502(self):
+        fake = mock.Mock()
+        fake.sendcmd.side_effect = [
+            ftplib.error_perm("502 Unsupported"),
+            "200 ready",
+        ]
+        client.upload(fake, HOST, io.BytesIO(self.app), self.hash, len(self.app))
+        self.assertEqual(
+            [c.args[0] for c in fake.sendcmd.call_args_list],
+            [f"SITE PUTZ {self.hash} {len(self.app)}", f"SITE PUT {self.hash} {len(self.app)}"],
+        )
+
+    def test_dill_inbox_staging_and_run_refusal(self):
+        valid_dill = b"\x90\xab\xcd\xef" + (b"dart-kernel" * 64)
+        valid_hash = hashlib.sha256(valid_dill).hexdigest()
+        bad_dill = b"\x00\x01\x02\x03" + (b"not-kernel" * 16)
+        bad_hash = hashlib.sha256(bad_dill).hexdigest()
+        with client.connect(HOST, CODE) as ftp:
+            # Reject invalid payload type in client and on server, and oversized kernel (> 16 MiB).
+            with self.assertRaisesRegex(ValueError, "Unsupported payload kind"):
+                client.upload(ftp, HOST, io.BytesIO(valid_dill), valid_hash, len(valid_dill), kind="bogus")
+            with self.assertRaisesRegex(ftplib.error_perm, "501"):
+                ftp.sendcmd(f"SITE PUT {valid_hash} {len(valid_dill)} bogus")
+            with self.assertRaisesRegex(ftplib.error_perm, "501"):
+                ftp.sendcmd(f"SITE PUT {valid_hash} {len(valid_dill)} dill extra")
+            with self.assertRaisesRegex(ftplib.error_perm, "501"):
+                ftp.sendcmd(f"SITE PUTZ {valid_hash} {16 * 1024 * 1024 + 1} dill")
+            # Reject bad kernel magic and remove .dill.part.
+            with self.assertRaisesRegex(ftplib.error_perm, "Invalid header"):
+                client.upload(ftp, HOST, io.BytesIO(bad_dill), bad_hash, len(bad_dill), kind="dill")
+            self.assertFalse((self.folder / f"{bad_hash}.dill.part").exists())
+            self.assertFalse((self.folder / f"{bad_hash}.dill").exists())
+            # Stage valid kernel via PUTZ and refuse SITE RUN on its digest.
+            client.upload(ftp, HOST, io.BytesIO(valid_dill), valid_hash, len(valid_dill), kind="dill")
+            self.assertEqual((self.folder / f"{valid_hash}.dill").read_bytes(), valid_dill)
+            self.assertEqual(
+                ftp.sendcmd(f"SITE PUT {valid_hash} {len(valid_dill)} dill"),
+                "200 ready",
+            )
+            with self.assertRaisesRegex(ftplib.error_perm, "Unverified"):
+                ftp.sendcmd(f"SITE RUN {valid_hash}")
+            # Uncompressed PUT path for a second kernel.
+            second_dill = b"\x90\xab\xcd\xef" + b"second"
+            second_hash = hashlib.sha256(second_dill).hexdigest()
+            client.upload(
+                ftp, HOST, io.BytesIO(second_dill), second_hash, len(second_dill),
+                kind="dill", compress=False,
+            )
+            self.assertEqual((self.folder / f"{second_hash}.dill").read_bytes(), second_dill)
 
     def test_paired_launch_requires_fresh_signature_and_no_button(self):
         key = b"k" * 32

@@ -17,6 +17,7 @@ import stat
 from pathlib import Path
 import sys
 import time
+import zlib
 
 PORT = 17501
 PASSIVE_PORT_COUNT = 16
@@ -24,6 +25,7 @@ RETURN_TIMEOUT_SECONDS = 60
 MAX_LIST_BYTES = 1024 * 1024
 MAX_LOG_BYTES = 128 * 1024 * 1024
 MAX_LINE_BYTES = 4096
+CHUNK_BYTES = 65536
 LINK_HOST_PEER_ARG = "--dartbrew-link=peer"
 ROSALINA_ARG_BYTES = 1024
 _MAX_IPV4_PEER_ARG = "--dartbrew-link=255.255.255.255"
@@ -255,7 +257,7 @@ def _download(ftp, host, command, sink, *, max_bytes, timeout=90):
         total = 0
         while True:
             data.settimeout(remaining())
-            chunk = data.recv(65536)
+            chunk = data.recv(CHUNK_BYTES)
             if not chunk:
                 break
             total += len(chunk)
@@ -312,21 +314,55 @@ def _check_last(ftp, key):
     return receipt
 
 
-def upload(ftp, host, file, digest, size):
-    state = _verify_reply(ftp.sendcmd(f"SITE PUT {digest} {size}"), 200)
+def upload(ftp, host, file, digest, size, *, kind="3dsx", compress=True):
+    if kind not in ("3dsx", "dill"):
+        raise ValueError(f"Unsupported payload kind: {kind!r}")
+    suffix = "" if kind == "3dsx" else f" {kind}"
+    part_name = f"{digest}.part" if kind == "3dsx" else f"{digest}.{kind}.part"
+    used_compress = False
+    if compress:
+        try:
+            state = _verify_reply(ftp.sendcmd(f"SITE PUTZ {digest} {size}{suffix}"), 200)
+            used_compress = True
+        except ftplib.error_perm as exc:
+            if not str(exc).startswith("502 "):
+                raise
+            state = _verify_reply(ftp.sendcmd(f"SITE PUT {digest} {size}{suffix}"), 200)
+    else:
+        state = _verify_reply(ftp.sendcmd(f"SITE PUT {digest} {size}{suffix}"), 200)
     if state == "ready":
         return
     offset = int(state)
     if not 0 <= offset <= size:
         raise ValueError("Invalid resume offset")
+    if used_compress and offset != 0:
+        raise ValueError("Invalid compressed resume offset")
     if offset < size:
-        print(f"Uploading from byte {offset} of {size}", flush=True)
+        mode = " (zlib)" if used_compress else ""
+        print(f"Uploading from byte {offset} of {size}{mode}", flush=True)
         with _open_passive(ftp, host, timeout=90) as data:
-            _verify_reply(ftp.sendcmd(f"REST {offset}"), 350)
-            _verify_reply(ftp.sendcmd(f"STOR {digest}.part"), 150)
+            if not used_compress:
+                _verify_reply(ftp.sendcmd(f"REST {offset}"), 350)
+            _verify_reply(ftp.sendcmd(f"STOR {part_name}"), 150)
             file.seek(offset)
-            while chunk := file.read(65536):
-                data.sendall(chunk)
+            if used_compress:
+                compressor = zlib.compressobj(level=1)
+                pending = bytearray()
+                while chunk := file.read(CHUNK_BYTES):
+                    compressed_chunk = compressor.compress(chunk)
+                    if compressed_chunk:
+                        pending.extend(compressed_chunk)
+                    if len(pending) >= CHUNK_BYTES:
+                        data.sendall(pending)
+                        pending.clear()
+                tail = compressor.flush(zlib.Z_FINISH)
+                if tail:
+                    pending.extend(tail)
+                if pending:
+                    data.sendall(pending)
+            else:
+                while chunk := file.read(CHUNK_BYTES):
+                    data.sendall(chunk)
         _verify_reply(ftp.voidresp(), 226)
     _verify_reply(ftp.sendcmd("SITE COMMIT"), 200)
 
@@ -368,36 +404,37 @@ def deploy(host, code, path, args=None, *, return_to_link=True):
     )
     with path.open("rb") as file:
         sha = hashlib.sha256()
-        for chunk in iter(lambda: file.read(65536), b""):
+        for chunk in iter(lambda: file.read(CHUNK_BYTES), b""):
             sha.update(chunk)
         size = file.tell()
         digest = sha.hexdigest()
         print(f"SHA-256 {digest}", flush=True)
         for attempt in range(3):
+            uploaded = False
             try:
                 with closing(connect(host, code)) as ftp:
                     upload(ftp, host, file, digest, size)
+                    uploaded = True
+                    # Never replay a launch after an ambiguous disconnect.
+                    if launch_args is not None:
+                        encoded = "".join((arg.encode() + b"\0").hex() for arg in launch_args)
+                        payload = f"{digest} {encoded}".rstrip()
+                        if isinstance(code, bytes):
+                            payload = sign(code, ftp.nonce, "RUN " + payload) + " " + payload
+                        else:
+                            print("Check the digest on the console and press A to launch.", flush=True)
+                        try:
+                            print(_sanitize(ftp.sendcmd("SITE RUN " + payload)))
+                        except (EOFError, OSError) as exc:
+                            raise ConnectionError(
+                                "Launch unconfirmed. Check the console before retrying."
+                            ) from exc
                 break
             except (EOFError, OSError, ftplib.error_temp) as exc:
-                if attempt == 2 or str(exc).startswith("452"):
+                if uploaded or attempt == 2 or str(exc).startswith("452"):
                     raise
                 print(f"Transfer interrupted ({_sanitize(str(exc))}). Reconnecting.", flush=True)
                 time.sleep(1)
-    # Never replay a launch after an ambiguous disconnect.
-    if launch_args is not None:
-        encoded = "".join((arg.encode() + b"\0").hex() for arg in launch_args)
-        with closing(connect(host, code)) as ftp:
-            payload = f"{digest} {encoded}".rstrip()
-            if isinstance(code, bytes):
-                payload = sign(code, ftp.nonce, "RUN " + payload) + " " + payload
-            else:
-                print("Check the digest on the console and press A to launch.", flush=True)
-            try:
-                print(_sanitize(ftp.sendcmd("SITE RUN " + payload)))
-            except (EOFError, OSError) as exc:
-                raise ConnectionError(
-                    "Launch unconfirmed. Check the console before retrying."
-                ) from exc
 
 
 def wait_return(host, key, receipt, timeout=RETURN_TIMEOUT_SECONDS, *, interrupted=False):

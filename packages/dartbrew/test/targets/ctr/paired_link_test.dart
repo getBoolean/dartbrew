@@ -360,7 +360,7 @@ void main() {
   );
 
   test(
-    'non-cached PASV/REST/STOR/COMMIT works on custom port and retries 426',
+    'non-cached PASV/REST/STOR/COMMIT falls back on 502, retries 426, and launches in same session',
     () async {
       await writeKey(secret);
       final digest = sha256.convert(utf8.encode('3DSX')).toString();
@@ -373,14 +373,20 @@ void main() {
         await dataServer.close();
       });
       var putAttempt = 0;
+      var runCount = 0;
+      var putzCount = 0;
+      final progress = <(int, int)>[];
 
       final serving = () async {
-        await for (final socket in server.take(3)) {
+        await for (final socket in server.take(2)) {
           final nonce = 'c' * 32;
           socket.write('220 dartbrew-link\r\n');
           await for (final line in _lines(socket)) {
             if (await handleMutualLogin(socket, line, nonce) != null) continue;
-            if (line == 'SITE PUT $digest 4') {
+            if (line == 'SITE PUTZ $digest 4') {
+              putzCount++;
+              socket.write('502 Unsupported\r\n');
+            } else if (line == 'SITE PUT $digest 4') {
               putAttempt++;
               socket.write('200 ${putAttempt == 1 ? 0 : 2}\r\n');
             } else if (line == 'PASV') {
@@ -408,16 +414,230 @@ void main() {
             } else if (line == 'SITE COMMIT') {
               socket.write('200 ready\r\n');
             } else if (line.startsWith('SITE RUN ')) {
+              runCount++;
               socket.write('200 Launch scheduled\r\n');
             }
           }
           socket.destroy();
         }
       }();
+      await link.upload(host, app, onProgress: (s, t) => progress.add((s, t)));
+      await serving;
+      expect(putzCount, 2);
+      expect(putAttempt, 2);
+      expect(runCount, 1);
+      expect(utf8.decode(received), '3DSX');
+      expect(progress.last, (4, 4));
+    },
+  );
+
+  test(
+    'SITE PUTZ uploads zlib-compressed payload and launches in one session',
+    () async {
+      await writeKey(secret);
+      final payload = utf8.encode('3DSX' * 5000);
+      final bigApp = await File('${keys.path}/big-probe').writeAsBytes(payload);
+      final digest = sha256.convert(payload).toString();
+      final dataPort = server.port + 1;
+      final dataServer = await ServerSocket.bind(host, dataPort);
+      final dataSockets = StreamIterator(dataServer);
+      addTearDown(() async {
+        await dataSockets.cancel();
+        await dataServer.close();
+      });
+      final compressed = <int>[];
+      final progress = <(int, int)>[];
+      var sawRest = false;
+      var runCount = 0;
+      var connections = 0;
+
+      final serving = () async {
+        await for (final socket in server.take(1)) {
+          connections++;
+          final nonce = 'f' * 32;
+          socket.write('220 dartbrew-link\r\n');
+          await for (final line in _lines(socket)) {
+            if (await handleMutualLogin(socket, line, nonce) != null) continue;
+            if (line == 'SITE PUTZ $digest ${payload.length}') {
+              socket.write('200 0\r\n');
+            } else if (line == 'PASV') {
+              socket.write(
+                '227 Passive (127,0,0,1,${dataPort ~/ 256},${dataPort % 256})\r\n',
+              );
+            } else if (line.startsWith('REST ')) {
+              sawRest = true;
+              socket.write('501 Unexpected REST\r\n');
+            } else if (line == 'STOR $digest.part') {
+              socket.write('150 Transferring\r\n');
+              expect(await dataSockets.moveNext(), isTrue);
+              final data = dataSockets.current;
+              compressed.addAll(
+                await data.fold<List<int>>([], (a, b) => a..addAll(b)),
+              );
+              data.destroy();
+              socket.write('226 Complete\r\n');
+            } else if (line == 'SITE COMMIT') {
+              socket.write('200 ready\r\n');
+            } else if (line.startsWith('SITE RUN ')) {
+              runCount++;
+              socket.write('200 Launch scheduled\r\n');
+            } else {
+              socket.write('502 Unexpected $line\r\n');
+            }
+          }
+          socket.destroy();
+        }
+      }();
+      await link.upload(
+        host,
+        bigApp,
+        onProgress: (s, t) => progress.add((s, t)),
+      );
+      await serving;
+      expect(connections, 1);
+      expect(sawRest, isFalse);
+      expect(runCount, 1);
+      expect(compressed.length, lessThan(payload.length));
+      expect(ZLibCodec().decode(compressed), payload);
+      expect(progress.last, (payload.length, payload.length));
+    },
+  );
+
+  test(
+    'SITE PUTZ streams incompressible >192 KiB payload incrementally before EOF',
+    () async {
+      await writeKey(secret);
+      // Deterministic LCG bytes so level-1 zlib cannot collapse the payload.
+      var state = 0x12345678;
+      final payload = List<int>.generate(200 * 1024, (_) {
+        state = (state * 1103515245 + 12345) & 0x7fffffff;
+        return (state >> 16) & 0xff;
+      });
+      final bigApp = await File(
+        '${keys.path}/incompressible',
+      ).writeAsBytes(payload);
+      final digest = sha256.convert(payload).toString();
+      final dataPort = server.port + 1;
+      final dataServer = await ServerSocket.bind(host, dataPort);
+      final dataSockets = StreamIterator(dataServer);
+      addTearDown(() async {
+        await dataSockets.cancel();
+        await dataServer.close();
+      });
+      final received = <int>[];
+      final progress = <(int, int)>[];
+      var progressOnFirstChunk = -1;
+
+      final serving = () async {
+        await for (final socket in server.take(1)) {
+          final nonce = '1' * 32;
+          socket.write('220 dartbrew-link\r\n');
+          await for (final line in _lines(socket)) {
+            if (await handleMutualLogin(socket, line, nonce) != null) continue;
+            if (line == 'SITE PUTZ $digest ${payload.length}') {
+              socket.write('200 0\r\n');
+            } else if (line == 'PASV') {
+              socket.write(
+                '227 Passive (127,0,0,1,${dataPort ~/ 256},${dataPort % 256})\r\n',
+              );
+            } else if (line == 'STOR $digest.part') {
+              socket.write('150 Transferring\r\n');
+              expect(await dataSockets.moveNext(), isTrue);
+              final data = dataSockets.current;
+              await for (final chunk in data) {
+                if (received.isEmpty) {
+                  progressOnFirstChunk = progress.isEmpty
+                      ? 0
+                      : progress.last.$1;
+                }
+                received.addAll(chunk);
+              }
+              data.destroy();
+              socket.write('226 Complete\r\n');
+            } else if (line == 'SITE COMMIT') {
+              socket.write('200 ready\r\n');
+            } else if (line.startsWith('SITE RUN ')) {
+              socket.write('200 Launch scheduled\r\n');
+            }
+          }
+          socket.destroy();
+        }
+      }();
+      await link.upload(
+        host,
+        bigApp,
+        onProgress: (s, t) => progress.add((s, t)),
+      );
+      await serving;
+      expect(ZLibCodec().decode(received), payload);
+      expect(progress.length, greaterThanOrEqualTo(3));
+      expect(progress.first.$1, lessThan(payload.length));
+      expect(progress.last, (payload.length, payload.length));
+      expect(progressOnFirstChunk, lessThan(payload.length));
+    },
+  );
+
+  test(
+    'SITE PUTZ rejects non-zero resume offset and retries 426 cleanly',
+    () async {
+      await writeKey(secret);
+      final digest = sha256.convert(utf8.encode('3DSX')).toString();
+      final dataPort = server.port + 1;
+      final dataServer = await ServerSocket.bind(host, dataPort);
+      final dataSockets = StreamIterator(dataServer);
+      addTearDown(() async {
+        await dataSockets.cancel();
+        await dataServer.close();
+      });
+      var attempt = 0;
+      var runCount = 0;
+
+      final serving = () async {
+        await for (final socket in server.take(3)) {
+          final nonce = '2' * 32;
+          socket.write('220 dartbrew-link\r\n');
+          await for (final line in _lines(socket)) {
+            if (await handleMutualLogin(socket, line, nonce) != null) continue;
+            if (line == 'SITE PUTZ $digest 4') {
+              attempt++;
+              socket.write(attempt == 1 ? '200 2\r\n' : '200 0\r\n');
+            } else if (line == 'PASV') {
+              socket.write(
+                '227 Passive (127,0,0,1,${dataPort ~/ 256},${dataPort % 256})\r\n',
+              );
+            } else if (line == 'STOR $digest.part') {
+              socket.write('150 Transferring\r\n');
+              expect(await dataSockets.moveNext(), isTrue);
+              final data = dataSockets.current;
+              await data.drain<void>();
+              data.destroy();
+              socket.write(
+                attempt == 2 ? '426 Interrupted\r\n' : '226 Complete\r\n',
+              );
+            } else if (line == 'SITE COMMIT') {
+              socket.write('200 ready\r\n');
+            } else if (line.startsWith('SITE RUN ')) {
+              runCount++;
+              socket.write('200 Launch scheduled\r\n');
+            }
+          }
+          socket.destroy();
+        }
+      }();
+      await expectLater(
+        link.upload(host, app),
+        throwsA(
+          isA<DartbrewException>().having(
+            (e) => e.message,
+            'message',
+            contains('Invalid compressed resume offset'),
+          ),
+        ),
+      );
       await link.upload(host, app);
       await serving;
-      expect(putAttempt, 2);
-      expect(utf8.decode(received), '3DSX');
+      expect(attempt, 3);
+      expect(runCount, 1);
     },
   );
 
@@ -433,7 +653,7 @@ void main() {
           socket.write('220 dartbrew-link\r\n');
           await for (final line in _lines(socket)) {
             if (await handleMutualLogin(socket, line, nonce) != null) continue;
-            if (line == 'SITE PUT $digest 4') {
+            if (line == 'SITE PUTZ $digest 4') {
               attempts++;
               socket.write(attempts == 1 ? '452 Full\r\n' : '200 0\r\n');
             } else if (line == 'PASV') {
@@ -475,12 +695,12 @@ void main() {
       final digest = sha256.convert(utf8.encode('3DSX')).toString();
       var runCount = 0;
       final serving = () async {
-        await for (final socket in server.take(2)) {
+        await for (final socket in server.take(1)) {
           final nonce = 'e' * 32;
           socket.write('220 dartbrew-link\r\n');
           await for (final line in _lines(socket)) {
             if (await handleMutualLogin(socket, line, nonce) != null) continue;
-            if (line == 'SITE PUT $digest 4') {
+            if (line == 'SITE PUTZ $digest 4') {
               socket.write('200 ready\r\n');
             } else if (line.startsWith('SITE RUN ')) {
               runCount++;
@@ -516,13 +736,13 @@ void main() {
       );
       final requests = <String>[];
       final serving = () async {
-        await for (final socket in server.take(2)) {
-          final nonce = requests.isEmpty ? 'a' * 32 : 'b' * 32;
+        await for (final socket in server.take(1)) {
+          final nonce = 'a' * 32;
           socket.write('220 dartbrew-link\r\n');
           await for (final line in _lines(socket)) {
             requests.add(line);
             if (await handleMutualLogin(socket, line, nonce) != null) continue;
-            if (line == 'SITE PUT $digest 4') {
+            if (line == 'SITE PUTZ $digest 4') {
               socket.write('200 ready\r\n');
             } else if (line.startsWith('SITE RUN ')) {
               final fields = line.split(' ');

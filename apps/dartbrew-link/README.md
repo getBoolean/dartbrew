@@ -103,14 +103,24 @@ need a new filename under 64 characters. Use letters, digits, dots, hyphens
 and underscores. Hidden names and double dots are rejected. Use FTP DELE to
 remove stale builds or partial files. The root journal alias is read-only.
 
-The app reserves 1 MiB of free space and caps each upload at 128 MiB.
-`SITE PUT <sha256> <bytes>` returns the resume offset or `ready`.
-REST and STOR write `<sha256>.part`. `SITE COMMIT` checks length, the 3DSX layout and
-the digest of the closed file before renaming it to `<sha256>.3dsx`.
-`SITE RUN <sha256> [hex]` checks the digest again. Arguments are hex-encoded
-NUL-terminated UTF-8 strings. The 1024-byte loader block includes argc and
-the executable path. A matching digest verifies transfer integrity only.
-Approve only builds you trust.
+The app reserves 1 MiB of free space and caps each upload at 128 MiB (16 MiB
+for staged `.dill` kernels). `SITE PUTZ <sha256> <bytes> [3dsx|dill]` starts a
+fresh level-1 zlib-compressed upload (`200 0` or `200 ready`), bounding
+compressed wire bytes slightly above `<bytes>` and rejecting `REST != 0`,
+inflate errors, decompression past `<bytes>`, truncated streams, and trailing
+bytes. Older servers that answer `502` fall back transparently to
+uncompressed resumable `SITE PUT <sha256> <bytes> [3dsx|dill]`. Uploads stream
+SHA-256 inline while writing `<sha256>.part` (or `<sha256>.dill.part`) with
+64 KiB buffered SD I/O. `SITE COMMIT` validates the streamed digest and payload
+header (`3DSX` layout or big-endian `0x90ABCDEF` kernel magic) before renaming
+into place. Clients issue `SITE RUN <sha256> [hex]` in the same authenticated
+session right after `SITE PUT[Z]`/`SITE COMMIT`; `SITE RUN` only ever executes
+`.3dsx` images, caches the just-verified app digest for immediate same-session
+launch (cleared on `DELE`, non-upload `STOR`, or another `.3dsx`
+`SITE PUT[Z]`), and performs a full SD SHA-256 check on cold launches.
+Arguments are hex-encoded NUL-terminated UTF-8 strings. The 1024-byte loader
+block includes argc and the executable path. A matching digest verifies
+transfer integrity only. Approve only builds you trust.
 
 The Linux loopback tests use the built probe as input, simulate SD space
 and record the loader block. They do not exercise console Wi-Fi, SD writes,
