@@ -8,19 +8,29 @@ import '../../sdk/sdk.dart';
 import 'pipeline.dart';
 
 /// The `artifact.json` record for [build].
-Map<String, Object?> artifactRecord(CtrBuild build) => {
-  'schema': 1,
-  'scope': 'compile-link-package-only',
-  'fixture': build.fixture,
-  'mode': build.mode.name,
-  'compatibility': build.compatibility,
-  'build_id': build.buildId,
-  'artifact_sha256': build.artifactSha256,
-  'payload_sha256': build.payloadSha256,
-  'elf_sha256': build.elfSha256,
-  'sdk_head': build.sdkHead,
-  'sdk_manifest_sha256': build.sdkManifestSha256,
-};
+Map<String, Object?> artifactRecord(CtrBuild build) {
+  if (build.launchArtifact is! EmbeddedAppArtifact || build.elfSha256 == null) {
+    throw ArgumentError.value(
+      build,
+      'build',
+      'Split JIT builds cannot be packaged as standalone SD-card .3dsx '
+          'artifacts.',
+    );
+  }
+  return {
+    'schema': 1,
+    'scope': 'compile-link-package-only',
+    'fixture': build.fixture,
+    'mode': build.mode.name,
+    'compatibility': build.compatibility,
+    'build_id': build.buildId,
+    'artifact_sha256': build.artifactSha256,
+    'payload_sha256': build.payloadSha256,
+    'elf_sha256': build.elfSha256,
+    'sdk_head': build.sdkHead,
+    'sdk_manifest_sha256': build.sdkManifestSha256,
+  };
+}
 
 /// Packages [build] for a manual SD-card run in [output]: `artifact.json`,
 /// `run.json`, and `SDROOT/` holding the app with the SDK's notices under

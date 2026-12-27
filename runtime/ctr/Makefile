@@ -10,7 +10,7 @@ TEST_TIMEOUT = timeout 20
 HOST_FLAGS = -std=c++20 -Wall -Wextra -Werror -pthread -Isource
 # Journal vectors shared with the host's verdict tests.
 VERDICT_VECTORS = ../../packages/dartbrew/test/data/verdict_vectors.json
-SOURCES = source/embedder.cc source/lifecycle.cc source/report.cc source/link.cc source/loader.cc source/keyboard.cc source/stdin_source.cc source/storage.cc
+SOURCES = source/embedder.cc source/kernel_loader.cc source/lifecycle.cc source/report.cc source/link.cc source/loader.cc source/keyboard.cc source/stdin_source.cc source/storage.cc
 # Host stand-ins for libctru that the SDK host tests compile SDK sources against.
 SDK_FIXTURES = ../../toolchain/test
 SDK_VM_FLAGS = -std=c++20 -D__3DS__ -DDEBUG
@@ -44,6 +44,8 @@ host-test: build-dir
 	$(TEST_TIMEOUT) "$(BUILD)/stdin_source_test"
 	$(CXX) $(HOST_FLAGS) -Itest/input_host test/input_test.cc -o "$(BUILD)/input_test"
 	$(TEST_TIMEOUT) "$(BUILD)/input_test"
+	$(CXX) $(HOST_FLAGS) test/kernel_loader_test.cc source/kernel_loader.cc -o "$(BUILD)/kernel_loader_test"
+	$(TEST_TIMEOUT) "$(BUILD)/kernel_loader_test"
 
 # Host tests of launcher and SDK sources that need the patched SDK checkout.
 sdk-host-test: check-sdk build-dir

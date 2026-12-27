@@ -35,3 +35,17 @@ abstract interface class ReturningTransport implements DeviceTransport {
   /// Waits for [device] to report that [runId] returned to the loader.
   Future<void> waitForReturn(InternetAddress device, String runId);
 }
+
+/// A [ReturningTransport] that can stage a shared split-JIT runner `.3dsx`
+/// and an unlinked `--no-link-platform` `.dill` kernel in one session.
+abstract interface class SplitKernelTransport implements ReturningTransport {
+  /// Uploads [runner] (`.3dsx`) and [kernel] (`.dill`) to [device] in one
+  /// authenticated session, then launches [runner] with [arguments].
+  Future<void> uploadSplitJit(
+    InternetAddress device, {
+    required File runner,
+    required File kernel,
+    List<String> arguments = const [],
+    void Function(int sent, int total)? onProgress,
+  });
+}

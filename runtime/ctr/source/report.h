@@ -68,7 +68,7 @@ class Report {
   ~Report();
   // A non-empty notice is emitted as the first output record after begin.
   bool Begin(const RunConfig& run, FILE* journal, const BuildIdentity& build,
-             const std::string& notice = {});
+             const std::string& notice = {}, bool external_kernel = false);
   // A print record. Partial stdout/stderr lines are emitted first, so the
   // records keep the program's order.
   void Output(const char* text);

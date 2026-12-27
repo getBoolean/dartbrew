@@ -677,6 +677,70 @@ void LinkHostAndReturnPlan() {
   assert(bad_id_plan.on_start && bad_id_plan.on_start->args.empty());
   assert(!bad_id_plan.on_complete);
 }
+
+void ExternalKernelBeginPolicy() {
+  const std::string runner_build_id(64, 'c');
+  const std::string app_build_id(64, 'd');
+  const ctr::BuildIdentity runner_build = {
+      "split_jit_runner", "jit", hash.c_str(), runner_build_id.c_str()};
+  const ctr::BuildIdentity aot_runner_build = {
+      "split_jit_runner", "aot", hash.c_str(), runner_build_id.c_str()};
+
+  ctr::RunConfig run;
+  assert(Read(Identity("2"), &run));
+  run.fixture = "snake-test_01";
+  run.build_id = app_build_id;
+
+  // Embedded builds strictly reject differing fixture or build_id.
+  FILE* journal = tmpfile();
+  ctr::Report strict;
+  assert(!strict.Begin(run, journal, runner_build));
+  assert(Contents(journal).empty());
+  fclose(journal);
+
+  // External-kernel JIT builds accept validated per-app fixture and build_id.
+  journal = tmpfile();
+  ctr::Report split;
+  assert(split.Begin(run, journal, runner_build, {}, /*external_kernel=*/true));
+  assert(split.End(passed, true) == ctr::Outcome::pass);
+  assert(Contents(journal).find("\"fixture\":\"snake-test_01\"") !=
+         std::string::npos);
+  fclose(journal);
+
+  // Invalid fixtures are rejected.
+  for (const std::string& bad_fixture :
+       {std::string(), std::string(65, 'a'), std::string("bad/fixture"),
+        std::string("bad fixture")}) {
+    ctr::RunConfig bad = run;
+    bad.fixture = bad_fixture;
+    journal = tmpfile();
+    ctr::Report r;
+    assert(!r.Begin(bad, journal, runner_build, {}, /*external_kernel=*/true));
+    fclose(journal);
+  }
+
+  // External-kernel relaxation never permits AOT mode or compatibility drift.
+  {
+    ctr::RunConfig aot_run = run;
+    aot_run.mode = "aot";
+    journal = tmpfile();
+    ctr::Report r;
+    assert(!r.Begin(aot_run, journal, runner_build, {},
+                    /*external_kernel=*/true));
+    assert(!r.Begin(aot_run, journal, aot_runner_build, {},
+                    /*external_kernel=*/true));
+    fclose(journal);
+  }
+  {
+    ctr::RunConfig bad_compat = run;
+    bad_compat.compatibility = std::string(64, 'e');
+    journal = tmpfile();
+    ctr::Report r;
+    assert(!r.Begin(bad_compat, journal, runner_build, {},
+                    /*external_kernel=*/true));
+    fclose(journal);
+  }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -701,4 +765,5 @@ int main(int argc, char** argv) {
   ArgvIdentity();
   ApplicationArgs();
   LinkHostAndReturnPlan();
+  ExternalKernelBeginPolicy();
 }

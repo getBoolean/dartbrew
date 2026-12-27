@@ -13,6 +13,7 @@ import '../../sdk/devkitpro.dart';
 import '../../sdk/sdk.dart';
 import 'build_options.dart';
 import 'hooks.dart';
+import 'jit_runner.dart';
 import 'link_template.dart';
 import 'native_build.dart';
 import 'native_config.dart';
@@ -56,6 +57,7 @@ List<String> kernelArguments(
   required File packageConfig,
   required String output,
   required String entry,
+  bool linkPlatform = true,
   Map<String, String> defines = const {},
   bool enableAsserts = false,
   List<String> experiments = const [],
@@ -64,6 +66,7 @@ List<String> kernelArguments(
   String? writeNativeSymbols,
 }) => [
   if (mode == BuildMode.aot) '--aot',
+  if (!linkPlatform) '--no-link-platform',
   if (enableAsserts) '--enable-asserts',
   if (experiments.isNotEmpty) '--enable-experiment=${experiments.join(',')}',
   if (verbosity != null) '--verbosity=$verbosity',
@@ -86,6 +89,7 @@ final class CtrBuildRequest {
   final Directory work;
   final File application;
   final bool offline;
+  final bool allowSplitJit;
   final BuildOptions buildOptions;
   final ProcessStarter start;
   final StringSink? warnings;
@@ -101,6 +105,7 @@ final class CtrBuildRequest {
     required this.work,
     required this.application,
     this.offline = false,
+    this.allowSplitJit = false,
     this.buildOptions = const BuildOptions(),
     this.start = startProcess,
     this.warnings,
@@ -109,11 +114,31 @@ final class CtrBuildRequest {
   });
 }
 
+/// The payload produced by [buildCtrApplication] for launch transports.
+sealed class CtrLaunchArtifact {
+  const CtrLaunchArtifact();
+}
+
+/// A standalone `.3dsx` executable containing the app (AOT or embedded JIT).
+final class EmbeddedAppArtifact extends CtrLaunchArtifact {
+  const EmbeddedAppArtifact();
+}
+
+/// A split JIT build pairing a cached `platform.dill` runner `.3dsx` with an
+/// unlinked `--no-link-platform` app `.dill` kernel.
+final class SplitJitArtifact extends CtrLaunchArtifact {
+  final File runner;
+  final File kernel;
+
+  const SplitJitArtifact({required this.runner, required this.kernel});
+}
+
 /// The result of [buildCtrApplication].
 final class CtrBuild implements BuildRecord {
-  /// The written `.3dsx` file and its bytes.
+  /// The written `.3dsx` (or `.dill` for split JIT) file and its bytes.
   final File application;
   final Uint8List artifact;
+  final CtrLaunchArtifact launchArtifact;
   @override
   final BuildMode mode;
   @override
@@ -125,7 +150,7 @@ final class CtrBuild implements BuildRecord {
   @override
   final String artifactSha256;
   final String payloadSha256;
-  final String elfSha256;
+  final String? elfSha256;
   final String sdkManifestSha256;
 
   /// The runtime's `sdk_head` value from the SDK manifest.
@@ -138,7 +163,7 @@ final class CtrBuild implements BuildRecord {
   /// Dynamic `.so` libraries produced by project declarations or build hooks.
   final List<StagedSharedLibrary> sharedLibraries;
 
-  const CtrBuild({
+  CtrBuild({
     required this.application,
     required this.artifact,
     required this.mode,
@@ -147,13 +172,30 @@ final class CtrBuild implements BuildRecord {
     required this.buildId,
     required this.artifactSha256,
     required this.payloadSha256,
-    required this.elfSha256,
+    this.elfSha256,
     required this.sdkManifestSha256,
     required this.sdkHead,
     this.romfsSha256,
     this.sharedLibraries = const [],
-  });
+    CtrLaunchArtifact? launchArtifact,
+  }) : launchArtifact = launchArtifact ?? const EmbeddedAppArtifact();
 }
+
+/// Returns ARM assembly embedding [kernelFileName] as `ctr_kernel` in `.rodata`.
+String kernelPayloadAssembly(String kernelFileName) =>
+    '.section .rodata\n.balign 16\n.global ctr_kernel\nctr_kernel:\n'
+    '.incbin ${jsonEncode(kernelFileName)}\n'
+    '.section .note.GNU-stack,"",%progbits\n';
+
+/// Returns the ARMv6K assembler arguments compiling [sourcePath] to [objectPath].
+List<String> ctrAssembleArguments(String sourcePath, String objectPath) => [
+  '-march=armv6k',
+  '-mfpu=vfp',
+  '-mfloat-abi=hard',
+  sourcePath,
+  '-o',
+  objectPath,
+];
 
 String programAssembly(
   String mode,
@@ -163,8 +205,23 @@ String programAssembly(
   int kernelSize, {
   bool hasRomfs = false,
   bool enableAsserts = false,
+  bool externalKernel = false,
   List<String> vmOptions = const [],
 }) {
+  if (externalKernel && mode != 'jit') {
+    throw ArgumentError.value(
+      externalKernel,
+      'externalKernel',
+      'External kernel requires JIT mode.',
+    );
+  }
+  if (externalKernel && hasRomfs) {
+    throw ArgumentError.value(
+      hasRomfs,
+      'hasRomfs',
+      'External kernel runners cannot embed RomFS.',
+    );
+  }
   for (final option in vmOptions) {
     if (!supportsCtrVmOption(option)) {
       throw ArgumentError.value(option, 'vmOptions');
@@ -173,7 +230,8 @@ String programAssembly(
   final payload = mode == 'aot'
       ? '_kDartSnapshotData, _kDartSnapshotText, 0, 0'
       : '0, 0, ctr_kernel, $kernelSize';
-  final flags = (hasRomfs ? 1 : 0) | (enableAsserts ? 2 : 0);
+  final flags =
+      (hasRomfs ? 1 : 0) | (enableAsserts ? 2 : 0) | (externalKernel ? 4 : 0);
   final values = {
     'ctr_fixture': fixture,
     'ctr_mode': mode,
@@ -240,6 +298,8 @@ Future<void> _compileKernel(
   required String output,
   required String entry,
   required BuildOptions options,
+  bool linkPlatform = true,
+  String stage = 'kernel',
   String? nativeAssets,
   String? writeNativeSymbols,
 }) => run(
@@ -250,6 +310,7 @@ Future<void> _compileKernel(
     packageConfig: packageConfig,
     output: output,
     entry: entry,
+    linkPlatform: linkPlatform,
     defines: options.defines,
     enableAsserts: options.enableAsserts,
     experiments: options.experiments,
@@ -257,7 +318,7 @@ Future<void> _compileKernel(
     nativeAssets: nativeAssets,
     writeNativeSymbols: writeNativeSymbols,
   ),
-  'kernel',
+  stage,
 );
 
 /// Builds a standalone CTR kernel for a JIT isolate. The parent application
@@ -383,17 +444,127 @@ Future<CtrBuild> buildCtrApplication(
       allSharedLibraries.isNotEmpty;
   final nativeSymbolsFile = File(p.join(work.path, 'native_symbols.json'));
 
+  const maxSplitKernelBytes = 16 * 1024 * 1024;
+  final canTrySplitJit =
+      request.allowSplitJit &&
+      !aot &&
+      declaredAssets == null &&
+      nativeConfig.isEmpty &&
+      hookResult.isEmpty &&
+      allSharedLibraries.isEmpty &&
+      debugInfo == null;
   final kernel = p.join(work.path, 'application.dill');
-  await _compileKernel(
-    run,
-    mode: mode,
-    packageConfig: packageConfig,
-    output: kernel,
-    entry: entry,
-    options: buildOptions,
-    nativeAssets: hookResult.nativeAssetsFile?.path,
-    writeNativeSymbols: nativeSymbolsFile.path,
-  );
+  final runtime = sdk.manifest.runtime;
+  final profile = switch (mode) {
+    BuildMode.aot => runtime.aot,
+    BuildMode.jit => runtime.jit,
+  };
+  final compatibility = profile.compatibility;
+  final sdkHash = sdk.manifestSha256;
+
+  if (canTrySplitJit) {
+    await _compileKernel(
+      run,
+      mode: mode,
+      packageConfig: packageConfig,
+      output: kernel,
+      entry: entry,
+      linkPlatform: false,
+      options: buildOptions,
+      writeNativeSymbols: nativeSymbolsFile.path,
+    );
+    final kernelSymbols = _readKernelNativeSymbols(nativeSymbolsFile);
+    final kernelSize = File(kernel).lengthSync();
+    final needsEmbedded =
+        kernelSymbols.any((s) => !ctrBaselineProcessSymbols.contains(s)) ||
+        kernelSize > maxSplitKernelBytes;
+    if (!needsEmbedded) {
+      final native =
+          await NativeBuild(
+            sdk: sdk,
+            devkitPro: devkitPro,
+            environment: request.environment,
+            start: request.start,
+          ).build(
+            mode: mode.name,
+            sdkManifestSha256: sdkHash,
+            processes: processes,
+          );
+      final splitRunner =
+          await SplitJitRunnerCache(
+            sdk: sdk,
+            devkitPro: devkitPro,
+            environment: request.environment,
+            start: request.start,
+          ).getOrBuild(
+            native: native,
+            enableAsserts: buildOptions.enableAsserts,
+            vmOptions: buildOptions.vmOptions,
+            processes: processes,
+          );
+      final splitKernelFile = File(
+        p.setExtension(request.application.path, '.dill'),
+      );
+      File(kernel).copySync(splitKernelFile.path);
+      final kernelBytes = splitKernelFile.readAsBytesSync();
+      final kernelSha256 = sha256.convert(kernelBytes).toString();
+      final buildId = sha256
+          .convert(
+            utf8.encode(
+              jsonEncode([
+                sdkHash,
+                mode.name,
+                fixture,
+                kernelSha256,
+                {'runner': splitRunner.sha256},
+                if (buildOptions.enableAsserts) 'asserts',
+                if (buildOptions.experiments.isNotEmpty)
+                  {'experiments': buildOptions.experiments},
+                if (buildOptions.vmOptions.isNotEmpty) buildOptions.vmOptions,
+              ]),
+            ),
+          )
+          .toString();
+      return CtrBuild(
+        application: splitKernelFile,
+        artifact: kernelBytes,
+        mode: mode,
+        fixture: fixture,
+        compatibility: compatibility,
+        buildId: buildId,
+        artifactSha256: kernelSha256,
+        payloadSha256: kernelSha256,
+        sdkManifestSha256: sdkHash,
+        sdkHead: runtime.sdkHead,
+        launchArtifact: SplitJitArtifact(
+          runner: splitRunner.runner,
+          kernel: splitKernelFile,
+        ),
+      );
+    }
+    if (nativeSymbolsFile.existsSync()) nativeSymbolsFile.deleteSync();
+    await _compileKernel(
+      run,
+      mode: mode,
+      packageConfig: packageConfig,
+      output: kernel,
+      entry: entry,
+      stage: 'kernel-linked',
+      options: buildOptions,
+      writeNativeSymbols: nativeSymbolsFile.path,
+    );
+  } else {
+    await _compileKernel(
+      run,
+      mode: mode,
+      packageConfig: packageConfig,
+      output: kernel,
+      entry: entry,
+      options: buildOptions,
+      nativeAssets: hookResult.nativeAssetsFile?.path,
+      writeNativeSymbols: nativeSymbolsFile.path,
+    );
+  }
   final assembly = File(p.join(work.path, 'payload.S'));
   if (aot) {
     debugInfo?.createSync(exclusive: true);
@@ -414,23 +585,13 @@ Future<CtrBuild> buildCtrApplication(
       kernel,
     ], 'snapshot');
   } else {
-    assembly.writeAsStringSync(
-      '.section .rodata\n.balign 16\n.global ctr_kernel\nctr_kernel:\n'
-      '.incbin "application.dill"\n.section .note.GNU-stack,"",%progbits\n',
-    );
+    assembly.writeAsStringSync(kernelPayloadAssembly('application.dill'));
   }
 
   final romfsTree = _mergeRomfs(declaredAssets, allSharedLibraries, debugInfo);
   final romfs = romfsTree == null ? null : encodeRomfs(romfsTree);
   final romfsHash = romfs == null ? null : sha256.convert(romfs).toString();
-  final runtime = sdk.manifest.runtime;
-  final profile = switch (mode) {
-    BuildMode.aot => runtime.aot,
-    BuildMode.jit => runtime.jit,
-  };
-  final compatibility = profile.compatibility;
   final payloadHash = await fileDigest(File(aot ? assembly.path : kernel));
-  final sdkHash = sdk.manifestSha256;
 
   final native = await NativeBuild(
     sdk: sdk,
@@ -531,14 +692,7 @@ Future<CtrBuild> buildCtrApplication(
   for (final source in [assembly, program]) {
     await run(
       'as',
-      [
-        '-march=armv6k',
-        '-mfpu=vfp',
-        '-mfloat-abi=hard',
-        source.path,
-        '-o',
-        p.setExtension(source.path, '.o'),
-      ],
+      ctrAssembleArguments(source.path, p.setExtension(source.path, '.o')),
       'assemble-${p.basenameWithoutExtension(source.path)}',
       executable: devkitPro.tool('as'),
       failureAdvice: advice,
