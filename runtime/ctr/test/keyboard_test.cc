@@ -24,6 +24,15 @@ int main() {
   ctr::Keyboard idle(Never);
   assert(!idle.Serve());
 
+  // Zero/negative lengths and null buffers return 0 immediately without
+  // blocking, touching the buffer, or opening the keyboard.
+  uint8_t sentinel = 0x5A;
+  assert(idle.Read(&sentinel, 0) == 0);
+  assert(idle.Read(&sentinel, -4) == 0);
+  assert(idle.Read(nullptr, 8) == 0);
+  assert(sentinel == 0x5A);
+  assert(!idle.Serve());
+
   // Each entry is one line; cancelling ends the input for good.
   ctr::Keyboard keyboard(Entries);
   std::string text;

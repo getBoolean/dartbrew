@@ -1089,11 +1089,17 @@ struct Session {
     }
     const bool fsResult = handleFsCommand(cmd, line, handled);
     if (handled) return fsResult;
-    if (cmd == "REST" && parseNumber(line, kMaxFtpOffset, offset)) {
-      if (!upload.digest.empty() && upload.compressed && offset != 0) {
+    if (cmd == "REST") {
+      uint64_t nextOffset = 0;
+      if (!parseNumber(line, kMaxFtpOffset, nextOffset)) {
+        offset = 0;
+        return reply("501 Invalid offset");
+      }
+      if (!upload.digest.empty() && upload.compressed && nextOffset != 0) {
         offset = 0;
         return reply("501 Resume unsupported for compressed upload");
       }
+      offset = nextOffset;
       return reply("350 Offset set");
     }
     if (cmd == "PASV") {

@@ -944,7 +944,7 @@ class LinkTest(unittest.TestCase):
     def test_large_rest_and_putz_limits(self):
         with client.connect(HOST, CODE) as ftp:
             self.assertEqual(ftp.sendcmd("REST 200000000"), "350 Offset set")
-            with self.assertRaisesRegex(ftplib.error_perm, "502"):
+            with self.assertRaisesRegex(ftplib.error_perm, "501"):
                 ftp.sendcmd("REST 2147483648")
             with self.assertRaisesRegex(ftplib.error_perm, "501"):
                 ftp.sendcmd(f"SITE PUTZ {self.hash} {128 * 1024 * 1024 + 1}")
@@ -953,6 +953,20 @@ class LinkTest(unittest.TestCase):
             self.assertEqual(ftp.sendcmd(f"SITE PUTZ {self.hash} {len(self.app)}"), "200 0")
             with self.assertRaisesRegex(ftplib.error_perm, "501"):
                 ftp.sendcmd("REST 1")
+
+    def test_invalid_rest_resets_offset(self):
+        for bad_rest in ("REST 2147483648", "REST abc"):
+            with self.subTest(bad_rest=bad_rest):
+                with client.connect(HOST, CODE) as ftp:
+                    ftp.storbinary("STOR /rest_reset.bin", io.BytesIO(b"0123456789"))
+                    self.assertEqual(ftp.sendcmd("REST 6"), "350 Offset set")
+                    with self.assertRaisesRegex(ftplib.error_perm, "501"):
+                        ftp.sendcmd(bad_rest)
+                    ftp.storbinary("STOR /rest_reset.bin", io.BytesIO(b"NEW"))
+                    out = io.BytesIO()
+                    ftp.retrbinary("RETR /rest_reset.bin", out.write)
+                    self.assertEqual(out.getvalue(), b"NEW")
+                    ftp.delete("/rest_reset.bin")
 
     def test_path_validation_and_traversal_rejected(self):
         with client.connect(HOST, CODE) as ftp:

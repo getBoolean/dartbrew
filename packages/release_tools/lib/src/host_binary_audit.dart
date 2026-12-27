@@ -1,10 +1,15 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
 
 import 'host.dart';
+
+const _maxPeSections = 256;
+const _maxPeImportDescriptors = 4096;
+const _maxPeDllNameBytes = 256;
 
 const _windowsSystem = {
   'kernel32.dll',
@@ -45,33 +50,75 @@ const _linuxSystem = {
 
 /// The normal and delay-loaded DLL names imported by a Windows x64 PE image.
 Set<String> peImports(Uint8List bytes) {
+  if (bytes.length < 0x40) {
+    throw const FormatException('Truncated PE image');
+  }
   final data = ByteData.sublistView(bytes);
-  int u16(int at) => data.getUint16(at, Endian.little);
-  int u32(int at) => data.getUint32(at, Endian.little);
-  final pe = u32(0x3c);
-  final optional = pe + 24;
-  if (u16(0) != 0x5a4d ||
-      u32(pe) != 0x4550 ||
-      u16(pe + 4) != 0x8664 ||
-      u16(optional) != 0x20b) {
+  int u16(int at) {
+    if (at < 0 || bytes.length - at < 2) {
+      throw const FormatException('Truncated PE image');
+    }
+    return data.getUint16(at, Endian.little);
+  }
+
+  int u32(int at) {
+    if (at < 0 || bytes.length - at < 4) {
+      throw const FormatException('Truncated PE image');
+    }
+    return data.getUint32(at, Endian.little);
+  }
+
+  if (u16(0) != 0x5a4d) {
     throw const FormatException('Expected an x64 PE32+ image');
   }
-  final sectionTable = optional + u16(pe + 20);
-  int offset(int rva) {
-    for (var section = 0; section < u16(pe + 6); section++) {
+  final pe = u32(0x3c);
+  if (pe < 0x40 || bytes.length - pe < 24) {
+    throw const FormatException('Truncated PE image');
+  }
+  final optional = pe + 24;
+  if (u32(pe) != 0x4550 || u16(pe + 4) != 0x8664 || u16(optional) != 0x20b) {
+    throw const FormatException('Expected an x64 PE32+ image');
+  }
+  final sectionCount = u16(pe + 6);
+  if (sectionCount > _maxPeSections) {
+    throw const FormatException('PE section count exceeds limit');
+  }
+  final optionalSize = u16(pe + 20);
+  if (optionalSize < 112 || bytes.length - optional < optionalSize) {
+    throw const FormatException('Truncated PE optional header');
+  }
+  final sectionTable = optional + optionalSize;
+  if (sectionCount > (bytes.length - sectionTable) ~/ 40) {
+    throw const FormatException('Truncated PE section table');
+  }
+  final directoryCount = u32(optional + 108);
+  ({int offset, int limit}) offset(int rva, int length) {
+    if (rva < 0 || length < 0) {
+      throw FormatException('Unmapped PE address $rva');
+    }
+    for (var section = 0; section < sectionCount; section++) {
       final at = sectionTable + 40 * section;
-      final delta = rva - u32(at + 12);
-      if (delta >= 0 && delta < u32(at + 16)) {
-        final address = u32(at + 20) + delta;
-        if (address < bytes.length) return address;
+      final virtualAddress = u32(at + 12);
+      final rawSize = u32(at + 16);
+      final rawOffset = u32(at + 20);
+      final delta = rva - virtualAddress;
+      if (delta >= 0 && delta < rawSize && rawSize - delta >= length) {
+        if (rawOffset <= bytes.length &&
+            bytes.length - rawOffset >= delta + length) {
+          final limit = rawSize > bytes.length - rawOffset
+              ? bytes.length
+              : rawOffset + rawSize;
+          return (offset: rawOffset + delta, limit: limit);
+        }
       }
     }
     throw FormatException('Unmapped PE address $rva');
   }
 
   final imports = <String>{};
+  var descriptorCount = 0;
   for (final (index, stride, nameOffset) in [(1, 20, 12), (13, 32, 4)]) {
-    if (index >= u32(optional + 108)) continue;
+    if (index >= directoryCount) continue;
     final entry = optional + 112 + 8 * index;
     if (entry + 8 > sectionTable) {
       throw const FormatException('Truncated PE directory');
@@ -81,18 +128,40 @@ Set<String> peImports(Uint8List bytes) {
     if (start == 0) continue;
     var terminated = false;
     for (var consumed = 0; consumed + stride <= size; consumed += stride) {
-      final at = offset(start + consumed);
-      if (bytes.sublist(at, at + stride).every((b) => b == 0)) {
+      if (++descriptorCount > _maxPeImportDescriptors) {
+        throw const FormatException('PE import table exceeds limit');
+      }
+      final at = offset(start + consumed, stride).offset;
+      var isTerminator = true;
+      for (var i = 0; i < stride; i++) {
+        if (bytes[at + i] != 0) {
+          isTerminator = false;
+          break;
+        }
+      }
+      if (isTerminator) {
         terminated = true;
         break;
       }
       if (index == 13 && u32(at) != 1) {
         throw const FormatException('Unsupported VA-based PE delay import');
       }
-      final name = offset(u32(at + nameOffset));
-      final end = bytes.indexOf(0, name);
-      if (end < name) throw const FormatException('Unterminated PE DLL name');
-      final dll = ascii.decode(bytes.sublist(name, end)).toLowerCase();
+      final nameLoc = offset(u32(at + nameOffset), 1);
+      final searchEnd = math.min(
+        nameLoc.limit,
+        nameLoc.offset + _maxPeDllNameBytes + 1,
+      );
+      var end = -1;
+      for (var i = nameLoc.offset; i < searchEnd; i++) {
+        if (bytes[i] == 0) {
+          end = i;
+          break;
+        }
+      }
+      if (end < 0) throw const FormatException('Unterminated PE DLL name');
+      final dll = ascii
+          .decode(bytes.sublist(nameLoc.offset, end))
+          .toLowerCase();
       if (!RegExp(r'^[\w.+-]+\.dll$').hasMatch(dll)) {
         throw FormatException('Invalid imported DLL name $dll');
       }
@@ -193,6 +262,7 @@ Future<Map<String, Object>> auditHostBinaries(
   Host host,
   Iterable<File> executables,
 ) async {
+  final sdkRoot = await sdk.resolveSymbolicLinks();
   final result = <String, Object>{};
   final pending = executables.toList();
   while (pending.isNotEmpty) {
@@ -201,6 +271,11 @@ Future<Map<String, Object>> auditHostBinaries(
       p.split(p.relative(file.path, from: sdk.path)),
     );
     if (result.containsKey(name)) continue;
+    if (await FileSystemEntity.type(file.path, followLinks: false) !=
+            FileSystemEntityType.file ||
+        !p.isWithin(sdkRoot, await file.resolveSymbolicLinks())) {
+      throw FormatException('$name is not a regular file inside the SDK');
+    }
     if (host.os == HostOs.windows) {
       final deps = peImports(await file.readAsBytes());
       for (final dep in deps) {
@@ -210,7 +285,8 @@ Future<Map<String, Object>> auditHostBinaries(
           continue;
         }
         final companion = File(p.join(file.parent.path, dep));
-        if (!await companion.exists()) {
+        if (await FileSystemEntity.type(companion.path, followLinks: false) !=
+            FileSystemEntityType.file) {
           throw FormatException('$name requires unbundled dependency $dep');
         }
         pending.add(companion);
@@ -224,6 +300,11 @@ Future<Map<String, Object>> auditHostBinaries(
       header = await input.read(20);
     } finally {
       await input.close();
+    }
+    if (header.length < 20) {
+      throw FormatException(
+        '$name does not contain a native ${host.id} binary',
+      );
     }
     final data = ByteData.sublistView(header);
     final isLinux = host.os == HostOs.linux;

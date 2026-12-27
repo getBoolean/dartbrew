@@ -561,4 +561,518 @@ void main() {
       );
     }
   });
+
+  group('late post-testDone and unassociated error handling', () {
+    List<String> lateErrorStream({
+      required bool skipped,
+      required bool hidden,
+      required String result,
+      bool priorError = false,
+      bool secondLateError = false,
+    }) => [
+      'DARTBREW_TEST ${jsonEncode({
+        'type': 'suite',
+        'time': 0,
+        'suite': {'id': 0, 'platform': 'vm', 'path': 'test/a_test.dart'},
+      })}',
+      'DARTBREW_TEST ${jsonEncode({
+        'type': 'testStart',
+        'time': 1,
+        'test': {
+          'id': 1,
+          'name': hidden ? '(tearDownAll)' : 'case',
+          'suiteID': 0,
+          'groupIDs': <int>[],
+          'metadata': {'skip': skipped, 'skipReason': null},
+          'line': null,
+          'column': null,
+          'url': null,
+        },
+      })}',
+      if (priorError)
+        'DARTBREW_TEST ${jsonEncode({'type': 'error', 'testID': 1, 'error': 'initial failure', 'stackTrace': '', 'isFailure': false})}',
+      'DARTBREW_TEST ${jsonEncode({'type': 'testDone', 'testID': 1, 'result': result, 'skipped': skipped, 'hidden': hidden})}',
+      'DARTBREW_TEST ${jsonEncode({'type': 'error', 'testID': 1, 'error': 'late async error', 'stackTrace': '', 'isFailure': false})}',
+      if (secondLateError)
+        'DARTBREW_TEST ${jsonEncode({'type': 'error', 'testID': 1, 'error': 'second late async error', 'stackTrace': '', 'isFailure': false})}',
+      'DARTBREW_TEST ${jsonEncode({'type': 'done', 'success': true})}',
+    ];
+
+    test('passing test receiving late errors fails once across Compact, '
+        'Expanded, FailuresOnly, and Json renderers', () {
+      final lines = lateErrorStream(
+        skipped: false,
+        hidden: false,
+        result: 'success',
+        secondLateError: true,
+      );
+
+      for (final (name, makeRenderer) in [
+        ('CompactRenderer', (StringBuffer o) => CompactRenderer(o)),
+        ('ExpandedRenderer', (StringBuffer o) => ExpandedRenderer(o)),
+        ('FailuresOnlyRenderer', (StringBuffer o) => FailuresOnlyRenderer(o)),
+      ]) {
+        final out = StringBuffer();
+        final session = TestSession(
+          makeRenderer(out),
+          elapsed: () => Duration.zero,
+        )..begin(1);
+        for (final line in lines) {
+          session.addOutput(line);
+        }
+        final code = session.finish();
+        expect(code, 1, reason: name);
+        expect(session.passed, 0, reason: name);
+        expect(session.failed, 1, reason: name);
+        expect('$out', contains('test/a_test.dart: case [E]'), reason: name);
+        expect('$out', contains('late async error'), reason: name);
+        expect('$out', contains('second late async error'), reason: name);
+        expect(
+          '$out',
+          endsWith('00:00 +0 -1: Some tests failed.\n'),
+          reason: name,
+        );
+      }
+
+      final jsonOut = StringBuffer();
+      final jsonSession = TestSession(
+        JsonRenderer(jsonOut, StringBuffer(), pid: 42),
+        elapsed: () => Duration.zero,
+      )..begin(1);
+      for (final line in lines) {
+        jsonSession.addOutput(line);
+      }
+      final jsonCode = jsonSession.finish();
+      expect(jsonCode, 1);
+      expect(jsonSession.passed, 0);
+      expect(jsonSession.failed, 1);
+      final events = [
+        for (final line in const LineSplitter().convert('$jsonOut'))
+          jsonDecode(line) as Map<String, Object?>,
+      ];
+      events.forEach(_expectProtocolEvent);
+      expect(events.last, {'type': 'done', 'success': false, 'time': 0});
+    });
+
+    test(
+      'skipped test receiving a late error decrements skipped and fails',
+      () {
+        final out = StringBuffer();
+        final session = TestSession(
+          CompactRenderer(out),
+          elapsed: () => Duration.zero,
+        )..begin(1);
+        for (final line in lateErrorStream(
+          skipped: true,
+          hidden: false,
+          result: 'success',
+        )) {
+          session.addOutput(line);
+        }
+        expect(session.finish(), 1);
+        expect(session.skipped, 0);
+        expect(session.passed, 0);
+        expect(session.failed, 1);
+        expect('$out', endsWith('00:00 +0 -1: Some tests failed.\n'));
+      },
+    );
+
+    test(
+      'hidden setUpAll/tearDownAll test receiving a late error fails without '
+      'decrementing passed',
+      () {
+        final out = StringBuffer();
+        final session = TestSession(
+          CompactRenderer(out),
+          elapsed: () => Duration.zero,
+        )..begin(1);
+        for (final line in lateErrorStream(
+          skipped: false,
+          hidden: true,
+          result: 'success',
+        )) {
+          session.addOutput(line);
+        }
+        expect(session.finish(), 1);
+        expect(session.passed, 0);
+        expect(session.failed, 1);
+        expect('$out', contains('(tearDownAll) [E]'));
+        expect('$out', endsWith('00:00 +0 -1: Some tests failed.\n'));
+      },
+    );
+
+    test('already-failed test receiving a late error keeps failed at 1', () {
+      final out = StringBuffer();
+      final session = TestSession(
+        CompactRenderer(out),
+        elapsed: () => Duration.zero,
+      )..begin(1);
+      for (final line in lateErrorStream(
+        skipped: false,
+        hidden: false,
+        result: 'error',
+        priorError: true,
+      )) {
+        session.addOutput(line);
+      }
+      expect(session.finish(), 1);
+      expect(session.passed, 0);
+      expect(session.failed, 1);
+      expect('$out', contains('initial failure'));
+      expect('$out', contains('late async error'));
+      expect('$out', endsWith('00:00 +0 -1: Some tests failed.\n'));
+    });
+
+    test('error with unknown testID exits 1 and prints [E] across line '
+        'renderers and JSON success: false', () {
+      final lines = [
+        'DARTBREW_TEST ${jsonEncode({'type': 'error', 'testID': 99, 'error': 'orphan async error', 'stackTrace': 'line 1', 'isFailure': false})}',
+        'DARTBREW_TEST ${jsonEncode({'type': 'done', 'success': true})}',
+      ];
+
+      for (final (name, makeRenderer) in [
+        ('CompactRenderer', (StringBuffer o) => CompactRenderer(o)),
+        ('ExpandedRenderer', (StringBuffer o) => ExpandedRenderer(o)),
+        ('FailuresOnlyRenderer', (StringBuffer o) => FailuresOnlyRenderer(o)),
+      ]) {
+        final out = StringBuffer();
+        final session = TestSession(
+          makeRenderer(out),
+          elapsed: () => Duration.zero,
+        )..begin(1);
+        for (final line in lines) {
+          session.addOutput(line);
+        }
+        expect(session.finish(), 1, reason: name);
+        expect('$out', contains('Unknown test (ID 99) [E]'), reason: name);
+        expect('$out', contains('orphan async error'), reason: name);
+        expect('$out', contains('  line 1'), reason: name);
+      }
+
+      final r = _render(lines, json: true);
+      expect(r.code, 1);
+      final events = [
+        for (final line in const LineSplitter().convert(r.out))
+          jsonDecode(line) as Map<String, Object?>,
+      ];
+      events.forEach(_expectProtocolEvent);
+      expect(events.last, {'type': 'done', 'success': false, 'time': 0});
+    });
+
+    test('pre-testDone error followed by testDone(result: success) fails '
+        'across Compact, FailuresOnly, and Json renderers', () {
+      final lines = [
+        'DARTBREW_TEST ${jsonEncode({
+          'type': 'suite',
+          'time': 0,
+          'suite': {'id': 0, 'platform': 'vm', 'path': 'test/a_test.dart'},
+        })}',
+        'DARTBREW_TEST ${jsonEncode({
+          'type': 'testStart',
+          'time': 1,
+          'test': {
+            'id': 1,
+            'name': 'case',
+            'suiteID': 0,
+            'groupIDs': <int>[],
+            'metadata': {'skip': false, 'skipReason': null},
+            'line': null,
+            'column': null,
+            'url': null,
+          },
+        })}',
+        'DARTBREW_TEST ${jsonEncode({'type': 'error', 'testID': 1, 'error': 'pre-done error', 'stackTrace': '', 'isFailure': false})}',
+        'DARTBREW_TEST ${jsonEncode({'type': 'testDone', 'testID': 1, 'result': 'success', 'skipped': false, 'hidden': false})}',
+        'DARTBREW_TEST ${jsonEncode({'type': 'done', 'success': true})}',
+      ];
+
+      for (final (name, makeRenderer) in [
+        ('CompactRenderer', (StringBuffer o) => CompactRenderer(o)),
+        ('FailuresOnlyRenderer', (StringBuffer o) => FailuresOnlyRenderer(o)),
+      ]) {
+        final out = StringBuffer();
+        final session = TestSession(
+          makeRenderer(out),
+          elapsed: () => Duration.zero,
+        )..begin(1);
+        for (final line in lines) {
+          session.addOutput(line);
+        }
+        expect(session.finish(), 1, reason: name);
+        expect(session.passed, 0, reason: name);
+        expect(session.failed, 1, reason: name);
+        expect('$out', contains('test/a_test.dart: case [E]'), reason: name);
+        expect('$out', contains('pre-done error'), reason: name);
+        expect(
+          '$out',
+          endsWith('00:00 +0 -1: Some tests failed.\n'),
+          reason: name,
+        );
+      }
+
+      final jsonOut = StringBuffer();
+      final jsonSession = TestSession(
+        JsonRenderer(jsonOut, StringBuffer(), pid: 42),
+        elapsed: () => Duration.zero,
+      )..begin(1);
+      for (final line in lines) {
+        jsonSession.addOutput(line);
+      }
+      expect(jsonSession.finish(), 1);
+      expect(jsonSession.passed, 0);
+      expect(jsonSession.failed, 1);
+      final events = [
+        for (final line in const LineSplitter().convert('$jsonOut'))
+          jsonDecode(line) as Map<String, Object?>,
+      ];
+      events.forEach(_expectProtocolEvent);
+      expect(
+        events.singleWhere((e) => e['type'] == 'testDone')['result'],
+        'error',
+      );
+      expect(events.last, {'type': 'done', 'success': false, 'time': 0});
+    });
+
+    test('duplicate testStart reusing an active ID preserves pending errors '
+        'and forces exit 1', () {
+      String testStartEvent(int id, String name) =>
+          'DARTBREW_TEST ${jsonEncode({
+            'type': 'testStart',
+            'time': 1,
+            'test': {
+              'id': id,
+              'name': name,
+              'suiteID': 0,
+              'groupIDs': <int>[],
+              'metadata': {'skip': false, 'skipReason': null},
+              'line': null,
+              'column': null,
+              'url': null,
+            },
+          })}';
+
+      final withPendingError = [
+        'DARTBREW_TEST ${jsonEncode({
+          'type': 'suite',
+          'time': 0,
+          'suite': {'id': 0, 'platform': 'vm', 'path': 'test/a_test.dart'},
+        })}',
+        testStartEvent(1, 'original'),
+        'DARTBREW_TEST ${jsonEncode({'type': 'error', 'testID': 1, 'error': 'kept error', 'stackTrace': '', 'isFailure': false})}',
+        testStartEvent(1, 'replacement'),
+        'DARTBREW_TEST ${jsonEncode({'type': 'testDone', 'testID': 1, 'result': 'success', 'skipped': false, 'hidden': false})}',
+        'DARTBREW_TEST ${jsonEncode({'type': 'done', 'success': true})}',
+      ];
+
+      final out = StringBuffer();
+      final session = TestSession(
+        CompactRenderer(out),
+        elapsed: () => Duration.zero,
+      )..begin(1);
+      for (final line in withPendingError) {
+        session.addOutput(line);
+      }
+      expect(session.finish(), 1);
+      expect(session.passed, 0);
+      expect(session.failed, 1);
+      expect('$out', contains('test/a_test.dart: original [E]'));
+      expect('$out', isNot(contains('replacement')));
+      expect('$out', contains('kept error'));
+
+      final unfinishedLines = [
+        'DARTBREW_TEST ${jsonEncode({
+          'type': 'suite',
+          'time': 0,
+          'suite': {'id': 0, 'platform': 'vm', 'path': 'test/a_test.dart'},
+        })}',
+        testStartEvent(1, 'original'),
+        testStartEvent(1, 'replacement'),
+        'DARTBREW_TEST ${jsonEncode({'type': 'testDone', 'testID': 1, 'result': 'success', 'skipped': false, 'hidden': false})}',
+        'DARTBREW_TEST ${jsonEncode({'type': 'done', 'success': true})}',
+      ];
+
+      final unfinishedOut = StringBuffer();
+      final unfinishedSession = TestSession(
+        JsonRenderer(unfinishedOut, StringBuffer(), pid: 42),
+        elapsed: () => Duration.zero,
+      )..begin(1);
+      for (final line in unfinishedLines) {
+        unfinishedSession.addOutput(line);
+      }
+      expect(unfinishedSession.finish(), 1);
+      final events = [
+        for (final line in const LineSplitter().convert('$unfinishedOut'))
+          jsonDecode(line) as Map<String, Object?>,
+      ];
+      events.forEach(_expectProtocolEvent);
+      expect(events.where((e) => e['type'] == 'testStart'), hasLength(1));
+      expect(events.last, {'type': 'done', 'success': false, 'time': 0});
+    });
+
+    test('premature done fails unfinished tests and flushes pending errors', () {
+      final lines = [
+        'DARTBREW_TEST ${jsonEncode({
+          'type': 'suite',
+          'time': 0,
+          'suite': {'id': 0, 'platform': 'vm', 'path': 'test/a_test.dart'},
+        })}',
+        'DARTBREW_TEST ${jsonEncode({
+          'type': 'testStart',
+          'time': 1,
+          'test': {
+            'id': 1,
+            'name': 'pass',
+            'suiteID': 0,
+            'groupIDs': <int>[],
+            'metadata': {'skip': false, 'skipReason': null},
+            'line': null,
+            'column': null,
+            'url': null,
+          },
+        })}',
+        'DARTBREW_TEST ${jsonEncode({'type': 'testDone', 'testID': 1, 'result': 'success', 'skipped': false, 'hidden': false})}',
+        'DARTBREW_TEST ${jsonEncode({
+          'type': 'testStart',
+          'time': 2,
+          'test': {
+            'id': 2,
+            'name': 'aborted',
+            'suiteID': 0,
+            'groupIDs': <int>[],
+            'metadata': {'skip': false, 'skipReason': null},
+            'line': null,
+            'column': null,
+            'url': null,
+          },
+        })}',
+        'DARTBREW_TEST ${jsonEncode({'type': 'error', 'testID': 2, 'error': 'buffered failure', 'stackTrace': '', 'isFailure': false})}',
+        'DARTBREW_TEST ${jsonEncode({'type': 'done', 'success': true})}',
+      ];
+
+      final out = StringBuffer();
+      final session = TestSession(
+        CompactRenderer(out),
+        elapsed: () => Duration.zero,
+      )..begin(1);
+      for (final line in lines) {
+        session.addOutput(line);
+      }
+      expect(session.finish(), 1);
+      expect(session.passed, 1);
+      expect(session.failed, 1);
+      expect('$out', contains('test/a_test.dart: aborted [E]'));
+      expect('$out', contains('buffered failure'));
+
+      final jsonOut = StringBuffer();
+      final jsonSession = TestSession(
+        JsonRenderer(jsonOut, StringBuffer(), pid: 42),
+        elapsed: () => Duration.zero,
+      )..begin(1);
+      for (final line in lines) {
+        jsonSession.addOutput(line);
+      }
+      expect(jsonSession.finish(), 1);
+      final events = [
+        for (final line in const LineSplitter().convert('$jsonOut'))
+          jsonDecode(line) as Map<String, Object?>,
+      ];
+      events.forEach(_expectProtocolEvent);
+      expect(events.last, {'type': 'done', 'success': false, 'time': 0});
+    });
+
+    test('done with success false fails even after passing tests', () {
+      final r = _render([
+        'DARTBREW_TEST ${jsonEncode({
+          'type': 'suite',
+          'time': 0,
+          'suite': {'id': 0, 'platform': 'vm', 'path': 'test/a_test.dart'},
+        })}',
+        'DARTBREW_TEST ${jsonEncode({
+          'type': 'testStart',
+          'time': 1,
+          'test': {
+            'id': 1,
+            'name': 'pass',
+            'suiteID': 0,
+            'groupIDs': <int>[],
+            'metadata': {'skip': false, 'skipReason': null},
+            'line': null,
+            'column': null,
+            'url': null,
+          },
+        })}',
+        'DARTBREW_TEST ${jsonEncode({'type': 'testDone', 'testID': 1, 'result': 'success', 'skipped': false, 'hidden': false})}',
+        'DARTBREW_TEST ${jsonEncode({'type': 'done', 'success': false})}',
+      ], json: true);
+      expect(r.code, 1);
+      final events = [
+        for (final line in const LineSplitter().convert(r.out))
+          jsonDecode(line) as Map<String, Object?>,
+      ];
+      expect(events.last, {'type': 'done', 'success': false, 'time': 0});
+    });
+
+    test('duplicate testStart on completed ID and orphan/duplicate failing '
+        'testDone exit 1 without emitting duplicate testDone events', () {
+      String testStartEvent(int id, String name) =>
+          'DARTBREW_TEST ${jsonEncode({
+            'type': 'testStart',
+            'time': 1,
+            'test': {
+              'id': id,
+              'name': name,
+              'suiteID': 0,
+              'groupIDs': <int>[],
+              'metadata': {'skip': false, 'skipReason': null},
+              'line': null,
+              'column': null,
+              'url': null,
+            },
+          })}';
+      final suite =
+          'DARTBREW_TEST ${jsonEncode({
+            'type': 'suite',
+            'time': 0,
+            'suite': {'id': 0, 'platform': 'vm', 'path': 'test/a_test.dart'},
+          })}';
+
+      final dupCompleted = _render([
+        suite,
+        testStartEvent(1, 'done-test'),
+        'DARTBREW_TEST ${jsonEncode({'type': 'testDone', 'testID': 1, 'result': 'success', 'skipped': false, 'hidden': false})}',
+        testStartEvent(1, 'reused-test'),
+        'DARTBREW_TEST ${jsonEncode({'type': 'done', 'success': true})}',
+      ], json: true);
+      expect(dupCompleted.code, 1);
+      final dupCompletedEvents = [
+        for (final line in const LineSplitter().convert(dupCompleted.out))
+          jsonDecode(line) as Map<String, Object?>,
+      ];
+      expect(
+        dupCompletedEvents.where((e) => e['type'] == 'testStart'),
+        hasLength(1),
+      );
+      expect(dupCompletedEvents.last, {
+        'type': 'done',
+        'success': false,
+        'time': 0,
+      });
+
+      final orphanAndDupDone = _render([
+        suite,
+        testStartEvent(1, 'ok'),
+        'DARTBREW_TEST ${jsonEncode({'type': 'testDone', 'testID': 1, 'result': 'success', 'skipped': false, 'hidden': false})}',
+        'DARTBREW_TEST ${jsonEncode({'type': 'testDone', 'testID': 1, 'result': 'error', 'skipped': false, 'hidden': false})}',
+        'DARTBREW_TEST ${jsonEncode({'type': 'testDone', 'testID': 99, 'result': 'failure', 'skipped': false, 'hidden': false})}',
+        'DARTBREW_TEST ${jsonEncode({'type': 'done', 'success': true})}',
+      ], json: true);
+      expect(orphanAndDupDone.code, 1);
+      final orphanEvents = [
+        for (final line in const LineSplitter().convert(orphanAndDupDone.out))
+          jsonDecode(line) as Map<String, Object?>,
+      ];
+      expect(orphanEvents.where((e) => e['type'] == 'testDone'), hasLength(1));
+      expect(orphanEvents.last, {'type': 'done', 'success': false, 'time': 0});
+    });
+  });
 }

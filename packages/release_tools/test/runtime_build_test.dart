@@ -10,6 +10,27 @@ import 'support/test_folder.dart';
 
 void main() {
   test(
+    'platformCompileArguments uses portable org-dartlang-sdk single-root URIs',
+    () {
+      final sourcePath = p.join('builder', 'dart-sdk');
+      final platformPath = p.join('work', 'platform.dill');
+      final outlinePath = p.join('work', 'outline.dill');
+      final args = platformCompileArguments(
+        sourcePath: sourcePath,
+        platformPath: platformPath,
+        outlinePath: outlinePath,
+      );
+      expect(args, contains('--single-root-scheme=org-dartlang-sdk'));
+      expect(args, contains('--single-root-base=$sourcePath'));
+      expect(
+        args,
+        contains('org-dartlang-sdk:///sdk/lib/_internal/ctr/platform.json'),
+      );
+      expect(args, isNot(anyElement(startsWith('--sdk='))));
+      expect(args.sublist(args.length - 2), [platformPath, outlinePath]);
+    },
+  );
+  test(
     'refuses an existing destination before querying producer inputs',
     () async {
       final existing = testFolder('existing-runtime-');

@@ -11,6 +11,29 @@ import 'precompiler.dart';
 import 'sdk_build.dart';
 import 'sqlite_source.dart';
 
+/// Arguments passed to `compile_platform.dart` so `platform.dill` records
+/// portable `org-dartlang-sdk://` URIs instead of builder-host paths.
+List<String> platformCompileArguments({
+  required String sourcePath,
+  required String platformPath,
+  required String outlinePath,
+}) => [
+  p.join(sourcePath, 'pkg/front_end/tool/compile_platform.dart'),
+  '--target=vm',
+  '-Ddart.vm.product=false',
+  '-Ddart.isVM=true',
+  '--single-root-scheme=org-dartlang-sdk',
+  '--single-root-base=$sourcePath',
+  'dart:core,dart:io,dart:_ctr',
+  'org-dartlang-sdk:///sdk/lib/_internal/ctr/platform.json',
+  p.join(
+    sourcePath,
+    'tools/sdks/dart-sdk/lib/_internal/vm_platform_strong.dill',
+  ),
+  platformPath,
+  outlinePath,
+];
+
 /// Collects the source and header closure from both configured target graphs.
 /// The returned document is the runtime record; probe data is producer-only.
 Future<Map<String, Object?>> buildRuntime({
@@ -297,21 +320,15 @@ final class _RuntimeBuilder {
         '--packages=${p.join(sourcePath, '.dart_tool/package_config.json')}';
     // The front end writes a host-specific dependency sidecar beside its output.
     final platform = File(p.join(work.path, 'platform.dill'));
-    await run.call(dart, [
-      p.join(sourcePath, 'pkg/front_end/tool/compile_platform.dart'),
-      '--target=vm',
-      '--sdk=${p.join(sourcePath, 'sdk')}',
-      '-Ddart.vm.product=false',
-      '-Ddart.isVM=true',
-      'dart:core,dart:io,dart:_ctr',
-      p.join(sourcePath, 'sdk/lib/_internal/ctr/platform.json'),
-      p.join(
-        sourcePath,
-        'tools/sdks/dart-sdk/lib/_internal/vm_platform_strong.dill',
+    await run.call(
+      dart,
+      platformCompileArguments(
+        sourcePath: sourcePath,
+        platformPath: platform.path,
+        outlinePath: p.join(work.path, 'outline.dill'),
       ),
-      platform.path,
-      p.join(work.path, 'outline.dill'),
-    ], 'platform');
+      'platform',
+    );
     await run.call(dart, [
       packages,
       p.join(repository.path, 'runtime/ctr/test/check_retention.dart'),

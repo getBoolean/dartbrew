@@ -1,6 +1,8 @@
 // Producer compiles this driver into the SDK's native ctr-kernel executable.
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:kernel/ast.dart';
 import 'package:kernel/binary/ast_from_binary.dart';
@@ -8,17 +10,223 @@ import 'package:vm/kernel_front_end.dart'
     show createCompilerArgParser, runCompiler;
 
 const _writeNativeSymbolsFlag = '--write-native-symbols=';
+const _maxDepfileBytes = 4 * 1024 * 1024;
+const _depfileReadChunkBytes = 64 * 1024;
 
 /// Loads [outputPath] into a [Component], optionally reading [platformPath]
 /// first so `--no-link-platform` kernels have bound `dart:*` references.
-Component loadKernelComponent(String outputPath, {String? platformPath}) {
+Component loadKernelComponent(String outputPath, {String? platformPath}) =>
+    _loadKernelWithPlatformUris(
+      outputPath,
+      platformPath: platformPath,
+    ).component;
+
+({Component component, Set<Uri> platformUris}) _loadKernelWithPlatformUris(
+  String outputPath, {
+  String? platformPath,
+}) {
   final component = Component();
+  var platformUris = const <Uri>{};
   if (platformPath != null) {
     BinaryBuilder(File(platformPath).readAsBytesSync())
         .readComponent(component);
+    platformUris = component.uriToSource.keys.toSet();
   }
   BinaryBuilder(File(outputPath).readAsBytesSync()).readComponent(component);
-  return component;
+  return (component: component, platformUris: platformUris);
+}
+
+/// Removes dependency entries originating from [platformUris] out of the
+/// Ninja depfile written by `kernel_front_end.dart`.
+///
+/// Preserves the target prefix before `:` and every non-platform dependency
+/// token verbatim. Leaves [depfile] untouched when it is not a regular file,
+/// exceeds [_maxDepfileBytes], contains invalid UTF-8, when [platformUris] has
+/// no `file:` URIs, or when the depfile has no valid single rule separator so
+/// downstream parsing fails closed.
+void stripPlatformDepfileEntries(File depfile, Set<Uri> platformUris) {
+  if (FileSystemEntity.typeSync(depfile.path, followLinks: false) !=
+      FileSystemEntityType.file) {
+    return;
+  }
+  final platformPaths = <String>{
+    for (final uri in platformUris)
+      if (uri.isScheme('file')) _depfilePathKey(uri.toFilePath()),
+  };
+  if (platformPaths.isEmpty) return;
+
+  final bytes = _readRegularFileBounded(depfile, _maxDepfileBytes);
+  if (bytes == null || bytes.isEmpty) return;
+  final String raw;
+  try {
+    raw = utf8.decode(bytes);
+  } on FormatException {
+    return;
+  }
+  if (raw.isEmpty || raw.contains('\x00')) return;
+
+  final joined = raw.replaceAll(RegExp(r'\\\r?\n'), ' ');
+  final nonEmpty = [
+    for (final line in joined.split('\n'))
+      if (line.trim().isNotEmpty) line,
+  ];
+  if (nonEmpty.isEmpty) return;
+  for (var idx = 1; idx < nonEmpty.length; idx++) {
+    if (_findDepfileSeparator(nonEmpty[idx]) >= 0) return;
+  }
+
+  final ruleText = nonEmpty.join(' ');
+  final separator = _findDepfileSeparator(ruleText);
+  if (separator < 0) return;
+
+  final targetPrefix = ruleText.substring(0, separator + 1);
+  final depsText = ruleText.substring(separator + 1);
+  final kept = <String>[];
+  var removedAny = false;
+  var i = 0;
+  final len = depsText.length;
+  bool isWs(int c) => c == 0x20 || c == 0x09 || c == 0x0D || c == 0x0A;
+
+  while (i < len) {
+    while (i < len && isWs(depsText.codeUnitAt(i))) {
+      i++;
+    }
+    if (i >= len) break;
+    final tokenStart = i;
+    final buf = StringBuffer();
+    while (i < len && !isWs(depsText.codeUnitAt(i))) {
+      final c = depsText.codeUnitAt(i);
+      if (c == 0x5C && i + 1 < len) {
+        final next = depsText.codeUnitAt(i + 1);
+        if (next == 0x5C ||
+            next == 0x20 ||
+            next == 0x3A ||
+            next == 0x23 ||
+            next == 0x09) {
+          buf.writeCharCode(next);
+          i += 2;
+          continue;
+        }
+        buf.writeCharCode(c);
+        i++;
+        continue;
+      }
+      if (c == 0x24 && i + 1 < len && depsText.codeUnitAt(i + 1) == 0x24) {
+        buf.writeCharCode(0x24);
+        i += 2;
+        continue;
+      }
+      buf.writeCharCode(c);
+      i++;
+    }
+    final rawToken = depsText.substring(tokenStart, i);
+    final key = _depfilePathKey(buf.toString());
+    if (platformPaths.contains(key)) {
+      removedAny = true;
+    } else {
+      kept.add(rawToken);
+    }
+  }
+  if (!removedAny) return;
+  final content = '$targetPrefix${kept.isEmpty ? '' : ' ${kept.join(' ')}'}\n';
+  _writeRegularFileAtomically(depfile, content);
+}
+
+Uint8List? _readRegularFileBounded(File file, int maxBytes) {
+  if (FileSystemEntity.typeSync(file.path, followLinks: false) !=
+      FileSystemEntityType.file) {
+    return null;
+  }
+  RandomAccessFile? raf;
+  try {
+    raf = file.openSync();
+    final builder = BytesBuilder(copy: false);
+    var total = 0;
+    while (true) {
+      final remaining = maxBytes - total;
+      final toRead = remaining < _depfileReadChunkBytes
+          ? remaining + 1
+          : _depfileReadChunkBytes;
+      final chunk = raf.readSync(toRead);
+      if (chunk.isEmpty) break;
+      total += chunk.length;
+      if (total > maxBytes) return null;
+      builder.add(chunk);
+    }
+    return builder.takeBytes();
+  } on FileSystemException {
+    return null;
+  } finally {
+    try {
+      raf?.closeSync();
+    } on FileSystemException {
+      // Ignore close errors after reading finishes or fails.
+    }
+  }
+}
+
+void _writeRegularFileAtomically(File target, String content) {
+  final random = Random.secure();
+  final nonce = List<String>.generate(
+    8,
+    (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+  ).join();
+  final tempFile = File('${target.path}.tmp.$pid.$nonce');
+  var created = false;
+  var renamed = false;
+  try {
+    tempFile.createSync(exclusive: true);
+    created = true;
+    tempFile.writeAsStringSync(content);
+    if (FileSystemEntity.typeSync(target.path, followLinks: false) !=
+        FileSystemEntityType.file) {
+      return;
+    }
+    tempFile.renameSync(target.path);
+    renamed = true;
+  } finally {
+    if (created && !renamed) {
+      try {
+        tempFile.deleteSync();
+      } on FileSystemException {
+        // Best-effort cleanup of temp file created by this call.
+      }
+    }
+  }
+}
+
+String _depfilePathKey(String path) {
+  final normalized = Platform.isWindows ? path.replaceAll(r'\', '/') : path;
+  return (Platform.isWindows || Platform.isMacOS)
+      ? normalized.toLowerCase()
+      : normalized;
+}
+
+int _findDepfileSeparator(String text) {
+  final len = text.length;
+  var i = 0;
+  while (i < len) {
+    final c = text.codeUnitAt(i);
+    if (c == 0x5C && i + 1 < len) {
+      final next = text.codeUnitAt(i + 1);
+      if (next == 0x5C || next == 0x20 || next == 0x3A || next == 0x23) {
+        i += 2;
+        continue;
+      }
+    }
+    if (c == 0x3A) {
+      final next = i + 1 < len ? text.codeUnitAt(i + 1) : -1;
+      if (next == -1 ||
+          next == 0x20 ||
+          next == 0x09 ||
+          next == 0x0D ||
+          next == 0x0A) {
+        return i;
+      }
+    }
+    i++;
+  }
+  return -1;
 }
 
 Future<void> main(List<String> arguments) async {
@@ -40,16 +248,40 @@ Future<void> main(List<String> arguments) async {
   if (exitCode != 0) return;
   final output = options.option('output');
   if (output == null) return;
+  final depfile = options.option('depfile');
+  final platform = options.option('platform');
   final linkPlatform = options.flag('link-platform');
+  final depfileFile = (depfile != null && depfile.isNotEmpty)
+      ? File(depfile)
+      : null;
+  final hasPlatform = platform != null && platform.isNotEmpty;
   String? platformPath;
   if (!linkPlatform) {
-    final platform = options.option('platform');
-    if (platform == null || platform.isEmpty) {
+    if (!hasPlatform) {
       throw StateError('--no-link-platform requires --platform <SDK platform>');
     }
     platformPath = platform;
   }
-  final component = loadKernelComponent(output, platformPath: platformPath);
+  final loaded = _loadKernelWithPlatformUris(
+    output,
+    platformPath: platformPath,
+  );
+  final component = loaded.component;
+  if (depfileFile != null &&
+      hasPlatform &&
+      FileSystemEntity.typeSync(depfileFile.path, followLinks: false) ==
+          FileSystemEntityType.file) {
+    final Set<Uri> uris;
+    if (platformPath != null) {
+      uris = loaded.platformUris;
+    } else {
+      final platformComponent = Component();
+      BinaryBuilder(File(platform).readAsBytesSync())
+          .readComponent(platformComponent);
+      uris = platformComponent.uriToSource.keys.toSet();
+    }
+    stripPlatformDepfileEntries(depfileFile, uris);
+  }
   verifyRetainedHooks(component);
   if (nativeSymbolsOutput != null && nativeSymbolsOutput.isNotEmpty) {
     final extracted = extractNativeSymbols(component);
