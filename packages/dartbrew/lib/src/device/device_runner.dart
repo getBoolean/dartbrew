@@ -14,11 +14,13 @@ import '../process/process.dart';
 import '../sdk/sdk.dart';
 import '../targets/ctr/azahar.dart';
 import '../targets/ctr/azahar_device.dart';
+import '../targets/ctr/build_cache.dart';
 import '../targets/ctr/console_device.dart';
 import '../targets/ctr/netloader.dart';
 import '../targets/ctr/paired_link.dart';
 import '../targets/ctr/pipeline.dart';
 import '../targets/ctr/project_pubspec.dart';
+import '../sdk/devkitpro.dart';
 import 'device.dart';
 import 'device_choice.dart';
 import 'run_identity.dart';
@@ -96,6 +98,11 @@ void addDeviceRunOptions(
       'offline',
       negatable: false,
       help: 'Resolve packages using only the local pub cache.',
+    )
+    ..addFlag(
+      'build-only',
+      negatable: false,
+      help: 'Build and cache the application without launching a device.',
     );
   addBuildOptions(parser, defaultEnableAsserts: defaultEnableAsserts);
   addSdkOption(parser);
@@ -115,6 +122,7 @@ final class DeviceRunSettings {
   /// The resolved project root.
   final String project;
   final bool offline;
+  final bool buildOnly;
   final BuildOptions buildOptions;
   final String sdkPath;
 
@@ -127,6 +135,7 @@ final class DeviceRunSettings {
     required this.hostPort,
     required this.project,
     required this.offline,
+    this.buildOnly = false,
     this.buildOptions = const BuildOptions(),
     required this.sdkPath,
   });
@@ -141,6 +150,7 @@ final class DeviceRunSettings {
     hostPort: hostPort,
     project: project,
     offline: offline,
+    buildOnly: buildOnly,
     buildOptions: buildOptions,
     sdkPath: sdkPath,
   );
@@ -214,6 +224,7 @@ final class DeviceRunSettings {
         args.option('project-directory') ?? Directory.current.path,
       ).resolveSymbolicLinksSync(),
       offline: args.flag('offline'),
+      buildOnly: args.flag('build-only'),
       buildOptions: parseBuildOptions(args, usage),
       sdkPath: sdkDirectory(args, globalResults),
     );
@@ -310,63 +321,76 @@ final class DeviceRunner {
   /// The SDK the latest [call] loaded, or null before any call has.
   NativeSdk? get sdk => _sdk;
 
-  /// Loads the SDK, builds [entry] (inside [DeviceRunSettings.project])
-  /// into `.dart_tool/dartbrew/<buildDirectory>/ctr/<mode>/` of the project
-  /// (emptied first), binds the host listener, chooses the device, then
-  /// launches and streams the app, passing each output record's text to
-  /// [onOutput]. Each command passes its own [buildDirectory] (`run`,
-  /// `test`) so one command's build never deletes another's. Runs using
-  /// the same directory and mode serialize through the end of the launch.
-  ///
-  /// The application is named `dartbrew-<fixture>-<mode>.3dsx` so repeated
-  /// runs overwrite it on the SD card. [fixture] defaults to [fixtureFor].
-  /// Prompts and build progress go to [err]. Throws a [DartbrewException]
-  /// when no single device can be used, Azahar or its SD card is not found,
-  /// the host port is busy, or the upload or Azahar launch fails; build
-  /// failures throw as in [buildCtrApplication]. Azahar is closed when the
-  /// run ends or fails.
-  Future<DeviceRun> call(
+  /// Builds [entry] (or reuses its verified incremental cache entry) without
+  /// locating a device, binding a listener socket, or launching.
+  Future<CtrBuild> build(
     DeviceRunSettings settings, {
     required String entry,
     String? fixture,
     List<String> appArguments = const [],
-    required void Function(String text) onOutput,
-    void Function(String text)? onError,
     required StringSink err,
     String buildDirectory = 'run',
     BuildProcesses? buildProcesses,
-  }) async {
-    // Validate per-launch arguments before compiling or uploading.
+  }) => BuildProcesses.scoped(start, (scoped) async {
     encodeRunArguments(appArguments);
     final project = settings.project;
-    // Azahar is found before building, so a missing emulator fails fast.
-    final emulator = switch (settings.device) {
-      Azahar(:final executablePath) => _azahar(
-        executablePath,
-        buildProcesses?.start ?? start,
-        project: project,
-      ),
-      ConsoleAt() || DiscoverConsole() => null,
-    };
     final sdk = _sdk = await NativeSdk.load(settings.sdkPath);
     final mode = settings.mode;
     final name = fixture ?? fixtureFor(project, entry);
-    if (settings.paired) {
-      final placeholder = RunIdentity(
-        schema: 2,
-        runId: '0' * 32,
-        fixture: name,
-        mode: mode,
-        compatibility: '0' * 64,
-        artifactSha256: '0' * 64,
-        buildId: '0' * 64,
-        environment: RunEnvironment.hardware,
-        arguments: appArguments,
-      );
-      validateRosalinaArguments(
-        placeholder.launcherArguments(settings.hostPort),
-      );
-    }
+    _validatePairedArguments(settings, name, mode, appArguments);
+    final pairedLink = settings.paired ? linkTransport() : null;
+    final splitTransport = pairedLink is SplitKernelTransport
+        ? pairedLink
+        : null;
+    return _withBuildLock(
+      project: project,
+      buildDirectory: buildDirectory,
+      mode: mode,
+      buildProcesses: scoped,
+      action: (parent) async {
+        final (:build, output: _) = await _prepareAndBuildLocked(
+          settings: settings,
+          sdk: sdk,
+          entry: entry,
+          name: name,
+          parent: parent,
+          allowSplitJit: splitTransport != null && mode == BuildMode.jit,
+          err: err,
+          buildProcesses: scoped,
+        );
+        return build;
+      },
+    );
+  }, parent: buildProcesses);
+
+  static void _validatePairedArguments(
+    DeviceRunSettings settings,
+    String name,
+    BuildMode mode,
+    List<String> appArguments,
+  ) {
+    if (!settings.paired) return;
+    final placeholder = RunIdentity(
+      schema: 2,
+      runId: '0' * 32,
+      fixture: name,
+      mode: mode,
+      compatibility: '0' * 64,
+      artifactSha256: '0' * 64,
+      buildId: '0' * 64,
+      environment: RunEnvironment.hardware,
+      arguments: appArguments,
+    );
+    validateRosalinaArguments(placeholder.launcherArguments(settings.hostPort));
+  }
+
+  Future<T> _withBuildLock<T>({
+    required String project,
+    required String buildDirectory,
+    required BuildMode mode,
+    required BuildProcesses buildProcesses,
+    required Future<T> Function(List<String> parent) action,
+  }) async {
     final parent = ['.dart_tool', 'dartbrew', buildDirectory, 'ctr'];
     // Work files and the uploaded artifact have stable names. Keep the
     // lock outside the directory that gets cleared on each run.
@@ -401,40 +425,232 @@ final class DeviceRunner {
     return withCacheLock(
       Directory(projectRoot),
       [...parent, '${mode.name}.lock'],
-      buildProcesses?.check,
-      await buildProcesses?.windowsJobName(),
-      () async {
-        final output = Directory(
-          ensureSafeProjectPath(project, [...parent, mode.name]),
+      buildProcesses.check,
+      await buildProcesses.windowsJobName(),
+      () => action(parent),
+    );
+  }
+
+  Future<({CtrBuild build, Directory output})> _prepareAndBuildLocked({
+    required DeviceRunSettings settings,
+    required NativeSdk sdk,
+    required String entry,
+    required String name,
+    required List<String> parent,
+    required bool allowSplitJit,
+    required StringSink err,
+    required BuildProcesses buildProcesses,
+  }) async {
+    final project = settings.project;
+    final projectRoot = p.normalize(p.absolute(project));
+    final mode = settings.mode;
+    final output = Directory(
+      ensureSafeProjectPath(project, [...parent, mode.name]),
+    );
+    final work = Directory(
+      ensureSafeProjectPath(project, [...parent, mode.name, 'work']),
+    );
+    final expectedApp = File(
+      p.join(output.path, 'dartbrew-$name-${mode.name}.3dsx'),
+    );
+    if (output.existsSync()) {
+      for (final staleName in const ['run.json', 'verdict.json']) {
+        final stale = File(p.join(output.path, staleName));
+        final staleType = FileSystemEntity.typeSync(
+          stale.path,
+          followLinks: false,
         );
-        if (output.existsSync()) output.deleteSync(recursive: true);
-        final work = Directory(p.join(output.path, 'work'))
-          ..createSync(recursive: true);
+        if (staleType == FileSystemEntityType.notFound) continue;
+        if (staleType != FileSystemEntityType.file) {
+          throw FileSystemException(
+            'Refusing non-regular file or symbolic link in build output',
+            stale.path,
+          );
+        }
+        stale.deleteSync();
+      }
+    }
+    final validated = validateCtrBuildInputs(
+      project: project,
+      entry: entry,
+      mode: mode,
+      work: work,
+      buildOptions: settings.buildOptions,
+      warnings: err,
+    );
+    final devkitPro = await DevkitPro.discover(
+      environment: environment,
+      start: buildProcesses.start,
+    );
+    final hasPubspec =
+        FileSystemEntity.typeSync(
+          p.join(projectRoot, 'pubspec.yaml'),
+          followLinks: false,
+        ) ==
+        FileSystemEntityType.file;
+    bool packagesFresh() =>
+        settings.buildOptions.packagesPath != null ||
+        !hasPubspec ||
+        isPackageConfigFresh(projectRoot);
+    Future<String?> configDigest() => computeCtrBuildConfigSha256(
+      sdk: sdk,
+      devkitPro: devkitPro,
+      mode: mode,
+      fixture: name,
+      project: projectRoot,
+      entry: entry,
+      application: expectedApp,
+      allowSplitJit: allowSplitJit,
+      buildOptions: settings.buildOptions,
+      smdh: validated.smdh,
+      declaredAssets: validated.declaredAssets,
+      nativeConfig: validated.nativeConfig,
+      packageConfig: validated.packageConfig,
+    );
+
+    if (packagesFresh()) {
+      final preConfigSha = await configDigest();
+      if (preConfigSha != null) {
+        final cached = await tryLoadCtrBuildCache(
+          output: output,
+          work: work,
+          sdk: sdk,
+          mode: mode,
+          fixture: name,
+          entry: entry,
+          projectRoot: projectRoot,
+          allowSplitJit: allowSplitJit,
+          expectedApplication: expectedApp,
+          expectedConfigSha256: preConfigSha,
+          environment: environment,
+        );
+        if (cached != null) {
+          for (final entity in output.listSync(followLinks: false)) {
+            final base = p.basename(entity.path);
+            if (!base.endsWith('.3dsx') && !base.endsWith('.dill')) continue;
+            final type = FileSystemEntity.typeSync(
+              entity.path,
+              followLinks: false,
+            );
+            if (entity is Link || type != FileSystemEntityType.file) {
+              throw FileSystemException(
+                'Refusing symbolic link or non-regular artifact in build output',
+                entity.path,
+              );
+            }
+            if (!p.equals(
+              p.normalize(entity.path),
+              p.normalize(cached.application.path),
+            )) {
+              File(entity.path).deleteSync();
+            }
+          }
+          return (build: cached, output: output);
+        }
+      }
+    }
+
+    if (output.existsSync()) output.deleteSync(recursive: true);
+    work.createSync(recursive: true);
+    final build = await buildCtrApplication(
+      CtrBuildRequest(
+        sdk: sdk,
+        project: project,
+        entry: entry,
+        mode: mode,
+        fixture: name,
+        work: work,
+        application: expectedApp,
+        offline: settings.offline,
+        allowSplitJit: allowSplitJit,
+        buildOptions: settings.buildOptions,
+        start: start,
+        warnings: err,
+        environment: environment,
+        processes: buildProcesses,
+        devkitPro: devkitPro,
+        validatedInputs: validated,
+      ),
+    );
+    if (build.trackedInputs != null && packagesFresh()) {
+      final postConfigSha = await configDigest();
+      if (postConfigSha != null) {
+        await saveCtrBuildCache(
+          output: output,
+          build: build,
+          configSha256: postConfigSha,
+          entry: entry,
+          projectRoot: projectRoot,
+        );
+      }
+    }
+    return (build: build, output: output);
+  }
+
+  /// Loads the SDK, builds [entry] (inside [DeviceRunSettings.project])
+  /// into `.dart_tool/dartbrew/<buildDirectory>/ctr/<mode>/` of the project
+  /// (reusing a verified cache entry when inputs match, else rebuilt cleanly),
+  /// binds the host listener, chooses the device, then launches and streams
+  /// the app, passing each output record's text to [onOutput]. Each command
+  /// passes its own [buildDirectory] (`run`, `test`) so one command's build
+  /// never deletes another's. Runs using the same directory and mode serialize
+  /// through the end of the launch.
+  ///
+  /// The application is named `dartbrew-<fixture>-<mode>.3dsx` so repeated
+  /// runs overwrite it on the SD card. [fixture] defaults to [fixtureFor].
+  /// Prompts and build progress go to [err]. Throws a [DartbrewException]
+  /// when no single device can be used, Azahar or its SD card is not found,
+  /// the host port is busy, or the upload or Azahar launch fails; build
+  /// failures throw as in [buildCtrApplication]. Azahar is closed when the
+  /// run ends or fails.
+  Future<DeviceRun> call(
+    DeviceRunSettings settings, {
+    required String entry,
+    String? fixture,
+    List<String> appArguments = const [],
+    required void Function(String text) onOutput,
+    void Function(String text)? onError,
+    required StringSink err,
+    String buildDirectory = 'run',
+    BuildProcesses? buildProcesses,
+  }) => BuildProcesses.scoped(start, (scoped) async {
+    // Validate per-launch arguments before compiling or uploading.
+    encodeRunArguments(appArguments);
+    final project = settings.project;
+    // Azahar is found before building, so a missing emulator fails fast.
+    final emulator = switch (settings.device) {
+      Azahar(:final executablePath) => _azahar(
+        executablePath,
+        scoped.start,
+        project: project,
+      ),
+      ConsoleAt() || DiscoverConsole() => null,
+    };
+    final sdk = _sdk = await NativeSdk.load(settings.sdkPath);
+    final mode = settings.mode;
+    final name = fixture ?? fixtureFor(project, entry);
+    _validatePairedArguments(settings, name, mode, appArguments);
+    return _withBuildLock(
+      project: project,
+      buildDirectory: buildDirectory,
+      mode: mode,
+      buildProcesses: scoped,
+      action: (parent) async {
         final pairedLink = settings.paired ? linkTransport() : null;
         final splitTransport = pairedLink is SplitKernelTransport
             ? pairedLink
             : null;
-        final build = await buildCtrApplication(
-          CtrBuildRequest(
-            sdk: sdk,
-            project: project,
-            entry: entry,
-            mode: mode,
-            fixture: name,
-            work: work,
-            application: File(
-              p.join(output.path, 'dartbrew-$name-${mode.name}.3dsx'),
-            ),
-            offline: settings.offline,
-            allowSplitJit: splitTransport != null && mode == BuildMode.jit,
-            buildOptions: settings.buildOptions,
-            start: start,
-            warnings: err,
-            environment: environment,
-            processes: buildProcesses,
-          ),
+        final (:build, :output) = await _prepareAndBuildLocked(
+          settings: settings,
+          sdk: sdk,
+          entry: entry,
+          name: name,
+          parent: parent,
+          allowSplitJit: splitTransport != null && mode == BuildMode.jit,
+          err: err,
+          buildProcesses: scoped,
         );
-        buildProcesses?.check();
+        scoped.check();
 
         final ServerSocket listener;
         try {
@@ -489,41 +705,30 @@ final class DeviceRunner {
               device = makeConsole(selectedTransport, address);
               err.writeln('Sending $appName to ${address.address}.');
           }
-          buildProcesses?.check();
+          scoped.check();
           final identity = RunIdentity.ofBuild(
             build,
             schema: 2,
             environment: device.environment,
             arguments: appArguments,
           );
-          Future<DeviceRun> launch() async {
-            final result = await runOnDevice(
-              device: device,
-              app: launchApp,
-              identity: identity,
-              listener: listener,
-              deadlines: RunDeadlines(
-                connect: deadlines.connect,
-                idle: deadlines.idle,
-                timeout: settings.timeout,
-              ),
-              onOutput: onOutput,
-              onError: onError,
-              onCleanupError: err.writeln,
-              input: input,
-              cancelled: buildProcesses?.cancelled,
-            );
-            return DeviceRun(build, output, identity, result);
-          }
-
-          if (buildProcesses != null) {
-            return await BuildProcesses.scoped(
-              start,
-              (_) => launch(),
-              parent: buildProcesses,
-            );
-          }
-          return await launch();
+          final result = await runOnDevice(
+            device: device,
+            app: launchApp,
+            identity: identity,
+            listener: listener,
+            deadlines: RunDeadlines(
+              connect: deadlines.connect,
+              idle: deadlines.idle,
+              timeout: settings.timeout,
+            ),
+            onOutput: onOutput,
+            onError: onError,
+            onCleanupError: err.writeln,
+            input: input,
+            cancelled: scoped.cancelled,
+          );
+          return DeviceRun(build, output, identity, result);
         } on ProcessException catch (error) {
           throw DartbrewException(
             1,
@@ -534,7 +739,7 @@ final class DeviceRunner {
         }
       },
     );
-  }
+  }, parent: buildProcesses);
 
   /// Azahar at [executablePath], or where it is installed on [azaharHost].
   AzaharDevice _azahar(

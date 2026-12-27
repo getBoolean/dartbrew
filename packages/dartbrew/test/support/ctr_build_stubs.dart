@@ -140,7 +140,7 @@ Future<Process> startBuildStub(
 }
 
 /// A fake SDK with stub build tools and every [fakeRuntime] file sealed.
-FakeSdk ctrBuildSdk() {
+FakeSdk ctrBuildSdk({bool includeCcWrapper = false}) {
   final units = [
     for (final group in ['runtime', 'io', 'launcher', 'check'])
       {
@@ -150,6 +150,7 @@ FakeSdk ctrBuildSdk() {
         'group': group,
       },
   ];
+  final wrapperRel = 'bin/ctr-cc-wrapper${Platform.isWindows ? '.exe' : ''}';
   final sdk = fakeSdk(
     tools: {for (final tool in SdkTool.values) tool.key: 0, 'as': 0, 'ld': 0},
     assets: {
@@ -160,6 +161,7 @@ FakeSdk ctrBuildSdk() {
         'notices/LICENSE.txt',
       ])
         name: name,
+      if (includeCcWrapper) wrapperRel: 'stub-wrapper',
       fakeRuntime.compilePlan: jsonEncode({
         'schema': 1,
         'cflags': ['-marm', '-march=armv6k', '-mfloat-abi=hard'],
@@ -201,6 +203,160 @@ FakeSdk ctrBuildSdk() {
     File(p.join(root, relative)).createSync(recursive: true);
   }
   return sdk;
+}
+
+/// Writes a fresh `pubspec.lock` and `.dart_tool/package_config.json` for
+/// [project] so incremental build tests start with up-to-date packages.
+void writeFreshPackageManifests(
+  String project, {
+  required String packageName,
+  Map<String, String> extraPackages = const {},
+  String? lockContents,
+}) {
+  final lock = StringBuffer('packages:\n');
+  if (extraPackages.isEmpty) {
+    lock.writeln('  $packageName:\n    version: "0.0.0"');
+  } else {
+    for (final name in extraPackages.keys) {
+      lock.writeln('  $name:\n    version: "1.0.0"');
+    }
+  }
+  File(
+    p.join(project, 'pubspec.lock'),
+  ).writeAsStringSync(lockContents ?? lock.toString());
+  final pkgConfig = File(p.join(project, '.dart_tool', 'package_config.json'))
+    ..createSync(recursive: true);
+  pkgConfig.writeAsStringSync(
+    jsonEncode({
+      'configVersion': 2,
+      'packages': [
+        {
+          'name': packageName,
+          'rootUri': Directory(project).uri.toString(),
+          'packageUri': 'lib/',
+        },
+        for (final MapEntry(:key, :value) in extraPackages.entries)
+          {
+            'name': key,
+            'rootUri': Directory(value).uri.toString(),
+            'packageUri': 'lib/',
+          },
+      ],
+    }),
+  );
+}
+
+/// Extends [startBuildStub] with synthetic `pacman`, hook, `pub get`,
+/// `ctr-kernel --depfile`, `--write-native-symbols`, and `gcc`/`g++ -MMD -MF`
+/// behavior plus per-tool invocation [counts].
+Future<Process> startDepfileBuildStub(
+  String executable,
+  List<String> arguments, {
+  String? workingDirectory,
+  Map<String, String>? environment,
+  ProcessStartMode mode = ProcessStartMode.normal,
+  List<String> Function()? kernelDeps,
+  List<String> Function()? nativeDeps,
+  bool emitKernelDepfile = true,
+  bool emitNativeDepfile = true,
+  void Function(String? workingDirectory)? onPubGet,
+  String? pacmanOutput,
+  void Function(String outFile, String packageRoot)? onHook,
+  Map<String, int>? counts,
+}) async {
+  String escapeDep(String path) =>
+      path.replaceAll(r'\', r'\\').replaceAll(' ', r'\ ');
+
+  final tool = p
+      .basenameWithoutExtension(executable)
+      .replaceFirst('arm-none-eabi-', '');
+  if (counts != null) {
+    counts[tool] = (counts[tool] ?? 0) + 1;
+  }
+  if (tool.endsWith('pacman') && pacmanOutput != null) {
+    return _ImmediateProcess(0, stdoutText: pacmanOutput);
+  }
+  if (tool == 'dart' && arguments.any((a) => a.startsWith('--config='))) {
+    if (counts != null) counts['hook'] = (counts['hook'] ?? 0) + 1;
+    final cfgPath = arguments
+        .firstWhere((a) => a.startsWith('--config='))
+        .substring('--config='.length);
+    final input =
+        jsonDecode(File(cfgPath).readAsStringSync()) as Map<String, Object?>;
+    final outFile = input['out_file']! as String;
+    final pkgRoot = input['package_root']! as String;
+    onHook?.call(outFile, pkgRoot);
+    return _ImmediateProcess(0);
+  }
+  if (tool == 'dart' && arguments.isNotEmpty && arguments.first == 'pub') {
+    if (counts != null) counts['pub_get'] = (counts['pub_get'] ?? 0) + 1;
+    if (onPubGet != null) {
+      onPubGet(workingDirectory);
+      return _ImmediateProcess(0);
+    }
+  }
+  if (tool == 'kernel' && emitKernelDepfile) {
+    final depFlag = arguments.where((a) => a.startsWith('--depfile='));
+    final outFlag = arguments.where((a) => a.startsWith('--output='));
+    if (depFlag.isNotEmpty && outFlag.isNotEmpty) {
+      final depPath = depFlag.first.substring('--depfile='.length);
+      final outPath = outFlag.first.substring('--output='.length);
+      final entryPath = arguments.last;
+      final deps = [entryPath, ...?kernelDeps?.call()];
+      File(depPath).writeAsStringSync(
+        '${escapeDep(outPath)}: ${deps.map(escapeDep).join(' ')}\n',
+      );
+    }
+  }
+  if ((tool == 'gcc' || tool == 'g++') &&
+      arguments.contains('-MMD') &&
+      arguments.contains('-MF')) {
+    final mfPath = arguments[arguments.indexOf('-MF') + 1];
+    final objPath = arguments[arguments.indexOf('-o') + 1];
+    final srcPath = arguments[arguments.indexOf('-c') + 1];
+    File(objPath).writeAsStringSync('native obj');
+    if (emitNativeDepfile) {
+      final deps = [srcPath, ...?nativeDeps?.call()];
+      File(mfPath).writeAsStringSync(
+        '${escapeDep(objPath)}: \\\n  ${deps.map(escapeDep).join(' ')}\n',
+      );
+    }
+    return _ImmediateProcess(0);
+  }
+  if (tool == 'kernel' &&
+      arguments.any((a) => a.startsWith('--write-native-symbols='))) {
+    final symPath = arguments
+        .firstWhere((a) => a.startsWith('--write-native-symbols='))
+        .substring('--write-native-symbols='.length);
+    File(symPath).writeAsStringSync(jsonEncode({'symbols': <String>[]}));
+  }
+  return startBuildStub(
+    executable,
+    arguments,
+    workingDirectory: workingDirectory,
+    environment: environment,
+    mode: mode,
+  );
+}
+
+final class _ImmediateProcess implements Process {
+  @override
+  final Future<int> exitCode;
+  final String stdoutText;
+  _ImmediateProcess(int code, {this.stdoutText = ''})
+    : exitCode = Future.value(code);
+  @override
+  Stream<List<int>> get stdout => stdoutText.isEmpty
+      ? const Stream.empty()
+      : Stream.value(utf8.encode(stdoutText));
+  @override
+  Stream<List<int>> get stderr => const Stream.empty();
+  @override
+  IOSink get stdin => throw UnsupportedError('unused');
+  @override
+  int get pid => 0;
+  @override
+  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) => false;
 }
 
 class _QueryResult implements Process {

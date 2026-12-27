@@ -5,6 +5,12 @@ import 'package:path/path.dart' as p;
 import '../../process/stage_runner.dart';
 import '../../sdk/package_config.dart';
 import '../../sdk/sdk.dart' show fileDigest;
+import 'build_cache.dart'
+    show
+        buildCachePathKey,
+        isUncOrDevicePath,
+        maxTrackedBuildInputs,
+        parseDepfile;
 import 'elf_audit.dart';
 import 'native_config.dart';
 import 'toolchain_config.dart';
@@ -32,11 +38,15 @@ final class CompiledNativeSources {
   final List<String> objectPaths;
   final List<StagedSharedLibrary> sharedLibraries;
   final List<String> objectDigests;
+  final List<String> dependencies;
+  final bool hasCompleteDependencies;
 
   const CompiledNativeSources({
     this.objectPaths = const [],
     this.sharedLibraries = const [],
     this.objectDigests = const [],
+    this.dependencies = const [],
+    this.hasCompleteDependencies = true,
   });
 }
 
@@ -92,6 +102,40 @@ Future<CompiledNativeSources> compileProjectNativeSources({
 
   final objects = <String>[];
   final digests = <String>[];
+  final dependencies = <String>{};
+  final seenDepKeys = <String>{};
+  var hasCompleteDependencies = true;
+
+  void collectNativeDeps(String depfilePath) {
+    final parsed = parseDepfile(File(depfilePath));
+    if (parsed == null) {
+      hasCompleteDependencies = false;
+      return;
+    }
+    for (final rawDep in parsed) {
+      if (isUncOrDevicePath(rawDep)) {
+        hasCompleteDependencies = false;
+        return;
+      }
+      final depPath = p.normalize(p.absolute(rawDep));
+      if (isUncOrDevicePath(depPath)) {
+        hasCompleteDependencies = false;
+        return;
+      }
+      if (!seenDepKeys.add(buildCachePathKey(depPath))) continue;
+      if (FileSystemEntity.typeSync(depPath, followLinks: false) !=
+          FileSystemEntityType.file) {
+        hasCompleteDependencies = false;
+        return;
+      }
+      if (dependencies.length >= maxTrackedBuildInputs) {
+        hasCompleteDependencies = false;
+        return;
+      }
+      dependencies.add(depPath);
+    }
+  }
+
   for (var i = 0; i < config.sources.length; i++) {
     final source = config.sources[i];
     final isCpp = _isCppSource(source);
@@ -100,6 +144,7 @@ Future<CompiledNativeSources> compileProjectNativeSources({
       outDir.path,
       'proj_${i}_${p.basenameWithoutExtension(source)}.o',
     );
+    final depfilePath = p.setExtension(objPath, '.d');
     await run(
       toolName,
       [
@@ -108,6 +153,9 @@ Future<CompiledNativeSources> compileProjectNativeSources({
           includeDirs: allIncludeDirs,
           defines: config.defines,
         ),
+        '-MMD',
+        '-MF',
+        depfilePath,
         '-c',
         source,
         '-o',
@@ -117,6 +165,7 @@ Future<CompiledNativeSources> compileProjectNativeSources({
       executable: toolchain.devkitPro.tool(toolName),
       failureAdvice: failureAdvice,
     );
+    collectNativeDeps(depfilePath);
     await auditCtrElf(
       objPath,
       run: runToolOutput,
@@ -142,6 +191,7 @@ Future<CompiledNativeSources> compileProjectNativeSources({
         shlibDir.path,
         'obj_${i}_${p.basenameWithoutExtension(source)}.o',
       );
+      final depfilePath = p.setExtension(objPath, '.d');
       await run(
         toolName,
         [
@@ -151,6 +201,9 @@ Future<CompiledNativeSources> compileProjectNativeSources({
             includeDirs: mergedIncludes,
             defines: mergedDefines,
           ),
+          '-MMD',
+          '-MF',
+          depfilePath,
           '-c',
           source,
           '-o',
@@ -160,6 +213,7 @@ Future<CompiledNativeSources> compileProjectNativeSources({
         executable: toolchain.devkitPro.tool(toolName),
         failureAdvice: failureAdvice,
       );
+      collectNativeDeps(depfilePath);
       shlibObjs.add(objPath);
     }
     final soFile = File(p.join(outDir.path, spec.fileName));
@@ -197,6 +251,8 @@ Future<CompiledNativeSources> compileProjectNativeSources({
     objectPaths: List.unmodifiable(objects),
     sharedLibraries: List.unmodifiable(sharedLibs),
     objectDigests: List.unmodifiable(digests),
+    dependencies: List.unmodifiable(dependencies.toList()..sort()),
+    hasCompleteDependencies: hasCompleteDependencies,
   );
 }
 
