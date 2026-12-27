@@ -3,6 +3,7 @@
 #include <memory>
 #include <new>
 
+#include "fs_path.h"
 #include "link.h"
 #ifdef __3DS__
 #include <mbedtls/md.h>
@@ -35,8 +36,9 @@ static std::string hexDigest(const unsigned char (&digest)[32]) {
 static bool hashFileBytes(Sha256Stream& stream, const std::string& path,
                           uint64_t limit, bool exact) {
   if (exact && limit == 0) return true;
-  std::unique_ptr<FILE, decltype(&fclose)> file(fopen(path.c_str(), "rb"),
-                                                fclose);
+  struct stat st {};
+  std::unique_ptr<FILE, decltype(&fclose)> file(
+      openRegularFile(path, /*writable=*/false, st), fclose);
   if (!file) return false;
   static char ioBuf[65536];
   static unsigned char data[65536];

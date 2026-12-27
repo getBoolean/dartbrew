@@ -36,7 +36,8 @@ class Sha256Stream {
 std::string mac(const std::string& key, const std::string& message);
 std::string challenge();
 void serve(uint32_t address, const std::string& password,
-           const std::string& key, const std::string& receipt);
+           const std::string& key, const std::string& receipt,
+           const std::string& root);
 bool approve(const std::string& peer, const std::string& digest,
              const std::vector<std::string>& args);
 void finish();

@@ -92,8 +92,7 @@ int main(int argc, char** argv) {
   u32* buffer = static_cast<u32*>(memalign(4096, 1 << 20));
   if (!buffer || !directory("sdmc:/3ds") ||
       !directory("sdmc:/3ds/dartbrew-link") ||
-      !directory("sdmc:/3ds/dartbrew-link/files") ||
-      chdir("sdmc:/3ds/dartbrew-link/files") != 0) {
+      !directory("sdmc:/3ds/dartbrew-link/files")) {
     status("Cannot prepare memory or SD inbox. START exits.");
     while (active) {
       reconnect = false;
@@ -114,7 +113,7 @@ int main(int argc, char** argv) {
         char text[INET_ADDRSTRLEN];
         if (inet_ntop(AF_INET, &ip, text, sizeof text)) {
           endpoint = std::string(text) + ":" + std::to_string(kPort);
-          serve(address, code, pairing, receipt);
+          serve(address, code, pairing, receipt, "sdmc:");
         }
       }
       socExit();
