@@ -7,6 +7,8 @@ import 'package:dartbrew/src/targets/ctr/romfs.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
+import '../../support/test_folder.dart';
+
 /// Independent RomFS Level 3 reader used only by tests to inspect built images
 /// without sharing any logic with [encodeRomfs].
 final class _RomfsReader {
@@ -130,8 +132,7 @@ final class _RomfsReader {
 }
 
 Directory _tempProject({String? pubspec}) {
-  final root = Directory.systemTemp.createTempSync('dartbrew-romfs-');
-  addTearDown(() => root.deleteSync(recursive: true));
+  final root = testFolder('dartbrew-romfs-');
   if (pubspec != null) {
     File(p.join(root.path, 'pubspec.yaml')).writeAsStringSync(pubspec);
   }
@@ -301,10 +302,7 @@ void main() {
     test(
       'rejects symlinks and Windows junctions in declared paths and walked directories',
       () {
-        final outside = Directory.systemTemp.createTempSync(
-          'dartbrew-outside-',
-        );
-        addTearDown(() => outside.deleteSync(recursive: true));
+        final outside = testFolder('dartbrew-outside-');
         File(p.join(outside.path, 'secret.txt')).writeAsStringSync('secret');
 
         final project = _tempProject(
@@ -522,8 +520,7 @@ void main() {
       ).writeAsStringSync('non-ascii');
 
       // Stage under a root matching the RomFS root (containing `data/`).
-      final stage = Directory.systemTemp.createTempSync('dartbrew-mkromfs-');
-      addTearDown(() => stage.deleteSync(recursive: true));
+      final stage = testFolder('dartbrew-mkromfs-');
       final outFile = File(p.join(stage.path, 'expected.romfs'));
       // Remove pubspec.yaml from a copy so mkromfs3ds sees only `data/`.
       final treeDir = Directory(p.join(stage.path, 'tree'))..createSync();

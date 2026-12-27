@@ -9,6 +9,8 @@ import 'package:release_tools/src/conformance/models.dart';
 import 'package:release_tools/src/conformance/runner.dart';
 import 'package:test/test.dart';
 
+import '../support/test_folder.dart';
+
 final class _FakeExecutor implements BatchExecutor {
   _FakeExecutor({
     this.compileErrorIds = const <String>{},
@@ -103,7 +105,7 @@ final class _FakeExecutor implements BatchExecutor {
 }
 
 Future<Directory> _makeSyntheticSdk(List<String> names) async {
-  final tmp = await Directory.systemTemp.createTemp('conformance-runner-');
+  final tmp = testFolder('conformance-runner-');
   final suiteDir = Directory(p.join(tmp.path, 'tests', 'corelib'));
   await suiteDir.create(recursive: true);
   for (final name in names) {
@@ -120,7 +122,6 @@ void main() {
       'waits for a Windows child to release the workspace after a run',
       () async {
         final sdk = await _makeSyntheticSdk(['hello']);
-        addTearDown(() => sdk.delete(recursive: true));
         final script = File(p.join(sdk.path, 'holder.dart'));
         await script.writeAsString(
           "import 'dart:io'; void main() { print('ready'); "
@@ -158,7 +159,6 @@ void main() {
       'a missing final record invalidates even a fully reported batch',
       () async {
         final sdk = await _makeSyntheticSdk(['hello']);
-        addTearDown(() => sdk.delete(recursive: true));
         await expectLater(
           ConformanceRunner(executor: _FakeExecutor(missingDone: true)).run(
             ConformanceRunConfig(
@@ -174,7 +174,6 @@ void main() {
     );
     test('host batches retain SDK package imports and run assertions', () async {
       final sdk = await _makeSyntheticSdk(['import', 'assertion']);
-      addTearDown(() => sdk.delete(recursive: true));
       final library = Directory(p.join(sdk.path, 'pkg', 'probe', 'lib'));
       await library.create(recursive: true);
       await File(
@@ -217,7 +216,6 @@ void main() {
           'a6',
           'a7',
         ]);
-        addTearDown(() => sdk.delete(recursive: true));
 
         final fake = _FakeExecutor(compileErrorIds: {'corelib/a5_test'});
         final runner = ConformanceRunner(executor: fake);
@@ -248,7 +246,6 @@ void main() {
       'a source diagnostic still requires two independent rebuilds',
       () async {
         final sdk = await _makeSyntheticSdk(['a0', 'a1', 'a2', 'a3']);
-        addTearDown(() => sdk.delete(recursive: true));
         final executor = _FakeExecutor(
           compileErrorIds: {'corelib/a2_test'},
           reportSource: true,
@@ -270,7 +267,6 @@ void main() {
 
     test('continues in O(1) after mid-batch crash without bisecting', () async {
       final sdk = await _makeSyntheticSdk(['b0', 'b1', 'b2', 'b3', 'b4', 'b5']);
-      addTearDown(() => sdk.delete(recursive: true));
 
       final fake = _FakeExecutor(crashDuringIds: {'corelib/b2_test'});
       final runner = ConformanceRunner(executor: fake);
@@ -307,7 +303,6 @@ void main() {
       'batch timeout retries active test instead of falsely blaming it',
       () async {
         final sdk = await _makeSyntheticSdk(['t0', 't1', 't2', 't3']);
-        addTearDown(() => sdk.delete(recursive: true));
 
         final fake = _FakeExecutor(timeoutOnFirstCallAtId: 'corelib/t2_test');
         final runner = ConformanceRunner(executor: fake);
@@ -339,7 +334,6 @@ void main() {
       'persistent timeout marks culprit timeout and finishes remaining tests',
       () async {
         final sdk = await _makeSyntheticSdk(['u0', 'u1', 'u2']);
-        addTearDown(() => sdk.delete(recursive: true));
 
         final fake = _FakeExecutor(alwaysTimeoutId: 'corelib/u1_test');
         final runner = ConformanceRunner(executor: fake);
@@ -364,7 +358,6 @@ void main() {
 
     test('infrastructure error fails fast without bisecting', () async {
       final sdk = await _makeSyntheticSdk(['x0', 'x1', 'x2', 'x3']);
-      addTearDown(() => sdk.delete(recursive: true));
 
       final fake = _FakeExecutor(throwInfraError: true);
       final runner = ConformanceRunner(executor: fake);
@@ -385,7 +378,6 @@ void main() {
 
     test('bisects pre-start crashes when no start event was emitted', () async {
       final sdk = await _makeSyntheticSdk(['c0', 'c1', 'c2', 'c3']);
-      addTearDown(() => sdk.delete(recursive: true));
 
       final fake = _FakeExecutor(preStartCrashIds: {'corelib/c1_test'});
       final runner = ConformanceRunner(executor: fake);
@@ -411,7 +403,6 @@ void main() {
       'reconciles status rules, stale rules, and sharding with zero drops',
       () async {
         final sdk = await _makeSyntheticSdk(['d0', 'd1', 'd2', 'd3']);
-        addTearDown(() => sdk.delete(recursive: true));
 
         final statusFile = File(p.join(sdk.path, 'ctr.status'));
         await statusFile.writeAsString('''
@@ -468,7 +459,6 @@ corelib/stale_test: Skip # [out-of-scope] Removed upstream.
       'explicit Pass rule on non-runnable test records matched=false',
       () async {
         final sdk = await _makeSyntheticSdk(['m0']);
-        addTearDown(() => sdk.delete(recursive: true));
         await File(
           p.join(sdk.path, 'tests', 'corelib', 'm0_test.dart'),
         ).writeAsString('void main() { int x = 1; //# 01: ok\n}\n');
@@ -656,8 +646,7 @@ corelib/stale_test: Skip # [out-of-scope] Removed upstream.
     test(
       'check_negatives rejects invalid --jobs without creating progress file',
       () async {
-        final dir = Directory.systemTemp.createTempSync('neg-cli-test-');
-        addTearDown(() => dir.deleteSync(recursive: true));
+        final dir = testFolder('neg-cli-test-');
         final output = File(p.join(dir.path, 'out.json.gz'));
         final result = await Process.run(Platform.resolvedExecutable, [
           'run',
@@ -723,13 +712,7 @@ corelib/stale_test: Skip # [out-of-scope] Removed upstream.
       'writeBatchWorkspace rejects escaping rootUri, non-file scheme, and bad packageUri',
       () async {
         final sdk = await _makeSyntheticSdk(['w0']);
-        final workspace = await Directory.systemTemp.createTemp(
-          'conformance-ws-',
-        );
-        addTearDown(() async {
-          await sdk.delete(recursive: true);
-          await workspace.delete(recursive: true);
-        });
+        final workspace = testFolder('conformance-ws-');
 
         final goodPkg = Directory(p.join(sdk.path, 'pkg', 'expect', 'lib'));
         await goodPkg.create(recursive: true);
@@ -779,7 +762,6 @@ corelib/stale_test: Skip # [out-of-scope] Removed upstream.
       'host executor streams protocol events past >600 KiB noisy stdout without truncation',
       () async {
         final sdk = await _makeSyntheticSdk(['noisy']);
-        addTearDown(() => sdk.delete(recursive: true));
         await File(
           p.join(sdk.path, 'tests', 'corelib', 'noisy_test.dart'),
         ).writeAsString('''
@@ -809,7 +791,6 @@ void main() {
       'host executor preserves protocol framing after unterminated and >16 KiB stdout.write',
       () async {
         final sdk = await _makeSyntheticSdk(['partial', 'after_partial']);
-        addTearDown(() => sdk.delete(recursive: true));
         await File(
           p.join(sdk.path, 'tests', 'corelib', 'partial_test.dart'),
         ).writeAsString('''

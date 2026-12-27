@@ -6,6 +6,8 @@ import 'package:path/path.dart' as p;
 import 'package:release_tools/src/release_check.dart';
 import 'package:test/test.dart';
 
+import 'support/test_folder.dart';
+
 void main() {
   final sdk = Platform.environment['DARTBREW_NATIVE_SDK'];
   group(
@@ -24,8 +26,7 @@ void main() {
         environment: {'PATH': '', ...env},
       );
       setUp(() async {
-        project = await Directory.systemTemp.createTemp('dartbrew SDK ');
-        addTearDown(() => project.delete(recursive: true));
+        project = testFolder('dartbrew SDK ');
         cli = File(p.join(sdk!, 'dartbrew${Platform.isWindows ? '.exe' : ''}'));
         entry = await File(
           p.join(await repositoryRoot(), 'test/programs/hello.dart'),

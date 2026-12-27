@@ -4,6 +4,8 @@ import 'package:path/path.dart' as p;
 import 'package:release_tools/src/conformance/kernel_comparison.dart';
 import 'package:test/test.dart';
 
+import '../support/test_folder.dart';
+
 void main() {
   const error = 'case.dart:1:2: Error: Invalid argument.';
   test('compilation requires clean completion and a new kernel', () {
@@ -105,8 +107,7 @@ void main() {
   test(
     'the CLI refuses a different reference SDK before compilation',
     () async {
-      final dir = await Directory.systemTemp.createTemp('kernel reference ');
-      addTearDown(() => dir.delete(recursive: true));
+      final dir = testFolder('kernel reference ');
       await File(p.join(dir.path, 'revision')).writeAsString('other\n');
       final target = File(p.join(dir.path, 'comparison.json.gz'));
       final result = await Process.run(Platform.resolvedExecutable, [

@@ -6,9 +6,10 @@ import 'package:dartbrew/src/test_runner/selection.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
+import '../../support/test_folder.dart';
+
 String _tempProject() {
-  final root = Directory.systemTemp.createTempSync('dartbrew-entry-');
-  addTearDown(() => root.deleteSync(recursive: true));
+  final root = testFolder('dartbrew-entry-');
   return root.resolveSymbolicLinksSync();
 }
 
@@ -124,7 +125,7 @@ packages:
     final dart = Platform.resolvedExecutable;
 
     setUpAll(() async {
-      final root = Directory.systemTemp.createTempSync('dartbrew-entry-');
+      final root = testFolder('dartbrew-entry-');
       project = root.resolveSymbolicLinksSync();
       _write(project, 'pubspec.yaml', '''
 name: sample
@@ -165,12 +166,8 @@ void main() {
       ], workingDirectory: project);
       if (get.exitCode != 0) {
         markTestSkipped('$_noCache\n${get.stderr}');
-        root.deleteSync(recursive: true);
         project = '';
       }
-    });
-    tearDownAll(() {
-      if (project.isNotEmpty) Directory(project).deleteSync(recursive: true);
     });
 
     List<String> files() => [

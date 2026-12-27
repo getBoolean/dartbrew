@@ -12,6 +12,8 @@ import 'package:release_tools/src/conformance/upstream_inventory.dart';
 import 'package:release_tools/src/fixture_receipt.dart';
 import 'package:test/test.dart';
 
+import 'support/test_folder.dart';
+
 void main() {
   final sdk = 'a' * 64;
   final compile = 'b' * 64;
@@ -411,8 +413,7 @@ void main() {
   test(
     'readBoundedTextFile enforces maxBytes during gzip chunk expansion',
     () async {
-      final dir = Directory.systemTemp.createTempSync('gzip-bound-test-');
-      addTearDown(() => dir.deleteSync(recursive: true));
+      final dir = testFolder('gzip-bound-test-');
       final file = File(p.join(dir.path, 'bomb.json.gz'))
         ..writeAsBytesSync(gzip.encode(utf8.encode('a' * 200000)));
       expect(file.lengthSync(), lessThan(4096));
@@ -426,8 +427,7 @@ void main() {
   test(
     'readDeviceProgress skips blank lines and rejects wrong field types with FormatException',
     () async {
-      final dir = Directory.systemTemp.createTempSync('progress-type-test-');
-      addTearDown(() => dir.deleteSync(recursive: true));
+      final dir = testFolder('progress-type-test-');
       final inv = 'a' * 64;
       final sdkSha = 'b' * 64;
       final file = File(p.join(dir.path, 'progress.jsonl'))
@@ -466,8 +466,7 @@ void main() {
   test(
     'verifiedSource resolves symlinked SDK root and reads canonical file',
     () {
-      final dir = Directory.systemTemp.createTempSync('sdk-link-test-');
-      addTearDown(() => dir.deleteSync(recursive: true));
+      final dir = testFolder('sdk-link-test-');
       final realSdk = Directory(p.join(dir.path, 'real'))..createSync();
       final source = File(p.join(realSdk.path, 'tests', 'corelib', 'a.dart'))
         ..parent.createSync(recursive: true)

@@ -6,12 +6,13 @@ import 'package:path/path.dart' as p;
 import 'package:release_tools/src/runtime_build.dart';
 import 'package:test/test.dart';
 
+import 'support/test_folder.dart';
+
 void main() {
   test(
     'refuses an existing destination before querying producer inputs',
     () async {
-      final existing = Directory.systemTemp.createTempSync('existing-runtime-');
-      addTearDown(() => existing.deleteSync(recursive: true));
+      final existing = testFolder('existing-runtime-');
       final sentinel = File(p.join(existing.path, 'owner'))
         ..writeAsStringSync('keep');
       await expectLater(

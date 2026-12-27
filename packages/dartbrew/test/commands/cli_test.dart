@@ -107,10 +107,9 @@ void main() {
     expect(result.stderr, contains('Usage: dartbrew <command> [arguments]'));
   });
 
-  test(
-    'run -d with an invalid address exits 64 with usage on stderr',
-    () async {
-      final result = await invoke(['run', '-d', '300.1.1.1']);
+  for (final invalid in ['300.1.1.1', '::1', 'my-console']) {
+    test('run -d $invalid exits 64 with usage on stderr', () async {
+      final result = await invoke(['run', '-d', invalid]);
       expect(result.exitCode, 64);
       expect(
         result.stderr,
@@ -119,8 +118,8 @@ void main() {
         ),
       );
       expect(result.stderr, contains('Usage: dartbrew run'));
-    },
-  );
+    });
+  }
 
   test('doctor verifies a sealed SDK', () async {
     final sdk = ctrBuildSdk();

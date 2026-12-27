@@ -11,6 +11,7 @@ import 'package:test/test.dart';
 
 import '../../support/ctr_build_stubs.dart';
 import '../../support/fake_sdk.dart';
+import '../../support/test_folder.dart';
 
 const _targetFlags = [
   '-marm',
@@ -106,9 +107,8 @@ void main() {
   late Directory work;
   late Directory cache;
   setUp(() {
-    work = Directory.systemTemp.createTempSync('native build test ');
+    work = testFolder('native build test ');
     cache = Directory(p.join(work.path, 'cache'));
-    addTearDown(() => work.deleteSync(recursive: true));
   });
 
   test(

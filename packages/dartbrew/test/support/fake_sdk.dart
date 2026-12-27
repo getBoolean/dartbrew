@@ -5,7 +5,8 @@ import 'package:crypto/crypto.dart';
 import 'package:dartbrew/sdk_manifest.dart';
 import 'package:dartbrew/src/sdk/sdk.dart';
 import 'package:path/path.dart' as p;
-import 'package:test/test.dart';
+
+import 'test_folder.dart';
 
 const payload = 'sealed tool bytes';
 final payloadDigest = sha256.convert(utf8.encode(payload)).toString();
@@ -71,8 +72,7 @@ FakeSdk fakeSdk({
   Map<String, int> tools = const {},
   Map<String, String> assets = const {},
 }) {
-  final root = Directory.systemTemp.createTempSync('dartbrew-sdk-test-');
-  addTearDown(() => root.deleteSync(recursive: true));
+  final root = testFolder('dartbrew-sdk-test-');
   final sealed = <String, String>{};
   void seal(String relative, String contents) {
     final file = File(p.joinAll([root.path, ...relative.split('/')]));

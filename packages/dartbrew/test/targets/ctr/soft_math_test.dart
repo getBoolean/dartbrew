@@ -4,6 +4,8 @@ import 'package:dartbrew/src/targets/ctr/soft_math.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
+import '../../support/test_folder.dart';
+
 const _cflags = [
   '-marm',
   '-march=armv6k',
@@ -18,9 +20,8 @@ void main() {
   late File source;
 
   setUp(() {
-    work = Directory.systemTemp.createTempSync('dartbrew soft math ');
+    work = testFolder('dartbrew soft math ');
     source = File(p.join(work.path, 'bridge.cc'))..createSync();
-    addTearDown(() => work.deleteSync(recursive: true));
   });
 
   test(

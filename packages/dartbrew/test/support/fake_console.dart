@@ -195,3 +195,32 @@ Future<RawDatagramSocket> fakeDiscoveryResponder(
   }, onError: (Object _) {});
   return socket;
 }
+
+/// Returns an unused ephemeral loopback UDP port, waiting for socket close
+/// rather than sleeping.
+Future<int> freeUdpPort() async {
+  final socket = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
+  final port = socket.port;
+  final closed = Completer<void>();
+  socket.listen(
+    (event) {
+      if (event == RawSocketEvent.closed && !closed.isCompleted) {
+        closed.complete();
+      }
+    },
+    onDone: () {
+      if (!closed.isCompleted) closed.complete();
+    },
+  );
+  socket.close();
+  await closed.future;
+  return port;
+}
+
+/// Returns an unused ephemeral loopback TCP port.
+Future<int> freeTcpPort() async {
+  final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+  final port = server.port;
+  await server.close();
+  return port;
+}

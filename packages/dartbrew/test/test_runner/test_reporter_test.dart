@@ -473,4 +473,92 @@ void main() {
       }
     });
   });
+
+  group('unsupported CTR area attribution through TestSession', () {
+    List<String> failingSuiteWithError(String error) => [
+      'DARTBREW_TEST ${jsonEncode({
+        'type': 'suite',
+        'suite': {'id': 0, 'platform': 'ctr', 'path': 'test/a_test.dart'},
+      })}',
+      'DARTBREW_TEST ${jsonEncode({
+        'type': 'testStart',
+        'test': {'id': 1, 'name': 'case', 'suiteID': 0, 'groupIDs': <int>[]},
+      })}',
+      'DARTBREW_TEST ${jsonEncode({'type': 'error', 'testID': 1, 'error': error, 'stackTrace': '', 'isFailure': false})}',
+      'DARTBREW_TEST ${jsonEncode({'type': 'testDone', 'testID': 1, 'result': 'error', 'skipped': false, 'hidden': false})}',
+      'DARTBREW_TEST ${jsonEncode({'type': 'done', 'success': false})}',
+    ];
+
+    final unsupportedCases = <String, String>{
+      "Failed to resolve native function 'Process_Start' in "
+              "'_ProcessImpl._startNative'":
+          'processes',
+      'ProcessException: Process is not supported on CTR (dart:io)\n'
+              '  Command: ls':
+          'processes',
+      "FileSystemException: Cannot create link to target 'b', path = 'a' "
+              '(OS Error: Link is not supported on CTR (dart:io), errno = 38)':
+          'links',
+      'FileSystemException: File system watching is not supported on this '
+              'platform':
+          'file system watching',
+      'IsolateSpawnException: Unable to spawn isolate: '
+              'Isolate.spawnUri is not supported on CTR':
+          'Isolate.spawnUri',
+      "IsolateSpawnException: Unable to canonicalize uri "
+              "'file:///missing.dart': no library tag handler found.":
+          'Isolate.spawnUri',
+      'Unsupported operation: Isolate.spawnUri': 'Isolate.spawnUri',
+      "Invalid argument(s): Failed to load dynamic library 'libx.so'": 'FFI',
+      "Unsupported operation: Can't connect to the test runner.\n"
+              'spawnHybridUri() is currently only supported within "dart test".':
+          'hybrid tests (spawnHybridUri and spawnHybridCode)',
+      'Unsupported operation: Platform_OperatingSystem is not supported on '
+              'CTR (dart:io)\n#0      _ProcessImpl._start':
+          'processes',
+      'Unsupported operation: Foo_Bar is not supported on CTR (dart:io)':
+          'dart:io',
+    };
+
+    unsupportedCases.forEach((error, area) {
+      test('attributes "${error.split('\n').first}" to $area', () {
+        final r = _render(failingSuiteWithError(error));
+        expect(r.code, 1);
+        expect(r.out, contains('  $area is not supported on CTR.\n'));
+      });
+    });
+
+    final workingIoAndOrdinaryCases = <String>[
+      'Expected: <8>\n  Actual: <7>',
+      'Bad state: boom',
+      'lost connection',
+      "PathNotFoundException: Cannot open file, path = 'x' (OS Error: No "
+          'such file or directory, errno = 2)\n#0      _File.open',
+      '#0      _RandomAccessFile.readSync\n#1 _StdIOUtils',
+      '#0      _ProcessUtils._exit',
+      'OSError: EIO\n#0      ProcessInfo_CurrentRSS (dart:io)',
+      'IsolateSpawnException: Unable to spawn isolate: Bad state: boom',
+      "SocketException: Connection refused (OS Error: Connection refused, "
+          'errno = 111), address = 127.0.0.1, port = 9\n'
+          '#0      _NativeSocket.startConnect',
+      'HandshakeException: Handshake error in client (OS Error:\n'
+          '\tCERTIFICATE_VERIFY_FAILED: self signed certificate)\n'
+          '#0      _SecureFilterImpl._handshake',
+      'HttpException: Connection closed before full header was received\n'
+          '#0      _HttpClient._openUrl',
+      'WebSocketException: Connection to http://127.0.0.1:8080/ws was not '
+          'upgraded to websocket',
+    ];
+
+    for (final error in workingIoAndOrdinaryCases) {
+      test(
+        'does not attribute "${error.split('\n').first}" to an unsupported area',
+        () {
+          final r = _render(failingSuiteWithError(error));
+          expect(r.code, 1);
+          expect(r.out, isNot(contains('is not supported on CTR')));
+        },
+      );
+    }
+  });
 }

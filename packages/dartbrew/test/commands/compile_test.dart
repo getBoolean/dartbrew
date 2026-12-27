@@ -13,6 +13,7 @@ import 'package:test/test.dart';
 
 import '../support/ctr_build_stubs.dart';
 import '../support/fake_sdk.dart';
+import '../support/test_folder.dart';
 
 /// A project directory with `main.dart` inside a temporary owner directory.
 class _Project {
@@ -27,11 +28,8 @@ _Project _project({String? pubspec}) {
   // The CLI resolves symlinks in the project path (macOS's TMPDIR is
   // /var/folders/..., a symlink to /private/var/...), so expectations must too.
   final owner = Directory(
-    Directory.systemTemp
-        .createTempSync('dartbrew-compile-')
-        .resolveSymbolicLinksSync(),
+    testFolder('dartbrew-compile-').resolveSymbolicLinksSync(),
   );
-  addTearDown(() => owner.deleteSync(recursive: true));
   final root = Directory(p.join(owner.path, 'project'))..createSync();
   if (pubspec != null) {
     File(p.join(root.path, 'pubspec.yaml')).writeAsStringSync(pubspec);
@@ -664,10 +662,7 @@ void main() {
     () async {
       final sdk = ctrBuildSdk();
       final project = _project();
-      final linkParent = Directory.systemTemp.createTempSync(
-        'dartbrew-sdk-link-',
-      );
-      addTearDown(() => linkParent.deleteSync(recursive: true));
+      final linkParent = testFolder('dartbrew-sdk-link-');
       final linkPath = p.join(linkParent.path, 'sdk-link');
       if (Platform.isWindows) {
         final result = Process.runSync('cmd', [
@@ -715,8 +710,7 @@ void main() {
     () async {
       final sdk = ctrBuildSdk();
       final project = _project(pubspec: 'name: snake\n');
-      final outside = Directory.systemTemp.createTempSync('dartbrew-outside-');
-      addTearDown(() => outside.deleteSync(recursive: true));
+      final outside = testFolder('dartbrew-outside-');
       final dartTool = p.join(project.root, '.dart_tool');
       if (Platform.isWindows) {
         final result = Process.runSync('cmd', [
@@ -758,8 +752,7 @@ void main() {
     File(
       p.join(sub.path, 'pubspec.yaml'),
     ).writeAsStringSync('name: sub_pkg\nresolution: workspace\n');
-    final outside = Directory.systemTemp.createTempSync('dartbrew-ws-out-');
-    addTearDown(() => outside.deleteSync(recursive: true));
+    final outside = testFolder('dartbrew-ws-out-');
     final subDartTool = p.join(sub.path, '.dart_tool');
     if (Platform.isWindows) {
       final result = Process.runSync('cmd', [
@@ -810,10 +803,8 @@ void main() {
     }
 
     // 1. Nested workspace root -> mid -> app via pubspec_overrides.yaml
-    final nestedRoot = Directory.systemTemp.createTempSync('dartbrew-ws-n-');
-    addTearDown(() => nestedRoot.deleteSync(recursive: true));
-    final outside = Directory.systemTemp.createTempSync('dartbrew-ws-ext-');
-    addTearDown(() => outside.deleteSync(recursive: true));
+    final nestedRoot = testFolder('dartbrew-ws-n-');
+    final outside = testFolder('dartbrew-ws-ext-');
     File(
       p.join(nestedRoot.path, 'pubspec.yaml'),
     ).writeAsStringSync('name: root\nworkspace:\n  - mid\n');
@@ -833,8 +824,7 @@ void main() {
     );
 
     // 2. Glob workspace matching nested symlink below a package directory
-    final globRoot = Directory.systemTemp.createTempSync('dartbrew-ws-g-');
-    addTearDown(() => globRoot.deleteSync(recursive: true));
+    final globRoot = testFolder('dartbrew-ws-g-');
     File(
       p.join(globRoot.path, 'pubspec.yaml'),
     ).writeAsStringSync('name: glob_root\nworkspace:\n  - "packages/**"\n');
@@ -851,8 +841,7 @@ void main() {
 
     // 3. Orphan pubspec_overrides.yaml in intermediate folder cannot mask
     // an enclosing workspace root.
-    final orphanRoot = Directory.systemTemp.createTempSync('dartbrew-ws-o-');
-    addTearDown(() => orphanRoot.deleteSync(recursive: true));
+    final orphanRoot = testFolder('dartbrew-ws-o-');
     File(
       p.join(orphanRoot.path, 'pubspec.yaml'),
     ).writeAsStringSync('name: root\nworkspace:\n  - packages/app\n');
@@ -880,8 +869,7 @@ void main() {
       'packages/{../victim,a/b}',
       '{/tmp/outside,a/b}',
     ]) {
-      final badRoot = Directory.systemTemp.createTempSync('dartbrew-ws-b-');
-      addTearDown(() => badRoot.deleteSync(recursive: true));
+      final badRoot = testFolder('dartbrew-ws-b-');
       File(
         p.join(badRoot.path, 'pubspec.yaml'),
       ).writeAsStringSync('name: root\nworkspace:\n  - ${jsonEncode(bad)}\n');

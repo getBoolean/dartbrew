@@ -9,6 +9,8 @@ import 'package:dartbrew/src/process/process.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
+import '../support/test_folder.dart';
+
 Future<void> _abandonBuild((String, SendPort) request) async {
   final (path, started) = request;
   await NativeCache(Directory(path)).getOrBuild('sample', (stage) async {
@@ -43,9 +45,8 @@ void main() {
   late Directory root;
   late NativeCache cache;
   setUp(() {
-    root = Directory.systemTemp.createTempSync('dartbrew-cache-test-');
+    root = testFolder('dartbrew-cache-test-');
     cache = NativeCache(root);
-    addTearDown(() => root.deleteSync(recursive: true));
   });
 
   test('only publishes a completed build and reuses it', () async {
@@ -69,9 +70,7 @@ void main() {
   });
 
   test('supports relative native cache root paths', () async {
-    final parent = Directory('.dart_tool')..createSync(recursive: true);
-    final relDir = parent.createTempSync('dartbrew-cache-rel-');
-    addTearDown(() => relDir.deleteSync(recursive: true));
+    final relDir = testFolder('dartbrew-cache-rel-');
     final relativeRoot = p.relative(relDir.path);
     expect(p.isAbsolute(relativeRoot), isFalse);
     final relativeCache = NativeCache(Directory(relativeRoot));

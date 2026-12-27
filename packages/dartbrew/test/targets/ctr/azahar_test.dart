@@ -13,23 +13,9 @@ import 'package:test/test.dart';
 
 import '../../support/ctr_build_stubs.dart';
 import '../../support/fake_azahar.dart';
+import '../../support/test_folder.dart';
 
-Directory _temp() {
-  final dir = Directory.systemTemp.createTempSync('dartbrew-azahar-');
-  addTearDown(() async {
-    // Windows releases a killed stub's handles on its directory shortly
-    // after the process exits.
-    for (var attempt = 0; ; attempt++) {
-      try {
-        return dir.deleteSync(recursive: true);
-      } on FileSystemException {
-        if (attempt == 50) rethrow;
-        await Future<void>.delayed(const Duration(milliseconds: 100));
-      }
-    }
-  });
-  return dir;
-}
+Directory _temp() => testFolder('dartbrew-azahar-');
 
 String _mkdir(String path) {
   Directory(path).createSync(recursive: true);

@@ -5,13 +5,14 @@ import 'package:release_tools/src/conformance/models.dart';
 import 'package:release_tools/src/conformance/test_discovery.dart';
 import 'package:test/test.dart';
 
+import '../support/test_folder.dart';
+
 void main() {
   group('discoverConformanceTests and directive classification', () {
     test(
       'discovers *_test.dart deterministically with explicit dispositions',
       () async {
-        final tmp = await Directory.systemTemp.createTemp('conformance-disc-');
-        addTearDown(() => tmp.delete(recursive: true));
+        final tmp = testFolder('conformance-disc-');
 
         final mathDir = Directory(p.join(tmp.path, 'tests', 'lib', 'math'));
         await mathDir.create(recursive: true);
@@ -131,8 +132,7 @@ void main() {}
     );
 
     test('rejects suite path traversal', () async {
-      final tmp = await Directory.systemTemp.createTemp('conformance-trav-');
-      addTearDown(() => tmp.delete(recursive: true));
+      final tmp = testFolder('conformance-trav-');
       await Directory(p.join(tmp.path, 'tests')).create(recursive: true);
 
       await expectLater(

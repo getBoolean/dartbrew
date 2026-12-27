@@ -73,11 +73,12 @@ Follow [Effective Dart](https://dart.dev/effective-dart) and the repository's an
 - **Async:** use `async`/`await`; never leave a `Future` unawaited by accident (mark a deliberate one with `unawaited`). Close every `StreamSubscription`, `Socket`, `Process` and `IOSink` you open.
 - **Libraries:** public API in `lib/`, implementation in `lib/src/`; import with `package:` URIs; keep libraries small and focused, and export only what callers need.
 - **Docs:** `///` doc comments on public APIs that state the contract (what it returns, throws, and owns), not how it works.
-- **Tests:** `package:test`, with test files mirroring the library they cover and `group`/`test` names that read as behaviors.
+- **Tests:** `package:test`, following [docs/TESTING.md](docs/TESTING.md): vertical-slice tests through real entry points using `testFolder()`, with `group`/`test` names that read as behaviors.
 - **C/C++** (launcher, SDK patches): follow the Dart SDK's C++ style in `runtime/`, so patches read like upstream code.
 
 ### Tests and comments
 
+- Follow [docs/TESTING.md](docs/TESTING.md): prefer multi-subsystem vertical slices over 1:1 helper unit tests, substitute only external boundaries (never sibling subsystems we own), avoid fixed `Future.delayed` sleeps for async synchronization, isolate tests from ambient host environment/config, and allocate scratch directories solely via `testFolder()` under `out/test-temp/<package>/`.
 - Tests prove the behavior a change builds. A test must fail when the behavior breaks and keep passing when only the implementation changes; its expected value never comes from the code under test.
 - Test through real entry points; do not add production hooks only tests use.
 - Comments state current contracts and constraints. No task-history narration, future promises, commented-out code or comments that repeat the code. When a comment explains surprising structure, prefer the rename, type or extraction that makes it unnecessary.

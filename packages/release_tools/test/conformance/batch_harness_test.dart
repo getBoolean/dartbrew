@@ -6,6 +6,8 @@ import 'package:release_tools/src/conformance/batch_harness.dart';
 import 'package:release_tools/src/conformance/models.dart';
 import 'package:test/test.dart';
 
+import '../support/test_folder.dart';
+
 void main() {
   const testToken = 'deadbeef0123456789abcdef01234567';
 
@@ -13,8 +15,7 @@ void main() {
     test(
       'stages binary resources per script and preserves existing files',
       () async {
-        final root = await Directory.systemTemp.createTemp('ctr-assets-');
-        addTearDown(() => root.delete(recursive: true));
+        final root = testFolder('ctr-assets-');
         final source = File(p.join(root.path, 'read_test.dart'));
         await source.writeAsString(r'''
 import 'dart:io';
@@ -81,8 +82,7 @@ void main() {
     test(
       'runs generated isolate-per-test batch on host Dart VM and blocks spoofing & interpolation',
       () async {
-        final tmp = await Directory.systemTemp.createTemp('conformance-batch-');
-        addTearDown(() => tmp.delete(recursive: true));
+        final tmp = testFolder('conformance-batch-');
 
         Future<TestCase> writeTest(String name, String code) async {
           final file = File(p.join(tmp.path, '${name}_test.dart'));

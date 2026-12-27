@@ -8,17 +8,13 @@ import 'package:release_tools/src/conformance/bounded_file.dart';
 import 'package:release_tools/src/conformance/upstream_inventory.dart';
 import 'package:test/test.dart';
 
+import '../support/test_folder.dart';
+
 void main() {
   late Directory temp;
 
   setUp(() {
-    temp = Directory.systemTemp.createTempSync('dartbrew-bounded-file-');
-  });
-
-  tearDown(() {
-    if (temp.existsSync()) {
-      temp.deleteSync(recursive: true);
-    }
+    temp = testFolder('dartbrew-bounded-file-');
   });
 
   group('sha256RegularFileSync', () {

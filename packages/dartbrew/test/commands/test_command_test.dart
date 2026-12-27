@@ -17,6 +17,7 @@ import '../support/ctr_build_stubs.dart';
 import '../support/fake_console.dart';
 import '../support/fake_sdk.dart';
 import '../support/test_events.dart';
+import '../support/test_folder.dart';
 
 const _deadlines = RunDeadlines(
   connect: Duration(milliseconds: 600),
@@ -61,8 +62,7 @@ class _WaitingStage implements Process {
 }
 
 String _project(Map<String, String> files) {
-  final root = Directory.systemTemp.createTempSync('dartbrew-test-');
-  addTearDown(() => root.deleteSync(recursive: true));
+  final root = testFolder('dartbrew-test-');
   final files0 = {'pubspec.yaml': 'name: hello\n', ...files};
   files0.forEach((path, contents) {
     File(p.join(root.path, path))
@@ -169,20 +169,14 @@ String _entrypoint(String project) => File(
 /// Wraps [startBuildStub] so the kernel stage fails for [bad] and for any
 /// entrypoint importing it, like a syntax error in that file.
 ProcessStarter _failingKernelFor(String bad) {
-  final script =
-      File(
-        p.join(
-          Directory.systemTemp.createTempSync('dartbrew-kfail-').path,
-          'k.dart',
-        ),
-      )..writeAsStringSync('''
+  final script = File(p.join(testFolder('dartbrew-kfail-').path, 'k.dart'))
+    ..writeAsStringSync('''
 import 'dart:io';
 void main() {
   stderr.writeln("$bad:2:1: Error: Expected ';' after this.");
   exitCode = 254;
 }
 ''');
-  addTearDown(() => script.parent.deleteSync(recursive: true));
   return (
     String executable,
     List<String> arguments, {
@@ -465,7 +459,7 @@ void main() {
                   if (selected) {
                     child = _WaitingStage();
                     interrupts.add(null);
-                    await Future<void>.delayed(Duration.zero);
+                    await Future<void>(() {});
                     return child;
                   }
                   return startBuildStub(

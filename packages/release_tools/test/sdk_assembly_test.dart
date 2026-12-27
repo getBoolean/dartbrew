@@ -7,14 +7,13 @@ import 'package:release_tools/src/host.dart';
 import 'package:release_tools/src/sdk_assembly.dart';
 import 'package:test/test.dart';
 
+import 'support/test_folder.dart';
+
 void main() {
   test(
     'runtime assets cannot disguise compiled ARM objects or archives',
     () async {
-      final directory = await Directory.systemTemp.createTemp(
-        'runtime-assets-',
-      );
-      addTearDown(() => directory.delete(recursive: true));
+      final directory = testFolder('runtime-assets-');
       final input = File.fromUri(directory.uri.resolve('source.inc'));
       final arm = Uint8List(20)..setAll(0, [0x7f, 0x45, 0x4c, 0x46, 1, 1]);
       ByteData.sublistView(arm).setUint16(18, 40, Endian.little);

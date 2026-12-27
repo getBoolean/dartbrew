@@ -19,6 +19,7 @@ import 'package:test/test.dart';
 
 import '../../support/ctr_build_stubs.dart';
 import '../../support/fake_sdk.dart';
+import '../../support/test_folder.dart';
 
 final class _FakeProcess implements Process {
   @override
@@ -38,8 +39,7 @@ final class _FakeProcess implements Process {
 void main() {
   group('readCtrNativeConfig', () {
     late Directory temp;
-    setUp(() => temp = Directory.systemTemp.createTempSync('ctr-native-cfg-'));
-    tearDown(() => temp.deleteSync(recursive: true));
+    setUp(() => temp = testFolder('ctr-native-cfg-'));
 
     test(
       'parses sources, include_dirs, defines, exports, and shared_libraries',
@@ -471,8 +471,7 @@ Attribute Section: aeabi
         'ffigen resolves paths next to ${config ?? 'pubspec.yaml'}',
         () async {
           final fake = ctrBuildSdk();
-          final project = Directory.systemTemp.createTempSync('ctr-ffigen-');
-          addTearDown(() => project.deleteSync(recursive: true));
+          final project = testFolder('ctr-ffigen-');
           final source = File(p.join(project.path, config ?? 'pubspec.yaml'))
             ..createSync(recursive: true);
           const base = {
@@ -591,8 +590,7 @@ Attribute Section: aeabi
     test(
       'PackageConfig rejects unsafe file URIs, bad names, and duplicates',
       () {
-        final temp = Directory.systemTemp.createTempSync('ctr-pkgcfg-');
-        addTearDown(() => temp.deleteSync(recursive: true));
+        final temp = testFolder('ctr-pkgcfg-');
         final bad = File(p.join(temp.path, 'package_config.json'))
           ..writeAsStringSync(
             jsonEncode({
@@ -637,8 +635,7 @@ Attribute Section: aeabi
         environment: fake.environment,
         start: startBuildStub,
       );
-      final temp = Directory.systemTemp.createTempSync('ctr-hooks-sec-');
-      addTearDown(() => temp.deleteSync(recursive: true));
+      final temp = testFolder('ctr-hooks-sec-');
       final wrapperBin = File(p.join(temp.path, 'ctr-cc-wrapper'))
         ..writeAsStringSync('stub');
       final pkgDir = Directory(p.join(temp.path, 'pkg_wrappers'))

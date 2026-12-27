@@ -17,6 +17,8 @@ import 'package:dartbrew/src/targets/ctr/pipeline.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
+import '../support/test_folder.dart';
+
 final _environment = Platform.environment;
 
 /// How long the driver may take to deliver the periodic callback and to exit.
@@ -38,10 +40,12 @@ Future<({Verdict verdict, int exitCode})> runProgram(
   String? vmFlag,
 }) async {
   final sdk = _environment['CTR_TEST_SDK']!;
-  final directory = await Directory(
-    _environment['CTR_TEST_TMP'] ?? Directory.systemTemp.path,
-  ).createTemp('ctr-async-');
-  addTearDown(() => directory.delete(recursive: true));
+  final directory = _environment['CTR_TEST_TMP'] != null
+      ? await Directory(_environment['CTR_TEST_TMP']!).createTemp('ctr-async-')
+      : testFolder('ctr-async-');
+  if (_environment['CTR_TEST_TMP'] != null) {
+    addTearDown(() => directory.delete(recursive: true));
+  }
   final source = File(p.join(directory.path, 'application.dart'))
     ..writeAsStringSync("import 'dart:async';\n$body");
   final kernel = p.join(directory.path, 'application.dill');
@@ -68,9 +72,14 @@ Future<({Verdict verdict, int exitCode})> runProgram(
     ..writeAsStringSync(identity.runConfig());
   final journal = File(p.join(directory.path, 'journal.log'));
 
+  final hostVm = _environment['CTR_HOST_VM']!;
+  final vmExe = File(hostVm).existsSync()
+      ? p.normalize(p.absolute(hostVm))
+      : hostVm;
   final process = await Process.start(
-    _environment['CTR_HOST_VM']!,
+    vmExe,
     [kernel, config.path, journal.path, if (stop) 'stop-on-input'],
+    workingDirectory: directory.path,
     environment: {'CTR_TEST_VM_FLAG': ?vmFlag},
   );
   final stdoutText = StringBuffer();
@@ -255,7 +264,7 @@ void main() {
           final run = await runProgram(r'''
 import 'dart:io';
 void main() {
-  final dir = Directory.systemTemp.createTempSync();
+  final dir = Directory.current.createTempSync('io-probe-');
   try {
     final file = File('${dir.path}/probe')..writeAsStringSync('io-ready');
     print(file.readAsStringSync());
@@ -293,10 +302,14 @@ void main() {
         () async {
           final sdk = _environment['CTR_TEST_SDK']!;
           final platformPath = _environment['CTR_TEST_PLATFORM']!;
-          final directory = await Directory(
-            _environment['CTR_TEST_TMP'] ?? Directory.systemTemp.path,
-          ).createTemp('ctr-split-jit-');
-          addTearDown(() => directory.delete(recursive: true));
+          final directory = _environment['CTR_TEST_TMP'] != null
+              ? await Directory(
+                  _environment['CTR_TEST_TMP']!,
+                ).createTemp('ctr-split-jit-')
+              : testFolder('ctr-split-jit-');
+          if (_environment['CTR_TEST_TMP'] != null) {
+            addTearDown(() => directory.delete(recursive: true));
+          }
           final source = File(p.join(directory.path, 'application.dart'))
             ..writeAsStringSync(r'''
 import 'dart:isolate';

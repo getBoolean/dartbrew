@@ -7,6 +7,8 @@ import 'package:release_tools/src/build_identity.dart';
 import 'package:release_tools/src/sdk_build.dart';
 import 'package:test/test.dart';
 
+import 'support/test_folder.dart';
+
 import 'support/sample_toolchain.dart';
 
 const pinned = (gcc: '16.1.0', devkitArm: 'r68-1', libctru: '2.7.0-1');
@@ -24,8 +26,7 @@ void main() {
   }) async => stages.add(stage);
 
   setUp(() {
-    directory = Directory.systemTemp.createTempSync('sdk-build-');
-    addTearDown(() => directory.deleteSync(recursive: true));
+    directory = testFolder('sdk-build-');
     stages = [];
     final source = p.join(directory.path, 'sdk');
     final gn = File(p.join(source, 'buildtools', 'gn'))
