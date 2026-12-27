@@ -110,6 +110,12 @@ FILE* OpenKernelFile(const std::string& path, struct stat* st) {
 #endif
 }
 
+struct FileCloser {
+  void operator()(FILE* file) const {
+    if (file != nullptr) std::fclose(file);
+  }
+};
+
 }  // namespace
 
 std::string Sha256Hex(const uint8_t* data, size_t size) {
@@ -179,8 +185,7 @@ bool LoadVerifiedExternalKernel(const std::string& inbox_dir,
   const std::string path =
       inbox_dir + "/" + std::string(expected_sha256) + ".dill";
   struct stat st {};
-  std::unique_ptr<FILE, decltype(&fclose)> file(OpenKernelFile(path, &st),
-                                                fclose);
+  std::unique_ptr<FILE, FileCloser> file(OpenKernelFile(path, &st));
   if (!file) {
     out->error = "Cannot open external kernel file";
     return false;
