@@ -1,0 +1,228 @@
+{
+  "host": "linux-x64",
+  "sdk_archive": "dartbrew-0.1.0-preview.6-linux-x64.zip",
+  "sdk_sha256": "82f4b016b1d6c936d120d6e6ee63cbba2527bc69f284b15e892e3a358aae359c",
+  "sdk_manifest_sha256": "344bca20914daf905aa0849a11865139674e3d35cb9e52a8cb8123c93a6529ed",
+  "files": 2950,
+  "devkitpro": {
+    "devkitARM": "r68-1",
+    "libctru": "2.7.0-1"
+  },
+  "code_generation": {
+    "match": "exact",
+    "sha256": "ba6f396917a3af5259b598f7d799c757ff07dea1cd2cec4efe8b7a2421b57072",
+    "comparable_sha256": "ba6f396917a3af5259b598f7d799c757ff07dea1cd2cec4efe8b7a2421b57072"
+  },
+  "dependency_audit": {
+    "host-dart/bin/utils/gen_snapshot": {
+      "dependencies": [
+        "ld-linux-x86-64.so.2",
+        "libc.so.6",
+        "libdl.so.2",
+        "libm.so.6",
+        "libpthread.so.0"
+      ],
+      "glibc_versions": [
+        "2.12",
+        "2.14",
+        "2.16",
+        "2.17",
+        "2.18",
+        "2.2.5",
+        "2.3",
+        "2.3.2",
+        "2.3.3",
+        "2.4",
+        "2.8",
+        "2.9"
+      ]
+    },
+    "host-dart/bin/dartvm": {
+      "dependencies": [
+        "ld-linux-x86-64.so.2",
+        "libc.so.6",
+        "libdl.so.2",
+        "libm.so.6",
+        "libpthread.so.0"
+      ],
+      "glibc_versions": [
+        "2.10",
+        "2.12",
+        "2.14",
+        "2.16",
+        "2.17",
+        "2.18",
+        "2.2.5",
+        "2.3",
+        "2.3.2",
+        "2.3.3",
+        "2.4",
+        "2.6",
+        "2.8",
+        "2.9"
+      ]
+    },
+    "host-dart/bin/dartcliruntime": {
+      "dependencies": [
+        "ld-linux-x86-64.so.2",
+        "libc.so.6",
+        "libdl.so.2",
+        "libm.so.6",
+        "libpthread.so.0"
+      ],
+      "glibc_versions": [
+        "2.10",
+        "2.12",
+        "2.14",
+        "2.16",
+        "2.17",
+        "2.18",
+        "2.2.5",
+        "2.3",
+        "2.3.2",
+        "2.3.3",
+        "2.4",
+        "2.6",
+        "2.8",
+        "2.9"
+      ]
+    },
+    "host-dart/bin/dartaotruntime": {
+      "dependencies": [
+        "ld-linux-x86-64.so.2",
+        "libc.so.6",
+        "libdl.so.2",
+        "libm.so.6",
+        "libpthread.so.0"
+      ],
+      "glibc_versions": [
+        "2.10",
+        "2.12",
+        "2.14",
+        "2.16",
+        "2.17",
+        "2.18",
+        "2.2.5",
+        "2.3",
+        "2.3.2",
+        "2.3.3",
+        "2.4",
+        "2.6",
+        "2.8",
+        "2.9"
+      ]
+    },
+    "host-dart/bin/dart": {
+      "dependencies": [
+        "ld-linux-x86-64.so.2",
+        "libc.so.6",
+        "libdl.so.2",
+        "libm.so.6",
+        "libpthread.so.0"
+      ],
+      "glibc_versions": [
+        "2.10",
+        "2.12",
+        "2.14",
+        "2.16",
+        "2.17",
+        "2.18",
+        "2.2.5",
+        "2.3",
+        "2.3.2",
+        "2.3.3",
+        "2.4",
+        "2.6",
+        "2.8",
+        "2.9"
+      ]
+    },
+    "bin/ctr-cc-wrapper": {
+      "dependencies": [
+        "libc.so.6"
+      ],
+      "glibc_versions": [
+        "2.14",
+        "2.2.5",
+        "2.3",
+        "2.34"
+      ]
+    },
+    "bin/ctr-kernel": {
+      "dependencies": [
+        "ld-linux-x86-64.so.2",
+        "libc.so.6",
+        "libdl.so.2",
+        "libm.so.6",
+        "libpthread.so.0"
+      ],
+      "glibc_versions": [
+        "2.10",
+        "2.12",
+        "2.14",
+        "2.16",
+        "2.17",
+        "2.18",
+        "2.2.5",
+        "2.3",
+        "2.3.2",
+        "2.3.3",
+        "2.4",
+        "2.6",
+        "2.8",
+        "2.9"
+      ]
+    },
+    "bin/gen_snapshot": {
+      "dependencies": [
+        "ld-linux-x86-64.so.2",
+        "libc.so.6",
+        "libm.so.6"
+      ],
+      "glibc_versions": [
+        "2.14",
+        "2.16",
+        "2.17",
+        "2.18",
+        "2.2.5",
+        "2.28",
+        "2.29",
+        "2.3",
+        "2.3.2",
+        "2.32",
+        "2.33",
+        "2.34",
+        "2.4",
+        "2.7",
+        "2.8",
+        "2.9"
+      ]
+    },
+    "dartbrew": {
+      "dependencies": [
+        "ld-linux-x86-64.so.2",
+        "libc.so.6",
+        "libdl.so.2",
+        "libm.so.6",
+        "libpthread.so.0"
+      ],
+      "glibc_versions": [
+        "2.10",
+        "2.12",
+        "2.14",
+        "2.16",
+        "2.17",
+        "2.18",
+        "2.2.5",
+        "2.3",
+        "2.3.2",
+        "2.3.3",
+        "2.4",
+        "2.6",
+        "2.8",
+        "2.9"
+      ]
+    }
+  },
+  "native_build_checks": "Extracted SDK passed doctor and the native SDK integration suite."
+}

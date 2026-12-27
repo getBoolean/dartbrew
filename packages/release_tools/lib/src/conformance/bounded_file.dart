@@ -8,8 +8,15 @@ import 'package:path/path.dart' as p;
 /// Default byte limit for conformance metadata and test source reads (4 MiB).
 const int defaultMaxTextFileBytes = 4 * 1024 * 1024;
 
+/// Maximum byte size for pinned upstream SDK test sources hashed during
+/// conformance discovery and verification (32 MiB).
+const int maxUpstreamSourceFileBytes = 32 * 1024 * 1024;
+
 /// Maximum compressed chunk fed into gzip decoding per step (4 KiB).
 const int _gzipInputSliceBytes = 4096;
+
+/// Read buffer size when streaming regular files for SHA-256 hashing (64 KiB).
+const int _hashReadChunkBytes = 65536;
 
 /// Returns the SHA-256 digest of [text] with CRLF normalized to LF.
 String normalizedTextDigest(String text) =>
@@ -100,6 +107,63 @@ Uint8List readBoundedBytesSync(
       bytes.add(Uint8List.fromList(Uint8List.sublistView(buffer, 0, count)));
     }
     return bytes.takeBytes();
+  } finally {
+    raf.closeSync();
+  }
+}
+
+/// Synchronously computes the SHA-256 hex digest of a regular [file] by
+/// streaming chunks up to [maxBytes] without buffering the file in memory.
+///
+/// Rejects symlinks and non-regular files; callers that permit symlinked
+/// roots must resolve them before calling.
+String sha256RegularFileSync(
+  File file, {
+  int maxBytes = maxUpstreamSourceFileBytes,
+}) {
+  RangeError.checkNotNegative(maxBytes, 'maxBytes');
+  final entityType = FileSystemEntity.typeSync(file.path, followLinks: false);
+  if (entityType != FileSystemEntityType.file) {
+    throw FileSystemException(
+      'Expected a regular file (found $entityType)',
+      file.path,
+    );
+  }
+  final stat = file.statSync();
+  if (stat.type != FileSystemEntityType.file) {
+    throw FileSystemException(
+      'Expected a regular file (found ${stat.type})',
+      file.path,
+    );
+  }
+  if (stat.size > maxBytes) {
+    throw FormatException(
+      'File exceeds $maxBytes-byte limit (${stat.size} bytes): ${file.path}',
+    );
+  }
+  final raf = file.openSync(mode: FileMode.read);
+  try {
+    late final Digest digest;
+    final hasher = sha256.startChunkedConversion(
+      ChunkedConversionSink<Digest>.withCallback((chunks) {
+        digest = chunks.single;
+      }),
+    );
+    final buffer = Uint8List(_hashReadChunkBytes);
+    var total = 0;
+    while (true) {
+      final count = raf.readIntoSync(buffer);
+      if (count == 0) break;
+      total += count;
+      if (total > maxBytes) {
+        throw FormatException(
+          'File exceeds $maxBytes-byte limit while reading: ${file.path}',
+        );
+      }
+      hasher.addSlice(buffer, 0, count, false);
+    }
+    hasher.close();
+    return digest.toString();
   } finally {
     raf.closeSync();
   }

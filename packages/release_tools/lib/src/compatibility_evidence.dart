@@ -471,8 +471,12 @@ VerifiedArchive openVerifiedArchive(File file) {
   final stream = InputFileStream(file.path);
   try {
     final length = stream.totalLength;
-    final digestSink = _DigestSink();
-    final hasher = sha256.startChunkedConversion(digestSink);
+    late final Digest digest;
+    final hasher = sha256.startChunkedConversion(
+      ChunkedConversionSink<Digest>.withCallback((chunks) {
+        digest = chunks.single;
+      }),
+    );
     final buffer = Uint8List(65536);
     var totalRead = 0;
     while (true) {
@@ -489,21 +493,11 @@ VerifiedArchive openVerifiedArchive(File file) {
     }
     hasher.close();
     stream.reset();
-    return VerifiedArchive._(stream, digestSink.value!.toString(), name);
+    return VerifiedArchive._(stream, digest.toString(), name);
   } catch (_) {
     stream.closeSync();
     rethrow;
   }
-}
-
-final class _DigestSink implements Sink<Digest> {
-  Digest? value;
-
-  @override
-  void add(Digest data) => value = data;
-
-  @override
-  void close() {}
 }
 
 bool _hasUnicodePathExtraField(Uint8List? extraField) {
