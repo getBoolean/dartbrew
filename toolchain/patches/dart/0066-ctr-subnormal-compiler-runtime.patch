@@ -1,0 +1,620 @@
+diff --git a/runtime/vm/compiler/backend/evaluator.cc b/runtime/vm/compiler/backend/evaluator.cc
+index 0a6a1aec..a454b935 100644
+--- a/runtime/vm/compiler/backend/evaluator.cc
++++ b/runtime/vm/compiler/backend/evaluator.cc
+@@ -7,6 +7,144 @@
+ 
+ namespace dart {
+ 
++#if defined(DART_HOST_OS_CTR)
++template <typename Word, typename T>
++static T ClearSignBit(T value) {
++  static_assert(sizeof(T) == sizeof(Word));
++  Word bits;
++  __builtin_memcpy(&bits, &value, sizeof(bits));
++  bits &= ~(Word{1} << (sizeof(Word) * 8 - 1));
++  __builtin_memcpy(&value, &bits, sizeof(value));
++  return value;
++}
++
++template <typename Word, typename T>
++static T FlipSignBit(T value) {
++  static_assert(sizeof(T) == sizeof(Word));
++  Word bits;
++  __builtin_memcpy(&bits, &value, sizeof(bits));
++  bits ^= Word{1} << (sizeof(Word) * 8 - 1);
++  __builtin_memcpy(&value, &bits, sizeof(value));
++  return value;
++}
++
++static double DoubleAbs(double value) {
++  return ClearSignBit<uint64_t>(value);
++}
++static double DoubleNegate(double value) {
++  return FlipSignBit<uint64_t>(value);
++}
++static double DoubleAdd(double left, double right) {
++  return CtrDoubleAdd(left, right);
++}
++static double DoubleSub(double left, double right) {
++  return CtrDoubleSub(left, right);
++}
++static double DoubleMul(double left, double right) {
++  return CtrDoubleMul(left, right);
++}
++static double DoubleDiv(double left, double right) {
++  return CtrDoubleDiv(left, right);
++}
++static double DoubleMin(double left, double right) {
++  UNREACHABLE();
++}
++static double DoubleMax(double left, double right) {
++  UNREACHABLE();
++}
++static float NarrowDouble(double value) {
++  return CtrNarrowDouble(value);
++}
++static double WidenFloat(float value) {
++  return CtrWidenFloat(value);
++}
++static float FloatAbs(float value) {
++  return ClearSignBit<uint32_t>(value);
++}
++static float FloatNegate(float value) {
++  return FlipSignBit<uint32_t>(value);
++}
++static float FloatAdd(float left, float right) {
++  return CtrFloatAdd(left, right);
++}
++static float FloatSub(float left, float right) {
++  return CtrFloatSub(left, right);
++}
++static float FloatMul(float left, float right) {
++  return CtrFloatMul(left, right);
++}
++static float FloatDiv(float left, float right) {
++  return CtrFloatDiv(left, right);
++}
++static float FloatSqrt(float value) {
++  return CtrNarrowDouble(CtrDoubleSqrt(CtrWidenFloat(value)));
++}
++static float FloatMin(float left, float right) {
++  UNREACHABLE();
++}
++static float FloatMax(float left, float right) {
++  UNREACHABLE();
++}
++#else
++static double DoubleAbs(double value) {
++  return fabs(value);
++}
++static double DoubleNegate(double value) {
++  return -value;
++}
++static double DoubleAdd(double left, double right) {
++  return left + right;
++}
++static double DoubleSub(double left, double right) {
++  return left - right;
++}
++static double DoubleMul(double left, double right) {
++  return left * right;
++}
++static double DoubleDiv(double left, double right) {
++  return Utils::DivideAllowZero(left, right);
++}
++static double DoubleMin(double left, double right) {
++  return fmin(left, right);
++}
++static double DoubleMax(double left, double right) {
++  return fmax(left, right);
++}
++static float NarrowDouble(double value) {
++  return static_cast<float>(value);
++}
++static double WidenFloat(float value) {
++  return static_cast<double>(value);
++}
++static float FloatAbs(float value) {
++  return fabsf(value);
++}
++static float FloatNegate(float value) {
++  return -value;
++}
++static float FloatAdd(float left, float right) {
++  return left + right;
++}
++static float FloatSub(float left, float right) {
++  return left - right;
++}
++static float FloatMul(float left, float right) {
++  return left * right;
++}
++static float FloatDiv(float left, float right) {
++  return Utils::DivideAllowZero(left, right);
++}
++static float FloatSqrt(float value) {
++  return sqrtf(value);
++}
++static float FloatMin(float left, float right) {
++  return fminf(left, right);
++}
++static float FloatMax(float left, float right) {
++  return fmaxf(left, right);
++}
++#endif
++
+ static IntegerPtr BinaryIntegerEvaluateRaw(const Integer& left,
+                                            const Integer& right,
+                                            Token::Kind token_kind) {
+@@ -205,9 +343,9 @@ double Evaluator::EvaluateUnaryDoubleOp(const double value,
+   if (representation == kUnboxedDouble) {
+     switch (token_kind) {
+       case Token::kABS:
+-        return fabs(value);
++        return DoubleAbs(value);
+       case Token::kNEGATE:
+-        return -value;
++        return DoubleNegate(value);
+       case Token::kSQRT:
+ #if defined(DART_HOST_OS_CTR)
+         return CtrDoubleSqrt(value);
+@@ -215,7 +353,7 @@ double Evaluator::EvaluateUnaryDoubleOp(const double value,
+         return sqrt(value);
+ #endif
+       case Token::kSQUARE:
+-        return value * value;
++        return DoubleMul(value, value);
+       case Token::kTRUNCATE:
+ #if defined(DART_HOST_OS_CTR)
+         return CtrLibmTrunc(value);
+@@ -239,19 +377,20 @@ double Evaluator::EvaluateUnaryDoubleOp(const double value,
+     }
+   } else {
+     ASSERT(representation == kUnboxedFloat);
++    const float narrowed = NarrowDouble(value);
+     switch (token_kind) {
+       case Token::kABS:
+-        return fabsf(static_cast<float>(value));
++        return WidenFloat(FloatAbs(narrowed));
+       case Token::kNEGATE:
+-        return -static_cast<float>(value);
++        return WidenFloat(FloatNegate(narrowed));
+       case Token::kRECIPROCAL:
+-        return 1.0f / static_cast<float>(value);
++        return WidenFloat(FloatDiv(1.0f, narrowed));
+       case Token::kRECIPROCAL_SQRT:
+-        return sqrtf(1.0f / static_cast<float>(value));
++        return WidenFloat(FloatSqrt(FloatDiv(1.0f, narrowed)));
+       case Token::kSQRT:
+-        return sqrtf(static_cast<float>(value));
++        return WidenFloat(FloatSqrt(narrowed));
+       case Token::kSQUARE:
+-        return static_cast<float>(value) * static_cast<float>(value);
++        return WidenFloat(FloatMul(narrowed, narrowed));
+       default:
+         UNREACHABLE();
+     }
+@@ -265,36 +404,37 @@ double Evaluator::EvaluateBinaryDoubleOp(const double left,
+   if (representation == kUnboxedDouble) {
+     switch (token_kind) {
+       case Token::kADD:
+-        return left + right;
++        return DoubleAdd(left, right);
+       case Token::kSUB:
+-        return left - right;
++        return DoubleSub(left, right);
+       case Token::kMUL:
+-        return left * right;
++        return DoubleMul(left, right);
+       case Token::kDIV:
+-        return Utils::DivideAllowZero(left, right);
++        return DoubleDiv(left, right);
+       case Token::kMIN:
+-        return fmin(left, right);
++        return DoubleMin(left, right);
+       case Token::kMAX:
+-        return fmax(left, right);
++        return DoubleMax(left, right);
+       default:
+         UNREACHABLE();
+     }
+   } else {
+     ASSERT(representation == kUnboxedFloat);
++    const float narrowed_left = NarrowDouble(left);
++    const float narrowed_right = NarrowDouble(right);
+     switch (token_kind) {
+       case Token::kADD:
+-        return static_cast<float>(left) + static_cast<float>(right);
++        return WidenFloat(FloatAdd(narrowed_left, narrowed_right));
+       case Token::kSUB:
+-        return static_cast<float>(left) - static_cast<float>(right);
++        return WidenFloat(FloatSub(narrowed_left, narrowed_right));
+       case Token::kMUL:
+-        return static_cast<float>(left) * static_cast<float>(right);
++        return WidenFloat(FloatMul(narrowed_left, narrowed_right));
+       case Token::kDIV:
+-        return Utils::DivideAllowZero(static_cast<float>(left),
+-                                      static_cast<float>(right));
++        return WidenFloat(FloatDiv(narrowed_left, narrowed_right));
+       case Token::kMIN:
+-        return fminf(static_cast<float>(left), static_cast<float>(right));
++        return WidenFloat(FloatMin(narrowed_left, narrowed_right));
+       case Token::kMAX:
+-        return fmaxf(static_cast<float>(left), static_cast<float>(right));
++        return WidenFloat(FloatMax(narrowed_left, narrowed_right));
+       default:
+         UNREACHABLE();
+     }
+@@ -327,8 +467,12 @@ bool Evaluator::ToIntegerConstant(Value* value, int64_t* result) {
+   const Object& constant = value->BoundConstant();
+   if (constant.IsDouble()) {
+     const Double& double_constant = Double::Cast(constant);
++#if defined(DART_HOST_OS_CTR)
++    return CtrTryDoubleToInt64(double_constant.value(), result);
++#else
+     *result = Utils::SafeDoubleToInt<int64_t>(double_constant.value());
+     return (static_cast<double>(*result) == double_constant.value());
++#endif
+   } else if (constant.IsInteger()) {
+     *result = Integer::Cast(constant).Value();
+     return true;
+diff --git a/runtime/vm/compiler/backend/il.cc b/runtime/vm/compiler/backend/il.cc
+index e0c02931..4f2192ed 100644
+--- a/runtime/vm/compiler/backend/il.cc
++++ b/runtime/vm/compiler/backend/il.cc
+@@ -33,6 +33,9 @@
+ #include "vm/compiler/runtime_api.h"
+ #include "vm/constants.h"
+ #include "vm/cpu.h"
++#if defined(DART_HOST_OS_CTR)
++#include "vm/ctr_double_helpers.h"
++#endif
+ #include "vm/dart_entry.h"
+ #include "vm/object.h"
+ #include "vm/object_store.h"
+@@ -49,6 +52,22 @@
+ 
+ namespace dart {
+ 
++static float NarrowToFloat(double value) {
++#if defined(DART_HOST_OS_CTR)
++  return CtrNarrowDouble(value);
++#else
++  return static_cast<float>(value);
++#endif
++}
++
++static double NarrowToFloatAsDouble(double value) {
++#if defined(DART_HOST_OS_CTR)
++  return CtrWidenFloat(CtrNarrowDouble(value));
++#else
++  return static_cast<float>(value);
++#endif
++}
++
+ DEFINE_FLAG(bool,
+             propagate_ic_data,
+             true,
+@@ -2393,7 +2412,7 @@ Definition* DoubleToFloatInstr::Canonicalize(FlowGraph* flow_graph) {
+   }
+   if (value()->BindsToConstant() && value()->BoundConstant().IsDouble()) {
+     double narrowed_val =
+-        static_cast<float>(Double::Cast(value()->BoundConstant()).value());
++        NarrowToFloatAsDouble(Double::Cast(value()->BoundConstant()).value());
+     return flow_graph->GetConstant(
+         Double::ZoneHandle(Double::NewCanonical(narrowed_val)), kUnboxedFloat);
+   }
+@@ -3574,12 +3593,13 @@ Definition* UnboxInstr::Canonicalize(FlowGraph* flow_graph) {
+   if (representation() == kUnboxedFloat && value()->BindsToConstant()) {
+     const Object& val = value()->BoundConstant();
+     if (val.IsInteger()) {
+-      double narrowed_val = static_cast<float>(Integer::Cast(val).ToDouble());
++      double narrowed_val =
++          NarrowToFloatAsDouble(Integer::Cast(val).ToDouble());
+       return flow_graph->GetConstant(
+           Double::ZoneHandle(Double::NewCanonical(narrowed_val)),
+           kUnboxedFloat);
+     } else if (val.IsDouble()) {
+-      double narrowed_val = static_cast<float>(Double::Cast(val).value());
++      double narrowed_val = NarrowToFloatAsDouble(Double::Cast(val).value());
+       return flow_graph->GetConstant(
+           Double::ZoneHandle(Double::NewCanonical(narrowed_val)),
+           kUnboxedFloat);
+@@ -9083,8 +9103,10 @@ Definition* SimdOpInstr::Canonicalize(FlowGraph* flow_graph) {
+     const Object& w = InputAt(3)->BoundConstant();
+     if (x.IsDouble() && y.IsDouble() && z.IsDouble() && w.IsDouble()) {
+       Float32x4& result = Float32x4::Handle(Float32x4::New(
+-          Double::Cast(x).value(), Double::Cast(y).value(),
+-          Double::Cast(z).value(), Double::Cast(w).value(), Heap::kOld));
++          NarrowToFloat(Double::Cast(x).value()),
++          NarrowToFloat(Double::Cast(y).value()),
++          NarrowToFloat(Double::Cast(z).value()),
++          NarrowToFloat(Double::Cast(w).value()), Heap::kOld));
+       result ^= result.Canonicalize(Thread::Current());
+       return flow_graph->GetConstant(result, kUnboxedFloat32x4);
+     }
+diff --git a/runtime/vm/compiler/backend/il_arm.cc b/runtime/vm/compiler/backend/il_arm.cc
+index d4c4f6be..780a3046 100644
+--- a/runtime/vm/compiler/backend/il_arm.cc
++++ b/runtime/vm/compiler/backend/il_arm.cc
+@@ -17,6 +17,9 @@
+ #include "vm/compiler/ffi/native_calling_convention.h"
+ #include "vm/compiler/jit/compiler.h"
+ #include "vm/cpu.h"
++#if defined(DART_HOST_OS_CTR)
++#include "vm/ctr_double_helpers.h"
++#endif
+ #include "vm/dart_entry.h"
+ #include "vm/instructions.h"
+ #include "vm/object_store.h"
+@@ -32,6 +35,16 @@
+ 
+ namespace dart {
+ 
++// ConstantInstr narrows on the host compiler, unlike HashDoubleOpInstr which
++// emits target ARMv6K instructions when TargetCPUFeatures::armv6k() is true.
++static float NarrowToFloat(double value) {
++#if defined(DART_HOST_OS_CTR)
++  return CtrNarrowDouble(value);
++#else
++  return static_cast<float>(value);
++#endif
++}
++
+ // Generic summary for call instructions that have all arguments pushed
+ // on the stack and return the result in a fixed location depending on
+ // the return value (R0, Location::Pair(R0, R1) or Q0).
+@@ -905,7 +918,7 @@ void ConstantInstr::EmitMoveToLocation(FlowGraphCompiler* compiler,
+       case kUnboxedFloat:
+         __ LoadSImmediate(
+             EvenSRegisterOf(EvenDRegisterOf(destination.fpu_reg())),
+-            Double::Cast(value_).value());
++            NarrowToFloat(Double::Cast(value_).value()));
+         break;
+       case kUnboxedDouble:
+         ASSERT(tmp != kNoRegister);
+@@ -960,7 +973,7 @@ void ConstantInstr::EmitMoveToLocation(FlowGraphCompiler* compiler,
+           tmp, pair_index == 0 ? Utils::Low32Bits(v) : Utils::High32Bits(v));
+     } else if (representation() == kUnboxedFloat) {
+       int32_t float_bits =
+-          bit_cast<int32_t, float>(Double::Cast(value_).value());
++          bit_cast<int32_t, float>(NarrowToFloat(Double::Cast(value_).value()));
+       __ LoadImmediate(tmp, float_bits);
+     } else {
+       ASSERT(representation() == kTagged);
+@@ -6342,6 +6355,17 @@ void HashDoubleOpInstr::EmitNativeCode(FlowGraphCompiler* compiler) {
+   __ AndImmediate(temp, temp, 0x7FF00000);
+   __ CompareImmediate(temp, 0x7FF00000);
+   __ b(&hash_double_value, EQ);  // is_infinity or nan
++  if (TargetCPUFeatures::armv6k()) {
++    // VFPv2 in flush-to-zero mode treats subnormals as 0.0 in vcmpd below,
++    // which would hash every subnormal as integer 0 instead of its double bits.
++    compiler::Label not_subnormal;
++    __ CompareImmediate(temp, 0);
++    __ b(&not_subnormal, NE);
++    __ vmovrrd(temp1, temp, value);
++    __ orrs(temp1, temp1, compiler::Operand(temp, LSL, 1));
++    __ b(&hash_double_value, NE);
++    __ Bind(&not_subnormal);
++  }
+ 
+   compiler::Label slow_path;
+   __ Bind(&try_convert);
+diff --git a/runtime/vm/ctr_double_helpers.cc b/runtime/vm/ctr_double_helpers.cc
+index 1841a268..deea3b06 100644
+--- a/runtime/vm/ctr_double_helpers.cc
++++ b/runtime/vm/ctr_double_helpers.cc
+@@ -125,6 +125,10 @@ extern "C" double CtrDoubleDiv(double left, double right) {
+ }
+ #else
+ // Host precompiler/simulator implementation, never linked into CTR binaries.
++float CtrFloatMul(float a, float b) { return a * b; }
++float CtrFloatDiv(float a, float b) { return a / b; }
++float CtrNarrowDouble(double value) { return static_cast<float>(value); }
++double CtrWidenFloat(float value) { return static_cast<double>(value); }
+ extern "C" double CtrDoubleMul(double left, double right) { return left * right; }
+ extern "C" double CtrDoubleDiv(double left, double right) { return left / right; }
+ #endif
+@@ -143,24 +147,31 @@ extern "C" int CtrDoubleCompare(double left, double right) {
+   return less ? -1 : 1;
+ }
+ 
++bool CtrTryDoubleToInt64(double value, int64_t* result) {
++  constexpr double kMinInt64 = -9223372036854775808.0;          // -2^63 (exact)
++  constexpr double kMaxInt64Exclusive = 9223372036854775808.0;  // +2^63 (exact)
++  if (!(CtrDoubleCompare(kMinInt64, value) <= 0 &&
++        CtrDoubleCompare(value, kMaxInt64Exclusive) < 0)) {
++    return false;
++  }
++  const int64_t int_value = static_cast<int64_t>(value);
++  if (CtrDoubleCompare(static_cast<double>(int_value), value) != 0) {
++    return false;
++  }
++  *result = int_value;
++  return true;
++}
++
+ extern "C" void CtrFloatConvert(uint32_t* words, intptr_t narrow) {
+   if (narrow) {
+     double value;
+     __builtin_memcpy(&value, words, sizeof(value));
+-#if defined(__3DS__)
+     const float result = CtrNarrowDouble(value);
+-#else
+-    const float result = static_cast<float>(value);
+-#endif
+     __builtin_memcpy(words, &result, sizeof(result));
+   } else {
+     float value;
+     __builtin_memcpy(&value, words, sizeof(value));
+-#if defined(__3DS__)
+     const double result = CtrWidenFloat(value);
+-#else
+-    const double result = static_cast<double>(value);
+-#endif
+     __builtin_memcpy(words, &result, sizeof(result));
+   }
+ }
+diff --git a/runtime/vm/ctr_double_helpers.h b/runtime/vm/ctr_double_helpers.h
+index db42e44c..ce9f7dfb 100644
+--- a/runtime/vm/ctr_double_helpers.h
++++ b/runtime/vm/ctr_double_helpers.h
+@@ -41,12 +41,14 @@ extern "C" int CtrDoubleCompare(double left, double right);
+ 
+ float CtrFloatAdd(float a, float b);
+ float CtrFloatSub(float a, float b);
+-#if defined(__3DS__)
+ float CtrFloatMul(float a, float b);
+ float CtrFloatDiv(float a, float b);
+ float CtrNarrowDouble(double value);
+ double CtrWidenFloat(float value);
+-#endif
++
++// Converts [value] to int64_t only when it is an exact integer in
++// [-2^63, 2^63). Leaves [result] unchanged on failure.
++bool CtrTryDoubleToInt64(double value, int64_t* result);
+ 
+ // Converts an eight-byte scratch slot in place; narrowing writes its low word.
+ extern "C" void CtrFloatConvert(uint32_t* words, intptr_t narrow);
+diff --git a/runtime/vm/deferred_objects.cc b/runtime/vm/deferred_objects.cc
+index 1a738a94..73b19d5f 100644
+--- a/runtime/vm/deferred_objects.cc
++++ b/runtime/vm/deferred_objects.cc
+@@ -12,6 +12,9 @@
+ #include "vm/flags.h"
+ #include "vm/object.h"
+ #include "vm/object_store.h"
++#if defined(DART_HOST_OS_CTR)
++#include "vm/ctr_double_helpers.h"
++#endif
+ 
+ namespace dart {
+ 
+@@ -485,9 +488,15 @@ void DeferredObject::Fill() {
+                   static_cast<uint64_t>(Integer::Cast(value).Value()));
+               break;
+             case kTypedDataFloat32ArrayCid:
++#if defined(DART_HOST_OS_CTR)
++              typed_data.SetFloat32(
++                  element_offset,
++                  CtrNarrowDouble(Double::Cast(value).value()));
++#else
+               typed_data.SetFloat32(
+                   element_offset,
+                   static_cast<float>(Double::Cast(value).value()));
++#endif
+               break;
+             case kTypedDataFloat64ArrayCid:
+               typed_data.SetFloat64(element_offset,
+diff --git a/runtime/vm/deopt_instructions.h b/runtime/vm/deopt_instructions.h
+index 296c65d3..89a277c7 100644
+--- a/runtime/vm/deopt_instructions.h
++++ b/runtime/vm/deopt_instructions.h
+@@ -16,6 +16,9 @@
+ #include "vm/runtime_entry.h"
+ #include "vm/stack_frame.h"
+ #include "vm/thread.h"
++#if defined(DART_HOST_OS_CTR)
++#include "vm/ctr_double_helpers.h"
++#endif
+ 
+ namespace dart {
+ 
+@@ -161,8 +164,13 @@ class DeoptContext : public MallocAllocated {
+   }
+ 
+   void DeferMaterialization(float value, DoublePtr* slot) {
++#if defined(DART_HOST_OS_CTR)
++    const double widened = CtrWidenFloat(value);
++#else
++    const double widened = value;
++#endif
+     deferred_slots_ = new DeferredDouble(
+-        value, reinterpret_cast<ObjectPtr*>(slot), deferred_slots_);
++        widened, reinterpret_cast<ObjectPtr*>(slot), deferred_slots_);
+   }
+ 
+   void DeferMaterialization(double value, DoublePtr* slot) {
+@@ -360,7 +368,7 @@ struct RegisterReader<Register, T> {
+ 
+ template <>
+ struct RegisterReader<FpuRegister, float> {
+-  static double Read(DeoptContext* context, FpuRegister reg) {
++  static float Read(DeoptContext* context, FpuRegister reg) {
+     return context->FpuRegisterValueAsFloat(reg);
+   }
+ };
+diff --git a/runtime/vm/exceptions.cc b/runtime/vm/exceptions.cc
+index 56298bbc..02abc877 100644
+--- a/runtime/vm/exceptions.cc
++++ b/runtime/vm/exceptions.cc
+@@ -26,6 +26,9 @@
+ #include "vm/stack_frame.h"
+ #include "vm/stub_code.h"
+ #include "vm/symbols.h"
++#if defined(DART_HOST_OS_CTR)
++#include "vm/ctr_double_helpers.h"
++#endif
+ 
+ namespace dart {
+ 
+@@ -215,7 +218,11 @@ class ExceptionHandlerFinder : public StackResource {
+           break;
+ 
+         case CatchEntryMove::SourceKind::kFloatSlot:
++#if defined(DART_HOST_OS_CTR)
++          value = Double::New(CtrWidenFloat(*SlotAt<float>(fp, move.src_slot())));
++#else
+           value = Double::New(*SlotAt<float>(fp, move.src_slot()));
++#endif
+           break;
+ 
+         case CatchEntryMove::SourceKind::kDoubleSlot:
+diff --git a/runtime/vm/object.cc b/runtime/vm/object.cc
+index 045f737c..3a94b9d2 100644
+--- a/runtime/vm/object.cc
++++ b/runtime/vm/object.cc
+@@ -15,6 +15,7 @@
+ #include "platform/unicode.h"
+ #if defined(DART_HOST_OS_CTR)
+ #include "unicode/ustring.h"
++#include "vm/ctr_double_helpers.h"
+ #include "vm/exceptions.h"
+ #endif
+ #include "vm/bit_vector.h"
+@@ -24056,7 +24057,11 @@ bool Double::OperatorEquals(const Instance& other) const {
+   if (!other.IsDouble()) {
+     return false;
+   }
++#if defined(DART_HOST_OS_CTR)
++  return CtrDoubleCompare(this->value(), Double::Cast(other).value()) == 0;
++#else
+   return this->value() == Double::Cast(other).value();
++#endif
+ }
+ 
+ bool Double::CanonicalizeEquals(const Instance& other) const {
+diff --git a/runtime/vm/runtime_entry.cc b/runtime/vm/runtime_entry.cc
+index d17547a8..051f0001 100644
+--- a/runtime/vm/runtime_entry.cc
++++ b/runtime/vm/runtime_entry.cc
+@@ -5337,11 +5337,18 @@ static void CopySavedRegisters(uword saved_registers_address,
+ 
+ extern "C" bool DLRT_TryDoubleAsInteger(Thread* thread) {
+   double value = thread->unboxed_double_runtime_arg();
++#if defined(DART_HOST_OS_CTR)
++  int64_t int_value = 0;
++  if (!CtrTryDoubleToInt64(value, &int_value)) {
++    return false;
++  }
++#else
+   int64_t int_value = static_cast<int64_t>(value);
+   double converted_double = static_cast<double>(int_value);
+   if (converted_double != value) {
+     return false;
+   }
++#endif
+   thread->set_unboxed_int64_runtime_arg(int_value);
+   return true;
+ }
