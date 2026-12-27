@@ -9,6 +9,19 @@ import '../../sdk/sdk.dart' show fileDigest;
 import 'elf_audit.dart';
 import 'native_config.dart' show ctrSymbolNamePattern;
 
+/// Fixed process C runtime symbols exported unconditionally by
+/// `ResolveProcessSymbol` in `runtime/ctr/source/loader.cc`.
+const ctrBaselineProcessSymbols = <String>{
+  'calloc',
+  'fflush',
+  'free',
+  'malloc',
+  'printf',
+  'putchar',
+  'puts',
+  'realloc',
+};
+
 /// Fixed C runtime and ARMv6K libgcc helper baseline exported whenever an
 /// application packages one or more loadable `.so` libraries.
 const ctrSharedObjectBaselineSymbols = <String>{

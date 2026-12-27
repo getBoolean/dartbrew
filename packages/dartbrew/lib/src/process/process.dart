@@ -159,8 +159,16 @@ final class BuildProcesses {
   }
 
   /// Runs a native tool to completion and returns its stdout.
-  Future<String> run(String executable, List<String> arguments) async {
-    final process = await start(executable, arguments);
+  Future<String> run(
+    String executable,
+    List<String> arguments, {
+    String? workingDirectory,
+  }) async {
+    final process = await start(
+      executable,
+      arguments,
+      workingDirectory: workingDirectory,
+    );
     final (out, err, code) = await (
       process.stdout.transform(const Utf8Decoder(allowMalformed: true)).join(),
       process.stderr.transform(const Utf8Decoder(allowMalformed: true)).join(),

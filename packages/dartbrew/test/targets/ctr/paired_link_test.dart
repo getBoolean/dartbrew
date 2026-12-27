@@ -786,4 +786,364 @@ void main() {
       throwsA(isA<DartbrewException>()),
     );
   });
+
+  test(
+    'uploadSplitJit stages runner and dill in one session and launches runner',
+    () async {
+      await writeKey(secret);
+      final kernelBytes = [
+        0x90,
+        0xab,
+        0xcd,
+        0xef,
+        ...utf8.encode('app-kernel'),
+      ];
+      final kernel = await File(
+        '${keys.path}/app.dill',
+      ).writeAsBytes(kernelBytes);
+      final runnerDigest = sha256.convert(utf8.encode('3DSX')).toString();
+      final kernelDigest = sha256.convert(kernelBytes).toString();
+      final requests = <String>[];
+      final serving = () async {
+        await for (final socket in server.take(1)) {
+          final nonce = 'a' * 32;
+          socket.write('220 dartbrew-link\r\n');
+          await for (final line in _lines(socket)) {
+            requests.add(line);
+            if (await handleMutualLogin(socket, line, nonce) != null) continue;
+            if (line == 'SITE PUTZ $runnerDigest 4') {
+              socket.write('200 ready\r\n');
+            } else if (line ==
+                'SITE PUTZ $kernelDigest ${kernelBytes.length} dill') {
+              socket.write('200 ready\r\n');
+            } else if (line.startsWith('SITE RUN ')) {
+              final fields = line.split(' ');
+              expect(fields[3], runnerDigest);
+              socket.write('200 Launch scheduled\r\n');
+            } else {
+              socket.write('530 Unexpected: $line\r\n');
+            }
+          }
+          socket.destroy();
+        }
+      }();
+      await link.uploadSplitJit(
+        host,
+        runner: app,
+        kernel: kernel,
+        arguments: const ['--ctr-run=schema=2'],
+      );
+      await serving;
+      expect(requests.where((s) => s.startsWith('SITE PUTZ ')), [
+        'SITE PUTZ $runnerDigest 4',
+        'SITE PUTZ $kernelDigest ${kernelBytes.length} dill',
+      ]);
+      expect(requests.where((s) => s.startsWith('SITE RUN ')), hasLength(1));
+    },
+  );
+
+  test(
+    'uploadSplitJit fails loudly with upgrade prompt on older dartbrew-link',
+    () async {
+      await writeKey(secret);
+      final kernelBytes = [0x90, 0xab, 0xcd, 0xef, ...utf8.encode('old-link')];
+      final kernel = await File(
+        '${keys.path}/old.dill',
+      ).writeAsBytes(kernelBytes);
+      final runnerDigest = sha256.convert(utf8.encode('3DSX')).toString();
+      final kernelDigest = sha256.convert(kernelBytes).toString();
+      var sessions = 0;
+      final serving = () async {
+        await for (final socket in server.take(1)) {
+          sessions++;
+          final nonce = 'a' * 32;
+          socket.write('220 dartbrew-link\r\n');
+          await for (final line in _lines(socket)) {
+            if (await handleMutualLogin(socket, line, nonce) != null) continue;
+            if (line == 'SITE PUTZ $runnerDigest 4') {
+              socket.write('200 ready\r\n');
+            } else if (line ==
+                'SITE PUTZ $kernelDigest ${kernelBytes.length} dill') {
+              socket.write('502 Unsupported\r\n');
+            } else if (line ==
+                'SITE PUT $kernelDigest ${kernelBytes.length} dill') {
+              socket.write('501 Invalid upload arguments\r\n');
+            } else {
+              socket.write('530 Unexpected\r\n');
+            }
+          }
+          socket.destroy();
+        }
+      }();
+      await expectLater(
+        link.uploadSplitJit(host, runner: app, kernel: kernel),
+        throwsA(
+          isA<DartbrewException>().having(
+            (e) => e.message,
+            'message',
+            allOf(contains('older dartbrew-link'), contains('Update')),
+          ),
+        ),
+      );
+      await serving;
+      expect(sessions, 1);
+    },
+  );
+
+  test(
+    'uploadSplitJit never replays SITE RUN after ambiguous disconnect',
+    () async {
+      await writeKey(secret);
+      final kernelBytes = [0x90, 0xab, 0xcd, 0xef, ...utf8.encode('drop-run')];
+      final kernel = await File(
+        '${keys.path}/drop.dill',
+      ).writeAsBytes(kernelBytes);
+      final runnerDigest = sha256.convert(utf8.encode('3DSX')).toString();
+      final kernelDigest = sha256.convert(kernelBytes).toString();
+      var runCount = 0;
+      final serving = () async {
+        final socket = await server.first;
+        final nonce = 'a' * 32;
+        socket.write('220 dartbrew-link\r\n');
+        await for (final line in _lines(socket)) {
+          if (await handleMutualLogin(socket, line, nonce) != null) continue;
+          if (line == 'SITE PUTZ $runnerDigest 4' ||
+              line == 'SITE PUTZ $kernelDigest ${kernelBytes.length} dill') {
+            socket.write('200 ready\r\n');
+          } else if (line.startsWith('SITE RUN ')) {
+            runCount++;
+            socket.destroy();
+            break;
+          }
+        }
+      }();
+      await expectLater(
+        link.uploadSplitJit(host, runner: app, kernel: kernel),
+        throwsA(
+          isA<DartbrewException>().having(
+            (e) => e.message,
+            'message',
+            contains('Launch unconfirmed'),
+          ),
+        ),
+      );
+      await serving;
+      expect(runCount, 1);
+    },
+  );
+
+  test(
+    'uploadSplitJit streams compressed dill with cached runner and scales progress to kernel size',
+    () async {
+      await writeKey(secret);
+      final runnerBytes = List<int>.filled(64 * 1024, 0x41);
+      final cachedRunner = await File(
+        '${keys.path}/runner.3dsx',
+      ).writeAsBytes(runnerBytes);
+      final kernelBytes = [0x90, 0xab, 0xcd, 0xef, ...utf8.encode('k' * 2000)];
+      final kernel = await File(
+        '${keys.path}/warm-runner.dill',
+      ).writeAsBytes(kernelBytes);
+      final runnerDigest = sha256.convert(runnerBytes).toString();
+      final kernelDigest = sha256.convert(kernelBytes).toString();
+      final dataPort = server.port + 1;
+      final dataServer = await ServerSocket.bind(host, dataPort);
+      final dataSockets = StreamIterator(dataServer);
+      addTearDown(() async {
+        await dataSockets.cancel();
+        await dataServer.close();
+      });
+      final received = <int>[];
+      final progress = <(int, int)>[];
+      var runCount = 0;
+
+      final serving = () async {
+        await for (final socket in server.take(1)) {
+          final nonce = '3' * 32;
+          socket.write('220 dartbrew-link\r\n');
+          await for (final line in _lines(socket)) {
+            if (await handleMutualLogin(socket, line, nonce) != null) continue;
+            if (line == 'SITE PUTZ $runnerDigest ${runnerBytes.length}') {
+              socket.write('200 ready\r\n');
+            } else if (line ==
+                'SITE PUTZ $kernelDigest ${kernelBytes.length} dill') {
+              socket.write('200 0\r\n');
+            } else if (line == 'PASV') {
+              socket.write(
+                '227 Passive (127,0,0,1,${dataPort ~/ 256},${dataPort % 256})\r\n',
+              );
+            } else if (line == 'STOR $kernelDigest.dill.part') {
+              socket.write('150 Transferring\r\n');
+              expect(await dataSockets.moveNext(), isTrue);
+              final data = dataSockets.current;
+              received.addAll(
+                await data.fold<List<int>>([], (a, b) => a..addAll(b)),
+              );
+              data.destroy();
+              socket.write('226 Complete\r\n');
+            } else if (line == 'SITE COMMIT') {
+              socket.write('200 ready\r\n');
+            } else if (line.startsWith('SITE RUN ')) {
+              final fields = line.split(' ');
+              expect(fields[3], runnerDigest);
+              runCount++;
+              socket.write('200 Launch scheduled\r\n');
+            } else {
+              socket.write('530 Unexpected: $line\r\n');
+            }
+          }
+          socket.destroy();
+        }
+      }();
+
+      await link.uploadSplitJit(
+        host,
+        runner: cachedRunner,
+        kernel: kernel,
+        onProgress: (sent, total) => progress.add((sent, total)),
+      );
+      await serving;
+      expect(ZLibCodec().decode(received), kernelBytes);
+      expect(runCount, 1);
+      expect(progress, isNotEmpty);
+      expect(progress.every((p) => p.$2 == kernelBytes.length), isTrue);
+      expect(progress.last, (kernelBytes.length, kernelBytes.length));
+    },
+  );
+
+  test(
+    'uploadSplitJit spans runner and kernel progress when both are transferred',
+    () async {
+      await writeKey(secret);
+      final runnerBytes = utf8.encode('R' * 4096);
+      final kernelBytes = [0x90, 0xab, 0xcd, 0xef, ...utf8.encode('K' * 2048)];
+      final coldRunner = await File(
+        '${keys.path}/cold-runner.3dsx',
+      ).writeAsBytes(runnerBytes);
+      final kernel = await File(
+        '${keys.path}/cold-app.dill',
+      ).writeAsBytes(kernelBytes);
+      final runnerDigest = sha256.convert(runnerBytes).toString();
+      final kernelDigest = sha256.convert(kernelBytes).toString();
+      final totalBytes = runnerBytes.length + kernelBytes.length;
+      final dataPort = server.port + 1;
+      final dataServer = await ServerSocket.bind(host, dataPort);
+      final dataSockets = StreamIterator(dataServer);
+      addTearDown(() async {
+        await dataSockets.cancel();
+        await dataServer.close();
+      });
+      final receivedRunner = <int>[];
+      final receivedKernel = <int>[];
+      final progress = <(int, int)>[];
+
+      final serving = () async {
+        await for (final socket in server.take(1)) {
+          final nonce = '4' * 32;
+          socket.write('220 dartbrew-link\r\n');
+          await for (final line in _lines(socket)) {
+            if (await handleMutualLogin(socket, line, nonce) != null) continue;
+            if (line == 'SITE PUTZ $runnerDigest ${runnerBytes.length}' ||
+                line == 'SITE PUTZ $kernelDigest ${kernelBytes.length} dill') {
+              socket.write('200 0\r\n');
+            } else if (line == 'PASV') {
+              socket.write(
+                '227 Passive (127,0,0,1,${dataPort ~/ 256},${dataPort % 256})\r\n',
+              );
+            } else if (line == 'STOR $runnerDigest.part' ||
+                line == 'STOR $kernelDigest.dill.part') {
+              socket.write('150 Transferring\r\n');
+              expect(await dataSockets.moveNext(), isTrue);
+              final data = dataSockets.current;
+              final bytes = await data.fold<List<int>>(
+                [],
+                (a, b) => a..addAll(b),
+              );
+              data.destroy();
+              if (line.endsWith('.dill.part')) {
+                receivedKernel.addAll(bytes);
+              } else {
+                receivedRunner.addAll(bytes);
+              }
+              socket.write('226 Complete\r\n');
+            } else if (line == 'SITE COMMIT') {
+              socket.write('200 ready\r\n');
+            } else if (line.startsWith('SITE RUN ')) {
+              socket.write('200 Launch scheduled\r\n');
+            } else {
+              socket.write('530 Unexpected: $line\r\n');
+            }
+          }
+          socket.destroy();
+        }
+      }();
+
+      await link.uploadSplitJit(
+        host,
+        runner: coldRunner,
+        kernel: kernel,
+        onProgress: (sent, total) => progress.add((sent, total)),
+      );
+      await serving;
+      expect(ZLibCodec().decode(receivedRunner), runnerBytes);
+      expect(ZLibCodec().decode(receivedKernel), kernelBytes);
+      expect(progress, isNotEmpty);
+      expect(progress.every((p) => p.$2 == totalBytes), isTrue);
+      for (var i = 1; i < progress.length; i++) {
+        expect(progress[i].$1, greaterThanOrEqualTo(progress[i - 1].$1));
+      }
+      expect(progress.first.$1, runnerBytes.length);
+      expect(progress.last, (totalBytes, totalBytes));
+    },
+  );
+
+  test(
+    'uploadSplitJit surfaces direct 501 reply on SITE PUTZ dill without upgrade prompt',
+    () async {
+      await writeKey(secret);
+      final kernelBytes = [0x90, 0xab, 0xcd, 0xef, ...utf8.encode('bad-putz')];
+      final kernel = await File(
+        '${keys.path}/bad-putz.dill',
+      ).writeAsBytes(kernelBytes);
+      final runnerDigest = sha256.convert(utf8.encode('3DSX')).toString();
+      final kernelDigest = sha256.convert(kernelBytes).toString();
+      var sawPlainPut = false;
+      final serving = () async {
+        await for (final socket in server.take(1)) {
+          final nonce = '5' * 32;
+          socket.write('220 dartbrew-link\r\n');
+          await for (final line in _lines(socket)) {
+            if (await handleMutualLogin(socket, line, nonce) != null) continue;
+            if (line == 'SITE PUTZ $runnerDigest 4') {
+              socket.write('200 ready\r\n');
+            } else if (line ==
+                'SITE PUTZ $kernelDigest ${kernelBytes.length} dill') {
+              socket.write('501 Invalid kernel size\r\n');
+            } else if (line.startsWith('SITE PUT ')) {
+              sawPlainPut = true;
+              socket.write('501 Should not fallback\r\n');
+            } else {
+              socket.write('530 Unexpected\r\n');
+            }
+          }
+          socket.destroy();
+        }
+      }();
+      await expectLater(
+        link.uploadSplitJit(host, runner: app, kernel: kernel),
+        throwsA(
+          isA<DartbrewException>().having(
+            (e) => e.message,
+            'message',
+            allOf(
+              contains('501 Invalid kernel size'),
+              isNot(contains('older dartbrew-link')),
+            ),
+          ),
+        ),
+      );
+      await serving;
+      expect(sawPlainPut, isFalse);
+    },
+  );
 }

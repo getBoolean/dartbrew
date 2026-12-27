@@ -9,6 +9,18 @@ import 'package:vm/kernel_front_end.dart'
 
 const _writeNativeSymbolsFlag = '--write-native-symbols=';
 
+/// Loads [outputPath] into a [Component], optionally reading [platformPath]
+/// first so `--no-link-platform` kernels have bound `dart:*` references.
+Component loadKernelComponent(String outputPath, {String? platformPath}) {
+  final component = Component();
+  if (platformPath != null) {
+    BinaryBuilder(File(platformPath).readAsBytesSync())
+        .readComponent(component);
+  }
+  BinaryBuilder(File(outputPath).readAsBytesSync()).readComponent(component);
+  return component;
+}
+
 Future<void> main(List<String> arguments) async {
   String? nativeSymbolsOutput;
   final compilerArgs = <String>['--target=ctr'];
@@ -28,8 +40,16 @@ Future<void> main(List<String> arguments) async {
   if (exitCode != 0) return;
   final output = options.option('output');
   if (output == null) return;
-  final component = Component();
-  BinaryBuilder(File(output).readAsBytesSync()).readComponent(component);
+  final linkPlatform = options.flag('link-platform');
+  String? platformPath;
+  if (!linkPlatform) {
+    final platform = options.option('platform');
+    if (platform == null || platform.isEmpty) {
+      throw StateError('--no-link-platform requires --platform <SDK platform>');
+    }
+    platformPath = platform;
+  }
+  final component = loadKernelComponent(output, platformPath: platformPath);
   verifyRetainedHooks(component);
   if (nativeSymbolsOutput != null && nativeSymbolsOutput.isNotEmpty) {
     final extracted = extractNativeSymbols(component);

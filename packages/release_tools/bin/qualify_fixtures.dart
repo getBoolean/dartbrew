@@ -342,7 +342,7 @@ class _Fixtures {
             )
             as JsonObject;
     final app = dir.listSync().whereType<File>().singleWhere(
-      (f) => f.path.endsWith('.3dsx'),
+      (f) => f.path.endsWith('.3dsx') || f.path.endsWith('.dill'),
     );
     final receipt = fixtureReceipt(
       identity: load('run.json'),

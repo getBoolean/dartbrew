@@ -41,6 +41,16 @@ static std::string Quote(std::string_view text) {
 static bool Hex(const std::string& text, size_t size) {
   return text.size() == size && text.find_first_not_of("0123456789abcdef") == std::string::npos;
 }
+static bool ValidFixture(std::string_view fixture) {
+  if (fixture.empty() || fixture.size() > 64) return false;
+  for (char c : fixture) {
+    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+          (c >= '0' && c <= '9') || c == '_' || c == '-')) {
+      return false;
+    }
+  }
+  return true;
+}
 // The identity keys in begin record and cfg line order.
 struct IdentityKey {
   const char* name;
@@ -418,14 +428,18 @@ void Report::Keepalive() {
   if (sink_ && !sink_->Write("\n", 1)) sink_ = nullptr;
 }
 bool Report::Begin(const RunConfig& run, FILE* journal, const BuildIdentity& build,
-                   const std::string& notice) {
+                   const std::string& notice, bool external_kernel) {
   if (active_ || !journal) return false;
+  const bool identity_ok =
+      external_kernel
+          ? (strcmp(build.mode, "jit") == 0 && run.mode == "jit" &&
+             ValidFixture(run.fixture))
+          : (run.fixture == build.fixture && run.mode == build.mode &&
+             run.build_id == build.build_id);
   if ((run.schema != "1" && run.schema != "2") || (run.host && run.schema != "2") ||
-      !Hex(run.run_id, 32) ||
-      run.fixture != build.fixture || run.mode != build.mode ||
+      !Hex(run.run_id, 32) || !identity_ok ||
       run.compatibility != build.compatibility || !Hex(run.compatibility, 64) ||
-      !Hex(run.artifact_sha256, 64) || run.build_id != build.build_id ||
-      !Hex(run.build_id, 64) ||
+      !Hex(run.artifact_sha256, 64) || !Hex(run.build_id, 64) ||
       (run.environment != "hardware" && run.environment != "azahar" &&
        run.environment != "host")) return false;
   if (run.mode != "aot" && run.mode != "jit") return false;

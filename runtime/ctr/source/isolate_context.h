@@ -1,6 +1,7 @@
 #ifndef CTR_ISOLATE_CONTEXT_H_
 #define CTR_ISOLATE_CONTEXT_H_
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include "report.h"
@@ -28,6 +29,7 @@ struct IsolateGroupContext {
   bool compile_all = false;
   std::string kernel_uri;
   std::unique_ptr<uint8_t[]> kernel;
+  intptr_t kernel_size = 0;
   std::atomic<int> live_children{0};
   std::atomic<bool> shutting_down{false};
 

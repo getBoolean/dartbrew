@@ -11,12 +11,28 @@ import 'netloader.dart';
 final class ConsoleDevice implements RunDevice {
   final DeviceTransport transport;
   final InternetAddress address;
+  final SplitKernelTransport? _splitTransport;
+  final File? _splitRunner;
 
   /// Where upload progress is reported; standard error by default.
   final StringSink progress;
 
   ConsoleDevice(this.transport, this.address, {StringSink? progress})
-    : progress = progress ?? stderr;
+    : _splitTransport = null,
+      _splitRunner = null,
+      progress = progress ?? stderr;
+
+  /// Creates a console device that stages [runner] and an unlinked `.dill`
+  /// kernel together using [transport].
+  ConsoleDevice.splitJit(
+    SplitKernelTransport transport,
+    this.address, {
+    required File runner,
+    StringSink? progress,
+  }) : transport = transport,
+       _splitTransport = transport,
+       _splitRunner = runner,
+       progress = progress ?? stderr;
 
   @override
   RunEnvironment get environment => RunEnvironment.hardware;
@@ -29,12 +45,22 @@ final class ConsoleDevice implements RunDevice {
   /// Sends the run identity and remembers it for paired return verification.
   @override
   Future<void> launch(File app, RunIdentity identity, int hostPort) async {
-    await transport.upload(
-      address,
-      app,
-      arguments: identity.launcherArguments(hostPort),
-      onProgress: _reportProgress(),
-    );
+    if (_splitTransport case final splitTransport?) {
+      await splitTransport.uploadSplitJit(
+        address,
+        runner: _splitRunner!,
+        kernel: app,
+        arguments: identity.launcherArguments(hostPort),
+        onProgress: _reportProgress(),
+      );
+    } else {
+      await transport.upload(
+        address,
+        app,
+        arguments: identity.launcherArguments(hostPort),
+        onProgress: _reportProgress(),
+      );
+    }
     _runId = identity.runId;
   }
 

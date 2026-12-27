@@ -183,7 +183,7 @@ Future<List<int>> _readKeyFile(Directory keys, InternetAddress host) async {
 }
 
 /// Paired dartbrew-link consoles. Only hosts with a local key are contacted.
-final class PairedLink implements ReturningTransport {
+final class PairedLink implements SplitKernelTransport {
   static const _maxDiscoverConcurrency = 8;
 
   final Directory? _keys;
@@ -323,13 +323,7 @@ final class PairedLink implements ReturningTransport {
     yield* controller.stream;
   }
 
-  @override
-  Future<void> upload(
-    InternetAddress device,
-    File app, {
-    List<String> arguments = const [],
-    void Function(int, int)? onProgress,
-  }) async {
+  static void _validateNoNul(List<String> arguments) {
     for (final arg in arguments) {
       if (arg.contains('\x00')) {
         throw const DartbrewException(
@@ -338,6 +332,71 @@ final class PairedLink implements ReturningTransport {
         );
       }
     }
+  }
+
+  static Future<({int size, String digest})> _hashFile(
+    RandomAccessFile handle,
+  ) async {
+    final size = await handle.length();
+    final sink = _DigestCollector();
+    final hasher = sha256.startChunkedConversion(sink);
+    await handle.setPosition(0);
+    while (true) {
+      final chunk = await handle.read(_Ftp._uploadChunkBytes);
+      if (chunk.isEmpty) break;
+      hasher.add(chunk);
+    }
+    hasher.close();
+    return (size: size, digest: sink.digest.toString());
+  }
+
+  Future<void> _uploadAndLaunch(
+    InternetAddress device,
+    String launchDigest,
+    List<String> arguments,
+    Future<void> Function(_Ftp ftp) uploadPayloads,
+  ) async {
+    for (var attempt = 0; ; attempt++) {
+      var uploaded = false;
+      try {
+        await _session(device, (ftp, _) async {
+          await uploadPayloads(ftp);
+          uploaded = true;
+          // A disconnect after RUN is ambiguous. Never replay that request.
+          try {
+            await ftp.launch(launchDigest, arguments);
+          } on IOException catch (e) {
+            throw DartbrewException(
+              1,
+              'Launch unconfirmed. Check the console before retrying ($e).',
+            );
+          } on TimeoutException {
+            throw const DartbrewException(
+              1,
+              'Launch unconfirmed. Check the console before retrying.',
+            );
+          }
+        });
+        break;
+      } on Exception catch (error) {
+        if (uploaded ||
+            attempt >= 2 ||
+            (error is! SocketException && error is! TimeoutException)) {
+          rethrow;
+        }
+        await Future<void>.delayed(const Duration(seconds: 1));
+      }
+    }
+  }
+
+  @override
+  Future<void> upload(
+    InternetAddress device,
+    File app, {
+    List<String> arguments = const [],
+    void Function(int, int)? onProgress,
+  }) async {
+    _validateNoNul(arguments);
     final RandomAccessFile handle;
     try {
       handle = await app.open(mode: FileMode.read);
@@ -345,49 +404,13 @@ final class PairedLink implements ReturningTransport {
       throw DartbrewException(1, 'dartbrew-link transfer failed: $e');
     }
     try {
-      final size = await handle.length();
-      final sink = _DigestCollector();
-      final hasher = sha256.startChunkedConversion(sink);
-      await handle.setPosition(0);
-      while (true) {
-        final chunk = await handle.read(_Ftp._uploadChunkBytes);
-        if (chunk.isEmpty) break;
-        hasher.add(chunk);
-      }
-      hasher.close();
-      final digest = sink.digest.toString();
-
-      for (var attempt = 0; ; attempt++) {
-        var uploaded = false;
-        try {
-          await _session(device, (ftp, _) async {
-            await ftp.upload(handle, digest, size, onProgress);
-            uploaded = true;
-            // A disconnect after RUN is ambiguous. Never replay that request.
-            try {
-              await ftp.launch(digest, arguments);
-            } on IOException catch (e) {
-              throw DartbrewException(
-                1,
-                'Launch unconfirmed. Check the console before retrying ($e).',
-              );
-            } on TimeoutException {
-              throw const DartbrewException(
-                1,
-                'Launch unconfirmed. Check the console before retrying.',
-              );
-            }
-          });
-          break;
-        } on Exception catch (error) {
-          if (uploaded ||
-              attempt >= 2 ||
-              (error is! SocketException && error is! TimeoutException)) {
-            rethrow;
-          }
-          await Future<void>.delayed(const Duration(seconds: 1));
-        }
-      }
+      final (:size, :digest) = await _hashFile(handle);
+      await _uploadAndLaunch(
+        device,
+        digest,
+        arguments,
+        (ftp) => ftp.upload(handle, digest, size, onProgress),
+      );
     } on IOException catch (e) {
       throw DartbrewException(1, 'dartbrew-link transfer failed: $e');
     } on TimeoutException {
@@ -397,6 +420,62 @@ final class PairedLink implements ReturningTransport {
       );
     } finally {
       await handle.close();
+    }
+  }
+
+  @override
+  Future<void> uploadSplitJit(
+    InternetAddress device, {
+    required File runner,
+    required File kernel,
+    List<String> arguments = const [],
+    void Function(int sent, int total)? onProgress,
+  }) async {
+    _validateNoNul(arguments);
+    final RandomAccessFile runnerHandle;
+    try {
+      runnerHandle = await runner.open(mode: FileMode.read);
+    } on IOException catch (e) {
+      throw DartbrewException(1, 'dartbrew-link transfer failed: $e');
+    }
+    RandomAccessFile? kernelHandle;
+    try {
+      kernelHandle = await kernel.open(mode: FileMode.read);
+      final runnerInfo = await _hashFile(runnerHandle);
+      final kernelInfo = await _hashFile(kernelHandle);
+      final totalBytes = runnerInfo.size + kernelInfo.size;
+      await _uploadAndLaunch(device, runnerInfo.digest, arguments, (ftp) async {
+        final runnerTransferred = await ftp.upload(
+          runnerHandle,
+          runnerInfo.digest,
+          runnerInfo.size,
+          onProgress == null ? null : (sent, _) => onProgress(sent, totalBytes),
+        );
+        final kernelTransferred = await ftp.upload(
+          kernelHandle!,
+          kernelInfo.digest,
+          kernelInfo.size,
+          onProgress == null
+              ? null
+              : runnerTransferred
+              ? (sent, _) => onProgress(runnerInfo.size + sent, totalBytes)
+              : onProgress,
+          kind: 'dill',
+        );
+        if (runnerTransferred && !kernelTransferred) {
+          onProgress?.call(totalBytes, totalBytes);
+        }
+      });
+    } on IOException catch (e) {
+      throw DartbrewException(1, 'dartbrew-link transfer failed: $e');
+    } on TimeoutException {
+      throw const DartbrewException(
+        1,
+        'dartbrew-link timed out. Check the console before retrying.',
+      );
+    } finally {
+      await kernelHandle?.close();
+      await runnerHandle.close();
     }
   }
 
@@ -713,26 +792,40 @@ final class _Ftp {
     return receipt;
   }
 
-  Future<void> upload(
+  Future<bool> upload(
     RandomAccessFile handle,
     String digest,
     int size,
-    void Function(int, int)? progress,
-  ) async {
-    final partName = '$digest.part';
+    void Function(int, int)? progress, {
+    String kind = '3dsx',
+  }) async {
+    if (kind != '3dsx' && kind != 'dill') {
+      throw ArgumentError.value(kind, 'kind', 'Expected 3dsx or dill');
+    }
+    final suffix = kind == '3dsx' ? '' : ' $kind';
+    final partName = kind == '3dsx' ? '$digest.part' : '$digest.$kind.part';
     var compressed = true;
-    var reply = await _send('SITE PUTZ $digest $size');
+    var reply = await _send('SITE PUTZ $digest $size$suffix');
     if (reply.code == 502) {
       compressed = false;
-      reply = await _send('SITE PUT $digest $size');
+      reply = await _send('SITE PUT $digest $size$suffix');
+    }
+    if (kind == 'dill' &&
+        !compressed &&
+        (reply.code == 501 || reply.code == 502)) {
+      throw const DartbrewException(
+        1,
+        'The console is running an older dartbrew-link that does not support '
+        'split JIT (.dill) staging. Update '
+        '/3ds/dartbrew-link/dartbrew-link.3dsx on the SD card and retry.',
+      );
     }
     if (reply.code != 200) {
       throw DartbrewException(1, 'dartbrew-link: ${_sanitizeReply(reply.raw)}');
     }
     final state = reply.body;
     if (state == 'ready') {
-      progress?.call(size, size);
-      return;
+      return false;
     }
     final start = int.tryParse(state);
     if (start == null || start < 0 || start > size) {
@@ -811,6 +904,7 @@ final class _Ftp {
       }
     }
     await command('SITE COMMIT', 200);
+    return true;
   }
 
   Future<void> launch(String digest, List<String> args) async {

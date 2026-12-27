@@ -410,6 +410,10 @@ final class DeviceRunner {
         if (output.existsSync()) output.deleteSync(recursive: true);
         final work = Directory(p.join(output.path, 'work'))
           ..createSync(recursive: true);
+        final pairedLink = settings.paired ? linkTransport() : null;
+        final splitTransport = pairedLink is SplitKernelTransport
+            ? pairedLink
+            : null;
         final build = await buildCtrApplication(
           CtrBuildRequest(
             sdk: sdk,
@@ -422,6 +426,7 @@ final class DeviceRunner {
               p.join(output.path, 'dartbrew-$name-${mode.name}.3dsx'),
             ),
             offline: settings.offline,
+            allowSplitJit: splitTransport != null && mode == BuildMode.jit,
             buildOptions: settings.buildOptions,
             start: start,
             warnings: err,
@@ -447,6 +452,21 @@ final class DeviceRunner {
         }
         try {
           final appName = p.basename(build.application.path);
+          final launchApp = switch (build.launchArtifact) {
+            SplitJitArtifact(:final kernel) => kernel,
+            EmbeddedAppArtifact() => build.application,
+          };
+          ConsoleDevice makeConsole(
+            DeviceTransport selectedTransport,
+            InternetAddress address,
+          ) => switch (build.launchArtifact) {
+            SplitJitArtifact(:final runner) => ConsoleDevice.splitJit(
+              splitTransport!,
+              address,
+              runner: runner,
+            ),
+            EmbeddedAppArtifact() => ConsoleDevice(selectedTransport, address),
+          };
           final RunDevice device;
           switch (settings.device) {
             case Azahar():
@@ -455,18 +475,19 @@ final class DeviceRunner {
                 'Starting $appName in Azahar (${emulator.executable}).',
               );
             case ConsoleAt(:final address):
-              final selectedTransport = settings.paired
-                  ? linkTransport()
-                  : transport();
-              device = ConsoleDevice(selectedTransport, address);
+              final selectedTransport = pairedLink ?? transport();
+              device = makeConsole(selectedTransport, address);
               err.writeln('Sending $appName to ${address.address}.');
             case DiscoverConsole():
-              final selectedTransport = settings.paired
-                  ? linkTransport()
-                  : transport();
-              final console = await _discover(selectedTransport, settings, err);
-              device = console;
-              err.writeln('Sending $appName to ${console.address.address}.');
+              final selectedTransport = pairedLink ?? transport();
+              final address = await discoverConsole(
+                selectedTransport,
+                wait: settings.wait,
+                settle: settle,
+                prompt: err,
+              );
+              device = makeConsole(selectedTransport, address);
+              err.writeln('Sending $appName to ${address.address}.');
           }
           buildProcesses?.check();
           final identity = RunIdentity.ofBuild(
@@ -478,7 +499,7 @@ final class DeviceRunner {
           Future<DeviceRun> launch() async {
             final result = await runOnDevice(
               device: device,
-              app: build.application,
+              app: launchApp,
               identity: identity,
               listener: listener,
               deadlines: RunDeadlines(
@@ -531,23 +552,6 @@ final class DeviceRunner {
         executable,
         host,
         projectDirectory: project,
-      ),
-    );
-  }
-
-  /// The one console that answers discovery within the settings' wait.
-  Future<ConsoleDevice> _discover(
-    DeviceTransport selectedTransport,
-    DeviceRunSettings settings,
-    StringSink prompt,
-  ) async {
-    return ConsoleDevice(
-      selectedTransport,
-      await discoverConsole(
-        selectedTransport,
-        wait: settings.wait,
-        settle: settle,
-        prompt: prompt,
       ),
     );
   }

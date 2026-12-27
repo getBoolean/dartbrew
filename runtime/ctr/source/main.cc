@@ -15,6 +15,7 @@
 #include "bin/socket.h"
 #include "embedder.h"
 #include "input.h"
+#include "kernel_loader.h"
 #include "keyboard.h"
 #include "link.h"
 #include "loader.h"
@@ -169,8 +170,12 @@ int main(int argc, char** argv) {
       run.report.Attach(&link);
     }
   }
+  const bool external_kernel =
+      (ctr_program.flags & ctr::kProgramExternalKernel) != 0;
   FILE* journal = fopen("sdmc:/ctr-runtime.log", "a");
-  bool began = identified && run.report.Begin(identity, journal, ctr_program.build, link_error);
+  bool began = identified &&
+               run.report.Begin(identity, journal, ctr_program.build,
+                                link_error, external_kernel);
   bool initialized = false, cleanup = true;
   ctr::Outcome outcome = ctr::Outcome::fail;
   ctr::Input input;
@@ -222,6 +227,26 @@ int main(int argc, char** argv) {
     const bool precompiled = Dart_IsPrecompiledRuntime();
     bool mode = !strcmp(ctr_program.build.mode, precompiled ? "aot" : "jit");
     bool start = mode && input_ready && romfs_ready;
+    if (external_kernel && start) {
+      if (precompiled) {
+        run.report.Output("External kernel is unsupported in AOT builds");
+        start = false;
+      } else {
+        ctr::ExternalKernelResult loaded;
+        if (!ctr::LoadVerifiedExternalKernel(ctr::kExternalKernelInboxDir,
+                                             identity.artifact_sha256,
+                                             &loaded) ||
+            !Dart_IsKernel(loaded.bytes.get(), loaded.size)) {
+          run.report.Output(loaded.error.empty()
+                                ? "External kernel binary is invalid"
+                                : loaded.error.c_str());
+          start = false;
+        } else {
+          run.group.kernel = std::move(loaded.bytes);
+          run.group.kernel_size = loaded.size;
+        }
+      }
+    }
     // Match the SDK launcher: AOT sets --precompilation, both modes forward
     // --enable_asserts when enabled, and both enforce bounded CTR heap limits
     // derived from available C heap so exhaustion throws OutOfMemoryError.
@@ -269,7 +294,7 @@ int main(int argc, char** argv) {
       dart::bin::BootstrapDartIo();
       ctr::DynamicLibraryLoader::Config loader_config;
       loader_config.app_dir = folder;
-      loader_config.fixture = ctr_program.build.fixture;
+      loader_config.fixture = identity.fixture.c_str();
       loader_config.has_romfs = romfs_mounted;
       ctr::DynamicLibraryLoader dl_loader(std::move(loader_config));
       ctr::InstallDynamicLibraryLoader(&dl_loader);

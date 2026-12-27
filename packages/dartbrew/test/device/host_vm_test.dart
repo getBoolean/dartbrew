@@ -9,6 +9,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:dartbrew/src/device/run_identity.dart';
 import 'package:dartbrew/src/device/stream.dart';
 import 'package:dartbrew/src/device/verdict.dart';
@@ -284,6 +285,81 @@ void main() {
           expect(run.exitCode, 1);
           expect(run.verdict.outcome, Outcome.fail);
           expect(run.verdict.output.join('\n'), contains('dart:_ctr'));
+        },
+      );
+
+      test(
+        'split-JIT loads verified external --no-link-platform kernel and rejects tampering',
+        () async {
+          final sdk = _environment['CTR_TEST_SDK']!;
+          final platformPath = _environment['CTR_TEST_PLATFORM']!;
+          final directory = await Directory(
+            _environment['CTR_TEST_TMP'] ?? Directory.systemTemp.path,
+          ).createTemp('ctr-split-jit-');
+          addTearDown(() => directory.delete(recursive: true));
+          final source = File(p.join(directory.path, 'application.dart'))
+            ..writeAsStringSync(r'''
+import 'dart:isolate';
+Future<void> main() async {
+  print('split-main-ok');
+  print(await Isolate.run(() => 'worker-ok'));
+}
+''');
+          final kernelFile = File(p.join(directory.path, 'application.dill'));
+          final compile =
+              await Process.run(p.join(sdk, 'tools/sdks/dart-sdk/bin/dart'), [
+                p.join(sdk, 'pkg/vm/bin/gen_kernel.dart'),
+                '--no-link-platform',
+                '--platform=$platformPath',
+                '--output=${kernelFile.path}',
+                source.path,
+              ]).timeout(_compileTimeout);
+          expect(
+            compile.exitCode,
+            0,
+            reason: '${compile.stdout}${compile.stderr}',
+          );
+
+          final dillBytes = kernelFile.readAsBytesSync();
+          final dillSha256 = sha256.convert(dillBytes).toString();
+          final inbox = Directory(p.join(directory.path, 'inbox'))
+            ..createSync();
+          final staged = File(p.join(inbox.path, '$dillSha256.dill'))
+            ..writeAsBytesSync(dillBytes);
+          final identity = RunIdentity(
+            schema: 1,
+            runId: newRunId(),
+            fixture: 'split_fixture',
+            mode: BuildMode.jit,
+            compatibility: 'a' * 64,
+            artifactSha256: dillSha256,
+            buildId: 'b' * 64,
+            environment: RunEnvironment.host,
+          );
+          final config = File(p.join(directory.path, 'run.cfg'))
+            ..writeAsStringSync(identity.runConfig());
+          final journal = File(p.join(directory.path, 'journal.log'));
+
+          final valid = await Process.run(
+            _environment['CTR_HOST_VM']!,
+            [platformPath, config.path, journal.path],
+            environment: {'CTR_TEST_EXTERNAL_INBOX': inbox.path},
+          ).timeout(_driverDeadline);
+          expect(valid.exitCode, 0, reason: '${valid.stdout}${valid.stderr}');
+          final verdict = _verdictOf(identity, journal.readAsBytesSync());
+          expect(verdict.outcome, Outcome.pass);
+          expect(verdict.output, ['split-main-ok', 'worker-ok']);
+
+          final tampered = List<int>.from(dillBytes);
+          tampered[tampered.length - 1] ^= 0x01;
+          staged.writeAsBytesSync(tampered);
+          final tamperedJournal = File(p.join(directory.path, 'tampered.log'));
+          final rejected = await Process.run(
+            _environment['CTR_HOST_VM']!,
+            [platformPath, config.path, tamperedJournal.path],
+            environment: {'CTR_TEST_EXTERNAL_INBOX': inbox.path},
+          ).timeout(_driverDeadline);
+          expect(rejected.exitCode, 1);
         },
       );
     },

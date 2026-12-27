@@ -15,12 +15,13 @@ import 'soft_math.dart';
 
 /// Local files used to link one mode of the CTR runtime.
 final class NativeArtifacts {
+  final String cacheKey;
   final String runtimeArchive;
   final String ioArchive;
   final String softMath;
   final List<String> launcherObjects;
 
-  NativeArtifacts._(Directory dir, List<_Unit> units)
+  NativeArtifacts._(this.cacheKey, Directory dir, List<_Unit> units)
     : runtimeArchive = p.join(dir.path, 'runtime.a'),
       ioArchive = p.join(dir.path, 'io.a'),
       softMath = p.join(dir.path, 'soft-math.o'),
@@ -208,7 +209,7 @@ final class NativeBuild {
             windowsJobName: processes.windowsJobName,
           );
           processes.check();
-          return NativeArtifacts._(dir, units);
+          return NativeArtifacts._(key, dir, units);
         } on DartbrewException catch (error) {
           if (error.exitCode == 130) rethrow;
           throw DartbrewException(error.exitCode, _failure(error.message));

@@ -11,6 +11,7 @@ namespace ctr {
 // 36-byte ABI checked by toolchain/native_layout_check.cc).
 constexpr uint32_t kProgramHasRomfs = 1u << 0;
 constexpr uint32_t kProgramEnableAsserts = 1u << 1;
+constexpr uint32_t kProgramExternalKernel = 1u << 2;
 
 // Packaging supplies immutable linked images (AOT) or a retained kernel (JIT).
 // All buffers outlive Dart_Cleanup; optional runtime shared libraries are

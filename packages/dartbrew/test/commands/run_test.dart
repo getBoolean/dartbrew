@@ -966,6 +966,135 @@ void main() {
       expect(runErr.toString(), contains('Rosalina loader block'));
     },
   );
+
+  test(
+    'run --link with SplitKernelTransport builds .dill and binds verdict to it',
+    () async {
+      final sdk = ctrBuildSdk();
+      final project = _project();
+      String? uploadedRunnerPath;
+      String? uploadedKernelPath;
+      final waited = <String>[];
+      final fakeSplitLink = _FakeSplitKernelTransport(
+        onUpload: (runner, kernel, arguments) async {
+          uploadedRunnerPath = runner.path;
+          uploadedKernelPath = kernel.path;
+          final values = <String, String>{};
+          int? port;
+          for (final token in arguments) {
+            if (token.startsWith('--ctr-run=')) {
+              final pair = token.substring('--ctr-run='.length);
+              final eq = pair.indexOf('=');
+              values[pair.substring(0, eq)] = pair.substring(eq + 1);
+            } else if (token.startsWith('--ctr-host-port=')) {
+              port = int.parse(token.substring('--ctr-host-port='.length));
+            }
+          }
+          final socket = await Socket.connect(
+            InternetAddress.loopbackIPv4,
+            port!,
+          );
+          final runId = values['run_id']!;
+          socket.writeln(
+            'CTR_RUNTIME ${jsonEncode({'event': 'begin', 'schema': int.parse(values['schema']!), 'run_id': runId, 'fixture': values['fixture'], 'mode': values['mode'], 'compatibility': values['compatibility'], 'artifact_sha256': values['artifact_sha256'], 'build_id': values['build_id'], 'environment': values['environment']})}',
+          );
+          socket.writeln(
+            'CTR_RUNTIME ${jsonEncode({'event': 'assert', 'run_id': runId, 'name': 'cleanup', 'status': 'pass'})}',
+          );
+          socket.writeln(
+            'CTR_RUNTIME ${jsonEncode({'event': 'terminal', 'run_id': runId, 'outcome': 'pass', 'assertions': 1})}',
+          );
+          await socket.flush();
+          await socket.close();
+        },
+        onWait: waited.add,
+      );
+      final runOut = StringBuffer();
+      final runErr = StringBuffer();
+      final runner = CommandRunner<int>('dartbrew', '')
+        ..addCommand(
+          runCommand(
+            environment: sdk.environment,
+            start: startBuildStub,
+            linkTransport: () => fakeSplitLink,
+            listenAddress: InternetAddress.loopbackIPv4,
+            deadlines: _deadlines,
+            out: runOut,
+            err: runErr,
+          ),
+        );
+      expect(
+        await runner.run([
+          'run',
+          '--link',
+          '--verdict',
+          '--sdk',
+          sdk.root.path,
+          '--project-directory',
+          project,
+          '-d',
+          '127.0.0.1',
+        ]),
+        0,
+        reason: runErr.toString(),
+      );
+      expect(uploadedRunnerPath, endsWith('runner.3dsx'));
+      expect(uploadedKernelPath, endsWith('.dill'));
+      final outputDir = p.join(project, '.dart_tool/dartbrew/run/ctr/jit');
+      final kernelDigest = sha256
+          .convert(File(uploadedKernelPath!).readAsBytesSync())
+          .toString();
+      final runJson =
+          jsonDecode(File(p.join(outputDir, 'run.json')).readAsStringSync())
+              as Map<String, Object?>;
+      final verdictJson =
+          jsonDecode(File(p.join(outputDir, 'verdict.json')).readAsStringSync())
+              as Map<String, Object?>;
+      expect(runJson['artifact_sha256'], kernelDigest);
+      expect(verdictJson['artifact_sha256'], kernelDigest);
+      expect(waited, [runJson['run_id']]);
+    },
+  );
+}
+
+final class _FakeSplitKernelTransport implements SplitKernelTransport {
+  final Future<void> Function(File runner, File kernel, List<String> arguments)
+  onUpload;
+  final void Function(String runId) onWait;
+
+  _FakeSplitKernelTransport({required this.onUpload, required this.onWait});
+
+  @override
+  String discoveryPrompt(Duration wait) => 'Looking for fake split link.';
+
+  @override
+  String notFoundMessage(Duration wait) => 'No fake split link.';
+
+  @override
+  Stream<InternetAddress> discover(Duration wait) =>
+      Stream.value(InternetAddress.loopbackIPv4);
+
+  @override
+  Future<void> upload(
+    InternetAddress device,
+    File app, {
+    List<String> arguments = const [],
+    void Function(int sent, int total)? onProgress,
+  }) => throw UnsupportedError('Expected split JIT upload');
+
+  @override
+  Future<void> uploadSplitJit(
+    InternetAddress device, {
+    required File runner,
+    required File kernel,
+    List<String> arguments = const [],
+    void Function(int sent, int total)? onProgress,
+  }) => onUpload(runner, kernel, arguments);
+
+  @override
+  Future<void> waitForReturn(InternetAddress device, String runId) async {
+    onWait(runId);
+  }
 }
 
 final class _FakeReturningTransport implements ReturningTransport {

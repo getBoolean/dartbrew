@@ -213,6 +213,7 @@ Dart_Isolate Embedder::CreateIsolateGroup(const char* script_uri,
     }
     return nullptr;
   }
+  group->kernel_size = size;
   group->kernel_uri = script_uri;
   group->script = group->kernel_uri.c_str();
   Dart_Isolate isolate = Dart_CreateIsolateGroupFromKernel(
@@ -248,10 +249,19 @@ bool Embedder::Bootstrap() {
   Dart_IsolateFlags flags;
   Dart_IsolateFlagsInitialize(&flags);
 #if defined(DART_PRECOMPILED_RUNTIME)
+  if (group_.kernel != nullptr || group_.kernel_size != 0) {
+    group_.report->Output("External kernel is unsupported in AOT builds");
+    return false;
+  }
   isolate_ = Dart_CreateIsolateGroup(
       "ctr:application", "application", program_.isolate_data,
       program_.isolate_instructions, &flags, &group_, &group_.primary, &error);
 #else
+  const bool has_external_kernel = group_.kernel != nullptr;
+  if (has_external_kernel != (group_.kernel_size > 0)) {
+    group_.report->Output("Invalid external kernel state");
+    return false;
+  }
   isolate_ = Dart_CreateIsolateGroupFromKernel(
       "ctr:application", "application", program_.kernel, program_.kernel_size,
       &flags, &group_, &group_.primary, &error);
@@ -266,7 +276,13 @@ bool Embedder::Bootstrap() {
   Dart_SetMessageNotifyCallback(Notify);
   if (!Check(Dart_FinalizeLoading(false))) return false;
 #if !defined(DART_PRECOMPILED_RUNTIME)
-  if (!Check(Dart_LoadScriptFromKernel(program_.kernel, program_.kernel_size)))
+  const uint8_t* script_kernel =
+      has_external_kernel ? group_.kernel.get() : program_.kernel;
+  const intptr_t script_kernel_size =
+      has_external_kernel ? group_.kernel_size : program_.kernel_size;
+  if (!Check(Dart_LoadScriptFromKernel(script_kernel, script_kernel_size)))
+    return false;
+  if (has_external_kernel && !Check(Dart_FinalizeLoading(false)))
     return false;
   if (!Check(Dart_SetLibraryTagHandler(KernelTag))) return false;
 #endif
