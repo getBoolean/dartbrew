@@ -345,15 +345,26 @@ class LinkTest(unittest.TestCase):
     def setUpClass(cls):
         cls.app, cls.hash = _load_app()
 
+    def _start_server(self, *args):
+        env = {**os.environ, "DARTBREW_LINK_ROOT": str(self.sd)}
+        self.server = subprocess.Popen(
+            [OUT / "host", *args],
+            cwd=self.folder,
+            env=env,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        return self.server.stdout.readline().strip()
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.folder = Path(temp.name)
-        self.server = subprocess.Popen(
-            [OUT / "host"], cwd=self.folder, stdout=subprocess.PIPE, text=True
-        )
+        self.sd = self.folder / "sd"
+        self.inbox = self.sd / "3ds/dartbrew-link/files"
+        self.inbox.mkdir(parents=True)
         self.addCleanup(self.stop)
-        self.assertEqual(self.server.stdout.readline().strip(), "Listening")
+        self.assertEqual(self._start_server(), "Listening")
 
     def stop(self):
         if self.server.poll() is None:
@@ -437,7 +448,7 @@ class LinkTest(unittest.TestCase):
                     ftp.sendcmd("STOR straytest")
                     data.sendall(b"ok")
             ftp.voidresp()
-            self.assertEqual((self.folder / "straytest").read_bytes(), b"ok")
+            self.assertEqual((self.sd / "straytest").read_bytes(), b"ok")
 
     def test_interrupted_return_never_confirms_completion(self):
         key = b"k" * 32
@@ -450,11 +461,7 @@ class LinkTest(unittest.TestCase):
             ("--unrelated", receipt, ""),
         ):
             self.stop()
-            self.server = subprocess.Popen(
-                [OUT / "host", flag, value], cwd=self.folder,
-                stdout=subprocess.PIPE, text=True
-            )
-            display = self.server.stdout.readline().strip()
+            display = self._start_server(flag, value)
             self.assertTrue(display.startswith("Listening"))
             self.assertEqual("interrupted" in display, flag == "--interrupted")
             with client.connect(HOST, key) as ftp:
@@ -480,7 +487,7 @@ class LinkTest(unittest.TestCase):
                     if cmd == "RETR probe":
                         self.assertEqual(received, self.app)
                     else:
-                        self.assertTrue(received.endswith(b"probe\r\n"))
+                        self.assertIn(b"probe\r\n", received)
                     data.sendall(b"unexpected")
                 with self.assertRaisesRegex(ftplib.error_temp, "426"):
                     ftp.voidresp()
@@ -491,18 +498,18 @@ class LinkTest(unittest.TestCase):
             client.connect(HOST, "wrong")
         with client.connect(HOST, CODE) as ftp:
             self.assertEqual(ftp.sendcmd("SITE FREE"), "200 16777216")
-            for name in ("../outside", "/absolute", "sdmc:escape", ".approve", "ctr-runtime.log"):
-                with self.assertRaises(ftplib.error_temp):
+            self.assertEqual(ftp.pwd(), "/")
+            for name in ("../outside", "sdmc:escape", "bad\\name"):
+                with self.assertRaisesRegex(ftplib.error_perm, "550"):
                     ftp.storbinary("STOR " + name, io.BytesIO(b"test"))
             ftp.storbinary("STOR sample", io.BytesIO(b"test"))
-            with self.assertRaises(ftplib.error_temp):
-                ftp.storbinary("STOR sample", io.BytesIO(b"other"))
-            self.assertEqual(ftp.nlst(), ["sample"])
+            ftp.storbinary("STOR sample", io.BytesIO(b"updated"))
+            self.assertIn("sample", ftp.nlst())
             output = io.BytesIO()
             ftp.retrbinary("RETR sample", output.write)
-            self.assertEqual(output.getvalue(), b"test")
+            self.assertEqual(output.getvalue(), b"updated")
             ftp.delete("sample")
-            self.assertEqual(ftp.nlst(), [])
+            self.assertNotIn("sample", ftp.nlst())
 
     def test_resume_and_launch(self):
         with client.connect(HOST, CODE) as ftp:
@@ -514,7 +521,7 @@ class LinkTest(unittest.TestCase):
         with client.connect(HOST, CODE) as ftp:
             self.assertEqual(ftp.sendcmd(f"SITE PUT {self.hash} {len(self.app)}"), "200 321")
             client.upload(ftp, HOST, io.BytesIO(self.app), self.hash, len(self.app), compress=False)
-            self.assertEqual((self.folder / (self.hash + ".3dsx")).read_bytes(), self.app)
+            self.assertEqual((self.inbox / (self.hash + ".3dsx")).read_bytes(), self.app)
             with self.assertRaisesRegex(ftplib.error_perm, "declined"):
                 ftp.sendcmd(f"SITE RUN {self.hash}")
             with self.assertRaisesRegex(ftplib.error_perm, "501"):
@@ -531,13 +538,13 @@ class LinkTest(unittest.TestCase):
 
     def test_resume_multi_chunk_and_corrupt_partial(self):
         self.assertGreater(len(self.app), 70000)
-        partial_path = self.folder / f"{self.hash}.part"
+        partial_path = self.inbox / f"{self.hash}.part"
         partial_path.write_bytes(self.app[:70000])
         with client.connect(HOST, CODE) as ftp:
             self.assertEqual(ftp.sendcmd(f"SITE PUT {self.hash} {len(self.app)}"), "200 70000")
             client.upload(ftp, HOST, io.BytesIO(self.app), self.hash, len(self.app), compress=False)
-            self.assertEqual((self.folder / f"{self.hash}.3dsx").read_bytes(), self.app)
-            (self.folder / f"{self.hash}.3dsx").unlink()
+            self.assertEqual((self.inbox / f"{self.hash}.3dsx").read_bytes(), self.app)
+            (self.inbox / f"{self.hash}.3dsx").unlink()
             corrupt_prefix = bytes([self.app[0] ^ 1]) + self.app[1:70000]
             partial_path.write_bytes(corrupt_prefix)
             with self.assertRaisesRegex(ftplib.error_perm, "Invalid header or digest"):
@@ -558,8 +565,8 @@ class LinkTest(unittest.TestCase):
                 digest = hashlib.sha256(data).hexdigest()
                 with self.assertRaisesRegex(ftplib.error_perm, "Invalid header"):
                     client.upload(ftp, HOST, io.BytesIO(data), digest, len(data))
-                self.assertFalse((self.folder / (digest + ".part")).exists())
-                (self.folder / (digest + ".3dsx")).write_bytes(data)
+                self.assertFalse((self.inbox / (digest + ".part")).exists())
+                (self.inbox / (digest + ".3dsx")).write_bytes(data)
                 with self.assertRaisesRegex(ftplib.error_perm, "Corrupt destination"):
                     ftp.sendcmd(f"SITE PUT {digest} {len(data)}")
                 with self.assertRaisesRegex(ftplib.error_perm, "Unverified"):
@@ -584,25 +591,25 @@ class LinkTest(unittest.TestCase):
                 digest = self.hash if data.startswith(b"3DSX") else hashlib.sha256(data).hexdigest()
                 with self.assertRaisesRegex(ftplib.error_perm, "550"):
                     client.upload(ftp, HOST, io.BytesIO(data), digest, len(self.app))
-                self.assertEqual(ftp.nlst(), [])
+                self.assertEqual(ftp.nlst("/3ds/dartbrew-link/files"), [])
             client.upload(ftp, HOST, io.BytesIO(self.app), self.hash, len(self.app))
-            (self.folder / (self.hash + ".3dsx")).write_bytes(bytes(len(self.app)))
+            (self.inbox / (self.hash + ".3dsx")).write_bytes(bytes(len(self.app)))
             with self.assertRaisesRegex(ftplib.error_perm, "Unverified"):
                 ftp.sendcmd(f"SITE RUN {self.hash}")
             # Same-session DELE must invalidate the cached verified digest even
             # if a replacement with a valid 3DSX header and same size appears.
             tampered = self.app[:-1] + bytes([self.app[-1] ^ 1])
-            (self.folder / (self.hash + ".3dsx")).write_bytes(self.app)
+            (self.inbox / (self.hash + ".3dsx")).write_bytes(self.app)
             self.assertEqual(ftp.sendcmd(f"SITE PUTZ {self.hash} {len(self.app)}"), "200 ready")
-            ftp.delete(self.hash + ".3dsx")
-            (self.folder / (self.hash + ".3dsx")).write_bytes(tampered)
+            ftp.delete("/3ds/dartbrew-link/files/" + self.hash + ".3dsx")
+            (self.inbox / (self.hash + ".3dsx")).write_bytes(tampered)
             with self.assertRaisesRegex(ftplib.error_perm, "Unverified"):
                 ftp.sendcmd(f"SITE RUN {self.hash}")
             # Same-session non-upload STOR must also invalidate verifiedDigest.
-            (self.folder / (self.hash + ".3dsx")).write_bytes(self.app)
+            (self.inbox / (self.hash + ".3dsx")).write_bytes(self.app)
             self.assertEqual(ftp.sendcmd(f"SITE PUTZ {self.hash} {len(self.app)}"), "200 ready")
             ftp.storbinary("STOR sidecar", io.BytesIO(b"ok"))
-            (self.folder / (self.hash + ".3dsx")).write_bytes(tampered)
+            (self.inbox / (self.hash + ".3dsx")).write_bytes(tampered)
             with self.assertRaisesRegex(ftplib.error_perm, "Unverified"):
                 ftp.sendcmd(f"SITE RUN {self.hash}")
         # Cold session must also detect disk tampering with a valid header.
@@ -637,16 +644,16 @@ class LinkTest(unittest.TestCase):
                         data.sendall(wire)
                     with self.assertRaisesRegex(ftplib.error_temp, "426"):
                         ftp.voidresp()
-                    self.assertFalse((self.folder / f"{digest}.part").exists())
-                    self.assertFalse((self.folder / f"{digest}.3dsx").exists())
+                    self.assertFalse((self.inbox / f"{digest}.part").exists())
+                    self.assertFalse((self.inbox / f"{digest}.3dsx").exists())
                     self.assertEqual(ftp.voidcmd("NOOP"), "200 OK")
 
             # Valid compressed upload cleans up stale .part and launches in one session.
-            (self.folder / f"{self.hash}.part").write_bytes(b"stale")
+            (self.inbox / f"{self.hash}.part").write_bytes(b"stale")
             (self.folder / ".approve").touch()
             client.upload(ftp, HOST, io.BytesIO(self.app), self.hash, len(self.app))
-            self.assertEqual((self.folder / f"{self.hash}.3dsx").read_bytes(), self.app)
-            self.assertFalse((self.folder / f"{self.hash}.part").exists())
+            self.assertEqual((self.inbox / f"{self.hash}.3dsx").read_bytes(), self.app)
+            self.assertFalse((self.inbox / f"{self.hash}.part").exists())
             self.assertEqual(ftp.sendcmd(f"SITE RUN {self.hash}"), "200 Launch scheduled")
         self.assertEqual(self.server.wait(timeout=3), 0)
 
@@ -680,11 +687,11 @@ class LinkTest(unittest.TestCase):
             # Reject bad kernel magic and remove .dill.part.
             with self.assertRaisesRegex(ftplib.error_perm, "Invalid header"):
                 client.upload(ftp, HOST, io.BytesIO(bad_dill), bad_hash, len(bad_dill), kind="dill")
-            self.assertFalse((self.folder / f"{bad_hash}.dill.part").exists())
-            self.assertFalse((self.folder / f"{bad_hash}.dill").exists())
+            self.assertFalse((self.inbox / f"{bad_hash}.dill.part").exists())
+            self.assertFalse((self.inbox / f"{bad_hash}.dill").exists())
             # Stage valid kernel via PUTZ and refuse SITE RUN on its digest.
             client.upload(ftp, HOST, io.BytesIO(valid_dill), valid_hash, len(valid_dill), kind="dill")
-            self.assertEqual((self.folder / f"{valid_hash}.dill").read_bytes(), valid_dill)
+            self.assertEqual((self.inbox / f"{valid_hash}.dill").read_bytes(), valid_dill)
             self.assertEqual(
                 ftp.sendcmd(f"SITE PUT {valid_hash} {len(valid_dill)} dill"),
                 "200 ready",
@@ -698,7 +705,7 @@ class LinkTest(unittest.TestCase):
                 ftp, HOST, io.BytesIO(second_dill), second_hash, len(second_dill),
                 kind="dill", compress=False,
             )
-            self.assertEqual((self.folder / f"{second_hash}.dill").read_bytes(), second_dill)
+            self.assertEqual((self.inbox / f"{second_hash}.dill").read_bytes(), second_dill)
 
     def test_paired_launch_requires_fresh_signature_and_no_button(self):
         key = b"k" * 32
@@ -722,10 +729,7 @@ class LinkTest(unittest.TestCase):
                          [b"--auto", receipt.encode(), b"two words"])
         self.assertEqual(block[4:].split(b"\0")[4], b"--dartbrew-link=127.0.0.1")
         self.server.stdout.close()
-        self.server = subprocess.Popen(
-            [OUT / "host", receipt], cwd=self.folder, stdout=subprocess.PIPE, text=True
-        )
-        self.assertEqual(self.server.stdout.readline().strip(), "Listening")
+        self.assertEqual(self._start_server(receipt), "Listening")
         client.wait_return(HOST, key, receipt, timeout=3)
         with self.assertRaises(TimeoutError):
             client.wait_return(HOST, key, "stale", timeout=0.5)
@@ -771,10 +775,7 @@ class LinkTest(unittest.TestCase):
         self.assertEqual(block[4:].split(b"\0")[1], b"--flag")
         self.server.stdout.close()
         (self.folder / ".launch").unlink()
-        self.server = subprocess.Popen(
-            [OUT / "host"], cwd=self.folder, stdout=subprocess.PIPE, text=True
-        )
-        self.assertEqual(self.server.stdout.readline().strip(), "Listening")
+        self.assertEqual(self._start_server(), "Listening")
         client.deploy(HOST, key, OUT / "return-probe.3dsx", [], return_to_link=False)
         self.assertEqual(self.server.wait(timeout=3), 0)
         block = (self.folder / ".launch").read_bytes()
@@ -802,7 +803,479 @@ class LinkTest(unittest.TestCase):
                 self.assertEqual(block[4:].split(b"\0")[1], flag)
                 self.server.stdout.close()
                 (self.folder / ".launch").unlink()
-                self.server = subprocess.Popen(
-                    [OUT / "host"], cwd=self.folder, stdout=subprocess.PIPE, text=True
-                )
-                self.assertEqual(self.server.stdout.readline().strip(), "Listening")
+                self.assertEqual(self._start_server(), "Listening")
+
+    def test_full_sd_navigation_and_mutations(self):
+        with client.connect(HOST, CODE) as ftp:
+            self.assertEqual(ftp.pwd(), "/")
+            ftp.voidcmd("CDUP")
+            self.assertEqual(ftp.pwd(), "/")
+            self.assertEqual(ftp.mkd("/games"), "/games")
+            ftp.cwd("/games")
+            self.assertEqual(ftp.pwd(), "/games")
+            ftp.mkd("nested")
+            ftp.cwd("nested")
+            self.assertEqual(ftp.pwd(), "/games/nested")
+
+            # Upload new file, overwrite existing file, SIZE, and RETR with REST.
+            ftp.storbinary("STOR save.bin", io.BytesIO(b"0123456789abcdef"))
+            self.assertEqual(ftp.size("save.bin"), 16)
+            ftp.storbinary("STOR save.bin", io.BytesIO(b"ABCDEFGHIJKLMNOPQRST"))
+            self.assertEqual(ftp.size("save.bin"), 20)
+            out = io.BytesIO()
+            ftp.retrbinary("RETR save.bin", out.write, rest=10)
+            self.assertEqual(out.getvalue(), b"KLMNOPQRST")
+            with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                ftp.retrbinary("RETR save.bin", lambda _: None, rest=21)
+
+            # Resumed STOR truncates at offset before appending new bytes.
+            with client._open_passive(ftp, HOST) as data:
+                client._verify_reply(ftp.sendcmd("REST 6"), 350)
+                client._verify_reply(ftp.sendcmd("STOR save.bin"), 150)
+                data.sendall(b"XYZ")
+            client._verify_reply(ftp.voidresp(), 226)
+            out = io.BytesIO()
+            ftp.retrbinary("RETR save.bin", out.write)
+            self.assertEqual(out.getvalue(), b"ABCDEFXYZ")
+
+            # RNFR/RNTO file rename, overwrite existing file, stale RNFR clearing, and 503.
+            with self.assertRaisesRegex(ftplib.error_perm, "503"):
+                ftp.sendcmd("RNTO orphan.bin")
+            ftp.sendcmd("RNFR save.bin")
+            ftp.voidcmd("NOOP")
+            with self.assertRaisesRegex(ftplib.error_perm, "503"):
+                ftp.sendcmd("RNTO moved.bin")
+            ftp.rename("save.bin", "moved.bin")
+            ftp.storbinary("STOR other.bin", io.BytesIO(b"other"))
+            ftp.rename("other.bin", "moved.bin")
+            out = io.BytesIO()
+            ftp.retrbinary("RETR moved.bin", out.write)
+            self.assertEqual(out.getvalue(), b"other")
+
+            # Directory rename updates cwd; moving dir into itself / type mismatch rejected.
+            ftp.rename("/games/nested", "/games/renamed")
+            self.assertEqual(ftp.pwd(), "/games/renamed")
+            with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                ftp.rename("/games", "/games/renamed/inside")
+            with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                ftp.rename("/games/renamed", "/games/renamed/moved.bin")
+            with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                ftp.rename("/games/renamed/moved.bin", "/games/renamed")
+
+            # RMD of active cwd resets cwd to parent.
+            ftp.delete("moved.bin")
+            ftp.rmd("/games/renamed")
+            self.assertEqual(ftp.pwd(), "/games")
+            ftp.cwd("..")
+            self.assertEqual(ftp.pwd(), "/")
+            ftp.rmd("/games")
+
+    def test_list_nlst_flags_paths_and_spaces(self):
+        with client.connect(HOST, CODE) as ftp:
+            ftp.mkd("/my folder")
+            ftp.storbinary("STOR /my folder/a file.txt", io.BytesIO(b"hello"))
+            for cmd in ("LIST -a /my folder", "LIST -la /my folder", "LIST /my folder"):
+                lines = []
+                ftp.retrlines(cmd, lines.append)
+                self.assertEqual(len(lines), 1)
+                self.assertTrue(lines[0].startswith("-rw-r--r--"))
+                self.assertTrue(lines[0].endswith(" a file.txt"))
+            root_lines = []
+            ftp.retrlines("LIST -l /", root_lines.append)
+            dir_lines = [line for line in root_lines if line.endswith(" my folder")]
+            self.assertEqual(len(dir_lines), 1)
+            self.assertTrue(dir_lines[0].startswith("d"))
+            single = []
+            ftp.retrlines("LIST /my folder/a file.txt", single.append)
+            self.assertEqual(len(single), 1)
+            self.assertTrue(single[0].startswith("-rw-r--r-- 1 link link 5 "))
+            self.assertTrue(single[0].endswith(" a file.txt"))
+            self.assertEqual(ftp.nlst("-a", "/my folder"), ["a file.txt"])
+            self.assertEqual(ftp.nlst("/my folder/a file.txt"), ["a file.txt"])
+
+    def test_epsv_feat_opts_and_lowercase_verbs(self):
+        with client.connect(HOST, CODE) as ftp:
+            self.assertEqual(ftp.sendcmd("pwd"), '257 "/" is current directory')
+            self.assertEqual(ftp.sendcmd("opts utf8 on"), "200 UTF8 set to on")
+            with self.assertRaisesRegex(ftplib.error_perm, "501"):
+                ftp.sendcmd("OPTS BOGUS ON")
+            self.assertEqual(ftp.sendcmd("MODE S"), "200 OK")
+            with self.assertRaisesRegex(ftplib.error_perm, "504"):
+                ftp.sendcmd("MODE B")
+            self.assertEqual(ftp.sendcmd("STRU F"), "200 OK")
+            with self.assertRaisesRegex(ftplib.error_perm, "504"):
+                ftp.sendcmd("STRU R")
+            with self.assertRaisesRegex(ftplib.error_perm, "522"):
+                ftp.sendcmd("EPSV 2")
+            with self.assertRaisesRegex(ftplib.error_perm, "501"):
+                ftp.sendcmd("EPSV bogus")
+            for cmd in ("EPSV", "EPSV 1"):
+                reply = ftp.sendcmd(cmd)
+                self.assertTrue(reply.startswith("229 Entering Extended Passive Mode (|||"))
+                port = int(reply.split("|||")[1].split("|")[0])
+                with socket.create_connection((HOST, port), timeout=3) as data:
+                    client._verify_reply(ftp.sendcmd("NLST /"), 150)
+                    payload = b""
+                    while chunk := data.recv(4096):
+                        payload += chunk
+                client._verify_reply(ftp.voidresp(), 226)
+                self.assertIn(b"3ds\r\n", payload)
+            self.assertEqual(ftp.sendcmd("site free"), "200 16777216")
+
+        # Verify RFC 2389 multi-line FEAT reply directly over raw socket.
+        with socket.create_connection((HOST, client.PORT), timeout=3) as sock:
+            sock.recv(256)
+            sock.sendall(b"USER link\r\n")
+            sock.recv(256)
+            sock.sendall(f"PASS {CODE}\r\n".encode())
+            sock.recv(256)
+            sock.sendall(b"FEAT\r\n")
+            feat = b""
+            while b"211 End\r\n" not in feat:
+                chunk = sock.recv(512)
+                if not chunk:
+                    break
+                feat += chunk
+            self.assertTrue(feat.startswith(b"211-Features:\r\n"))
+            for token in (b"EPSV\r\n", b"PASV\r\n", b"REST STREAM\r\n", b"SIZE\r\n", b"UTF8\r\n"):
+                self.assertIn(token, feat)
+            self.assertTrue(feat.endswith(b"211 End\r\n"))
+
+    def test_large_rest_and_putz_limits(self):
+        with client.connect(HOST, CODE) as ftp:
+            self.assertEqual(ftp.sendcmd("REST 200000000"), "350 Offset set")
+            with self.assertRaisesRegex(ftplib.error_perm, "502"):
+                ftp.sendcmd("REST 2147483648")
+            with self.assertRaisesRegex(ftplib.error_perm, "501"):
+                ftp.sendcmd(f"SITE PUTZ {self.hash} {128 * 1024 * 1024 + 1}")
+            with self.assertRaisesRegex(ftplib.error_perm, "501"):
+                ftp.sendcmd(f"SITE PUTZ {self.hash} {16 * 1024 * 1024 + 1} dill")
+            self.assertEqual(ftp.sendcmd(f"SITE PUTZ {self.hash} {len(self.app)}"), "200 0")
+            with self.assertRaisesRegex(ftplib.error_perm, "501"):
+                ftp.sendcmd("REST 1")
+
+    def test_path_validation_and_traversal_rejected(self):
+        with client.connect(HOST, CODE) as ftp:
+            bad_paths = (
+                "../outside",
+                "/../../etc/passwd",
+                "sdmc:escape",
+                "romfs:/boot.firm",
+                "a\\b",
+                "a\x01b",
+                "a*b",
+                "a?b",
+                'a"b',
+                "a<b",
+                "a>b",
+                "a|b",
+                "pair.key.",
+                "pair.key ",
+            )
+            for bad in bad_paths:
+                with self.subTest(path=bad):
+                    with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                        ftp.storbinary("STOR " + bad, io.BytesIO(b"x"))
+                    with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                        ftp.sendcmd("SIZE " + bad)
+            ftp.cwd("/3ds")
+            with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                ftp.retrbinary("RETR ../../outside", lambda _: None)
+
+    def test_pair_key_and_protected_dirs_enforced(self):
+        key_file = self.sd / "3ds/dartbrew-link/pair.key"
+        key_file.write_bytes(b"s" * 32)
+        with client.connect(HOST, CODE) as ftp:
+            self.assertNotIn("pair.key", ftp.nlst("/3ds/dartbrew-link"))
+            lines = []
+            ftp.retrlines("LIST /3ds/dartbrew-link", lines.append)
+            self.assertFalse(any("pair.key" in line.lower() for line in lines))
+
+            forbidden = (
+                "/3ds/dartbrew-link/pair.key",
+                "/3DS/DartBrew-Link/PAIR.KEY",
+                "/3ds/dartbrew-link/pair.key.",
+                "/3ds/dartbrew-link/pair.key ",
+                "/3ds/DARTBR~1/pair.key",
+                "/3ds/dartbrew-link/PAIR~1.KEY",
+            )
+            for path in forbidden:
+                with self.subTest(forbidden=path):
+                    with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                        ftp.retrbinary("RETR " + path, lambda _: None)
+                    with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                        ftp.storbinary("STOR " + path, io.BytesIO(b"pwn"))
+                    with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                        ftp.delete(path)
+                    with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                        ftp.sendcmd("SIZE " + path)
+                    with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                        ftp.sendcmd("RNFR " + path)
+                    with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                        ftp.retrlines("LIST " + path, lambda _: None)
+                    with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                        ftp.nlst(path)
+
+            ftp.storbinary("STOR /decoy", io.BytesIO(b"x"))
+            for path in ("/3ds/dartbrew-link/pair.key", "/3DS/DartBrew-Link/PAIR.KEY"):
+                ftp.sendcmd("RNFR /decoy")
+                with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                    ftp.sendcmd("RNTO " + path)
+            with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                ftp.sendcmd("RNFR /3ds/DARTBR~1")
+
+            protected_dirs = (
+                "/",
+                "/3ds",
+                "/3DS",
+                "/3ds/dartbrew-link",
+                "/3ds/DartBrew-Link",
+                "/3ds/dartbrew-link/files",
+                "/3ds/dartbrew-link/FILES",
+            )
+            for d in protected_dirs:
+                with self.subTest(protected=d):
+                    with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                        ftp.rmd(d)
+                    with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                        ftp.sendcmd("RNFR " + d)
+                    with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                        ftp.delete(d)
+                    with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                        ftp.storbinary("STOR " + d, io.BytesIO(b"x"))
+                    ftp.sendcmd("RNFR /decoy")
+                    with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                        ftp.sendcmd("RNTO " + d)
+            self.assertEqual(key_file.read_bytes(), b"s" * 32)
+
+    def test_host_symlinks_blocked(self):
+        if not hasattr(os, "symlink"):
+            self.skipTest("symlinks unavailable")
+        secret = self.folder / "outside_secret.txt"
+        secret.write_bytes(b"top-secret")
+        file_link = self.sd / "leak.txt"
+        dir_link = self.sd / "escape_dir"
+        try:
+            os.symlink(secret, file_link)
+            os.symlink(self.folder, dir_link)
+        except OSError:
+            self.skipTest("symlinks unavailable")
+        with client.connect(HOST, CODE) as ftp:
+            names = ftp.nlst("/")
+            self.assertNotIn("leak.txt", names)
+            self.assertNotIn("escape_dir", names)
+            with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                ftp.retrbinary("RETR /leak.txt", lambda _: None)
+            with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                ftp.storbinary("STOR /leak.txt", io.BytesIO(b"x"))
+            with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                ftp.delete("/leak.txt")
+            with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                ftp.sendcmd("SIZE /leak.txt")
+            with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                ftp.sendcmd("RNFR /leak.txt")
+            with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                ftp.cwd("/escape_dir")
+            with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                ftp.rmd("/escape_dir")
+            with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                ftp.retrbinary("RETR /escape_dir/outside_secret.txt", lambda _: None)
+            ftp.storbinary("STOR /ok.txt", io.BytesIO(b"ok"))
+            ftp.sendcmd("RNFR /ok.txt")
+            with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                ftp.sendcmd("RNTO /leak.txt")
+        self.assertEqual(secret.read_bytes(), b"top-secret")
+
+    def test_inbox_pinned_across_cwd_and_cache_invalidation(self):
+        tampered = self.app[:-1] + bytes([self.app[-1] ^ 1])
+        with client.connect(HOST, CODE) as ftp:
+            ftp.mkd("/subdir")
+            ftp.cwd("/subdir")
+            client.upload(ftp, HOST, io.BytesIO(self.app), self.hash, len(self.app))
+            self.assertEqual((self.inbox / f"{self.hash}.3dsx").read_bytes(), self.app)
+            self.assertFalse((self.sd / "subdir" / f"{self.hash}.3dsx").exists())
+
+            # Full-SD STOR overwriting inbox target invalidates verifiedDigest.
+            ftp.storbinary(f"STOR /3ds/dartbrew-link/files/{self.hash}.3dsx", io.BytesIO(tampered))
+            with self.assertRaisesRegex(ftplib.error_perm, "Unverified"):
+                ftp.sendcmd(f"SITE RUN {self.hash}")
+
+            # Full-SD RNFR/RNTO into inbox target invalidates verifiedDigest.
+            (self.inbox / f"{self.hash}.3dsx").write_bytes(self.app)
+            self.assertEqual(ftp.sendcmd(f"SITE PUTZ {self.hash} {len(self.app)}"), "200 ready")
+            ftp.storbinary("STOR /tampered.3dsx", io.BytesIO(tampered))
+            ftp.rename("/tampered.3dsx", f"/3ds/dartbrew-link/files/{self.hash}.3dsx")
+            with self.assertRaisesRegex(ftplib.error_perm, "Unverified"):
+                ftp.sendcmd(f"SITE RUN {self.hash}")
+
+            # SITE RUN still resolves inbox regardless of cwd.
+            (self.inbox / f"{self.hash}.3dsx").write_bytes(self.app)
+            (self.folder / ".approve").touch()
+            self.assertEqual(ftp.sendcmd(f"SITE PUTZ {self.hash} {len(self.app)}"), "200 ready")
+            self.assertEqual(ftp.sendcmd(f"SITE RUN {self.hash}"), "200 Launch scheduled")
+        self.assertEqual(self.server.wait(timeout=3), 0)
+
+    def test_client_list_default_and_control_char_rejection(self):
+        with tempfile.TemporaryDirectory() as folder:
+            key_dir = Path(folder) / ".dartbrew-link"
+            key_dir.mkdir(mode=0o700)
+            key = key_dir / f"{HOST}.key"
+            key.write_bytes(b"k" * 32)
+            os.chmod(key, 0o600)
+            fake_ftp = mock.MagicMock()
+            fake_ftp.__enter__.return_value = fake_ftp
+            with mock.patch.object(client, "_default_keys_dir", return_value=key_dir), \
+                 mock.patch.object(client, "connect", return_value=fake_ftp), \
+                 mock.patch.object(client, "_download") as download_mock, \
+                 mock.patch("sys.argv", ["client.py", HOST, "list"]):
+                client.main()
+            self.assertEqual(download_mock.call_args.args[2], "LIST /")
+            with mock.patch.object(client, "_default_keys_dir", return_value=key_dir), \
+                 mock.patch.object(client, "connect", return_value=fake_ftp), \
+                 mock.patch.object(client, "_download") as download_mock, \
+                 mock.patch("sys.argv", ["client.py", HOST, "list", "/3ds/dartbrew-link/files"]):
+                client.main()
+            self.assertEqual(download_mock.call_args.args[2], "LIST /3ds/dartbrew-link/files")
+            with mock.patch.object(client, "_default_keys_dir", return_value=key_dir), \
+                 mock.patch.object(client, "connect", return_value=fake_ftp), \
+                 mock.patch("sys.argv", ["client.py", HOST, "list", "/bad\r\nQUIT"]):
+                with self.assertRaisesRegex(ValueError, "control characters"):
+                    client.main()
+
+    def test_retr_runtime_log_reads_sd_root(self):
+        (self.sd / "ctr-runtime.log").write_bytes(b"log-line\n")
+        with client.connect(HOST, CODE) as ftp:
+            out = io.BytesIO()
+            ftp.retrbinary("RETR ctr-runtime.log", out.write)
+            self.assertEqual(out.getvalue(), b"log-line\n")
+
+    def test_rnto_cannot_bypass_commit_verification(self):
+        tampered_app = self.app[:-1] + bytes([self.app[-1] ^ 1])
+        valid_dill = b"\x90\xab\xcd\xef" + (b"dart-kernel" * 64)
+        valid_dill_hash = hashlib.sha256(valid_dill).hexdigest()
+        tampered_dill = b"\x90\xab\xcd\xef" + (b"evil-kernel" * 64)
+        self.assertEqual(len(valid_dill), len(tampered_dill))
+        with client.connect(HOST, CODE) as ftp:
+            for kind, payload, digest, tampered, partial_name in (
+                ("3dsx", self.app, self.hash, tampered_app, f"{self.hash}.part"),
+                ("dill", valid_dill, valid_dill_hash, tampered_dill, f"{valid_dill_hash}.dill.part"),
+            ):
+                with self.subTest(kind=kind):
+                    ftp.storbinary(f"STOR /evil.{kind}", io.BytesIO(tampered))
+                    suffix = "" if kind == "3dsx" else f" {kind}"
+                    self.assertEqual(ftp.sendcmd(f"SITE PUTZ {digest} {len(payload)}{suffix}"), "200 0")
+                    with client._open_passive(ftp, HOST) as data:
+                        client._verify_reply(ftp.sendcmd(f"STOR {partial_name}"), 150)
+                        data.sendall(zlib.compress(payload, level=1))
+                    client._verify_reply(ftp.voidresp(), 226)
+                    # RNTO swaps the staged partial and must invalidate upload state.
+                    ftp.rename(f"/evil.{kind}", f"/3ds/dartbrew-link/files/{partial_name}")
+                    with self.assertRaisesRegex(ftplib.error_perm, "Incomplete"):
+                        ftp.sendcmd("SITE COMMIT")
+                    # Re-opening with SITE PUT must re-hash from disk and reject the tampered file.
+                    self.assertEqual(
+                        ftp.sendcmd(f"SITE PUT {digest} {len(payload)}{suffix}"),
+                        f"200 {len(payload)}",
+                    )
+                    with self.assertRaisesRegex(ftplib.error_perm, "Invalid header or digest"):
+                        ftp.sendcmd("SITE COMMIT")
+                    self.assertFalse((self.inbox / partial_name).exists())
+
+    def test_upload_rest_exceeding_size_rejected(self):
+        oversized = b"X" * 200
+        (self.inbox / f"{self.hash}.part").write_bytes(oversized)
+        with client.connect(HOST, CODE) as ftp:
+            with self.assertRaisesRegex(ftplib.error_perm, "Partial too large"):
+                ftp.sendcmd(f"SITE PUT {self.hash} 100")
+        (self.inbox / f"{self.hash}.part").unlink()
+        with client.connect(HOST, CODE) as ftp:
+            self.assertEqual(ftp.sendcmd(f"SITE PUT {self.hash} 100"), "200 0")
+            # Swap in an oversized partial directly on disk and attempt REST 200.
+            (self.inbox / f"{self.hash}.part").write_bytes(oversized)
+            with client._open_passive(ftp, HOST):
+                client._verify_reply(ftp.sendcmd("REST 200"), 350)
+                with self.assertRaisesRegex(ftplib.error_perm, "Invalid upload target"):
+                    ftp.sendcmd(f"STOR {self.hash}.part")
+
+    def test_site_inbox_rejects_host_symlinks(self):
+        if not hasattr(os, "symlink"):
+            self.skipTest("symlinks unavailable")
+        outside_part = self.folder / "outside_part.bin"
+        outside_part.write_bytes(b"original")
+        outside_app = self.folder / "outside_app.3dsx"
+        outside_app.write_bytes(self.app)
+        part_link = self.inbox / f"{self.hash}.part"
+        app_link = self.inbox / f"{self.hash}.3dsx"
+        try:
+            os.symlink(outside_part, part_link)
+            os.symlink(outside_app, app_link)
+        except OSError:
+            self.skipTest("symlinks unavailable")
+        with client.connect(HOST, CODE) as ftp:
+            with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                ftp.sendcmd(f"SITE PUT {self.hash} {len(self.app)}")
+            with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                ftp.sendcmd(f"SITE PUTZ {self.hash} {len(self.app)}")
+            with self.assertRaisesRegex(ftplib.error_perm, "Unverified"):
+                ftp.sendcmd(f"SITE RUN {self.hash}")
+        self.assertEqual(outside_part.read_bytes(), b"original")
+        app_link.unlink()
+        other_hash = hashlib.sha256(b"3DSX" + b"\x00" * 28).hexdigest()
+        other_link = self.inbox / f"{other_hash}.part"
+        os.symlink(outside_part, other_link)
+        with client.connect(HOST, CODE) as ftp:
+            with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                ftp.sendcmd(f"SITE PUT {other_hash} 32")
+            with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                ftp.sendcmd(f"SITE PUTZ {other_hash} 32")
+        self.assertEqual(outside_part.read_bytes(), b"original")
+
+    def test_stor_missing_parent_invalid_offset_and_temp_safety(self):
+        with client.connect(HOST, CODE) as ftp:
+            with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                ftp.storbinary("STOR /missing_dir/file.txt", io.BytesIO(b"nope"))
+            with client._open_passive(ftp, HOST):
+                client._verify_reply(ftp.sendcmd("REST 5"), 350)
+                with self.assertRaisesRegex(ftplib.error_perm, "Invalid offset"):
+                    ftp.sendcmd("STOR /does_not_exist.txt")
+            ftp.storbinary("STOR /orig.txt", io.BytesIO(b"keep-me"))
+            with client._open_passive(ftp, HOST):
+                client._verify_reply(ftp.sendcmd("REST 99"), 350)
+                with self.assertRaisesRegex(ftplib.error_perm, "Invalid offset"):
+                    ftp.sendcmd("STOR /orig.txt")
+            # Oversized overwrite exceeding free-space reserve leaves original intact and no temp file.
+            with client._open_passive(ftp, HOST) as data:
+                client._verify_reply(ftp.sendcmd("STOR /orig.txt"), 150)
+                chunk = b"Z" * 65536
+                try:
+                    for _ in range(241):
+                        data.sendall(chunk)
+                except OSError:
+                    pass
+            with self.assertRaisesRegex(ftplib.error_temp, "426"):
+                ftp.voidresp()
+            self.assertEqual((self.sd / "orig.txt").read_bytes(), b"keep-me")
+            self.assertEqual(list(self.sd.glob(".dartbrew-tmp.*")), [])
+            # Uploading a file named .dartbrew-tmp.1 must not collide with staging temp file.
+            ftp.storbinary("STOR /.dartbrew-tmp.1", io.BytesIO(b"literal-name"))
+            out = io.BytesIO()
+            ftp.retrbinary("RETR /.dartbrew-tmp.1", out.write)
+            self.assertEqual(out.getvalue(), b"literal-name")
+
+    def test_cdup_rmd_nonempty_and_case_sensitive_rnto(self):
+        with client.connect(HOST, CODE) as ftp:
+            ftp.mkd("/parent")
+            ftp.mkd("/parent/child")
+            ftp.cwd("/parent/child")
+            ftp.voidcmd("CDUP")
+            self.assertEqual(ftp.pwd(), "/parent")
+            with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                ftp.rmd("/parent")
+            if os.name == "posix":
+                ftp.mkd("/case_dir")
+                ftp.storbinary("STOR /case_dir/keep.txt", io.BytesIO(b"ok"))
+                ftp.mkd("/CASE_DIR")
+                with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                    ftp.rename("/case_dir", "/CASE_DIR")
+                self.assertEqual((self.sd / "case_dir/keep.txt").read_bytes(), b"ok")
+                self.assertTrue((self.sd / "CASE_DIR").is_dir())

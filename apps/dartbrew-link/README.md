@@ -90,34 +90,55 @@ a single responding console. The CLI verifies the returned run ID. Omit
 
 ## Transfers
 
-Use `push FILE` to upload without launching, `list` to inspect files, or
-`log` to stream the SDK journal from `sdmc:/ctr-runtime.log`. The client
-retries interrupted uploads twice. Rerun the command after a longer outage.
-Launch requests are sent once. X restarts networking and changes the code.
+Use `push FILE` to upload without launching, `list [PATH]` to inspect SD
+directories (defaults to `/`), or `log` to stream the SDK journal from
+`sdmc:/ctr-runtime.log`. The client retries interrupted uploads twice. Rerun
+the command after a longer outage. Launch requests are sent once. X restarts
+networking and changes the code.
 
 Use a trusted private LAN. FTP sends the code and data in clear text. One
 client can connect at a time as `link` on TCP 17501, with passive data ports
-17502–17517. Disconnect your FTP client before using the Python client.
-The FTP root is the flat `/3ds/dartbrew-link/files/` inbox. Ordinary uploads
-need a new filename under 64 characters. Use letters, digits, dots, hyphens
-and underscores. Hidden names and double dots are rejected. Use FTP DELE to
-remove stale builds or partial files. The root journal alias is read-only.
+17502–17517 (`PASV` and `EPSV`). In FileZilla or WinSCP, set maximum
+simultaneous connections to `1` and disconnect your FTP client before using the
+Python client.
 
-The app reserves 1 MiB of free space and caps each upload at 128 MiB (16 MiB
-for staged `.dill` kernels). `SITE PUTZ <sha256> <bytes> [3dsx|dill]` starts a
-fresh level-1 zlib-compressed upload (`200 0` or `200 ready`), bounding
-compressed wire bytes slightly above `<bytes>` and rejecting `REST != 0`,
-inflate errors, decompression past `<bytes>`, truncated streams, and trailing
-bytes. Older servers that answer `502` fall back transparently to
-uncompressed resumable `SITE PUT <sha256> <bytes> [3dsx|dill]`. Uploads stream
-SHA-256 inline while writing `<sha256>.part` (or `<sha256>.dill.part`) with
-64 KiB buffered SD I/O. `SITE COMMIT` validates the streamed digest and payload
-header (`3DSX` layout or big-endian `0x90ABCDEF` kernel magic) before renaming
-into place. Clients issue `SITE RUN <sha256> [hex]` in the same authenticated
-session right after `SITE PUT[Z]`/`SITE COMMIT`; `SITE RUN` only ever executes
-`.3dsx` images, caches the just-verified app digest for immediate same-session
-launch (cleared on `DELE`, non-upload `STOR`, or another `.3dsx`
-`SITE PUT[Z]`), and performs a full SD SHA-256 check on cold launches.
+The FTP root `/` maps to the full SD card (`sdmc:/`), supporting `CWD`, `CDUP`,
+`PWD`, `MKD`, `RMD`, `RNFR`/`RNTO`, `DELE`, `SIZE`, `REST` (up to `INT32_MAX`),
+`RETR`, overwrite-safe `STOR` (same-directory temp file + rename for fresh
+writes; resume seek/truncate for `REST > 0`), `LIST`/`NLST` (including `-a`,
+`-l`, directory/file paths, and spaces), `EPSV`, `FEAT`, and `OPTS UTF8 ON`.
+Full-SD FTP grants full write access across the SD card (such as `/3ds/` and
+`/luma/`), except for two safety boundaries enforced case-insensitively:
+
+- `/3ds/dartbrew-link/pair.key` (and FAT32 short-name `~` aliases under `/3ds/`
+  or `/3ds/dartbrew-link/`) is hidden from listings and denied on all FTP
+  operations.
+- `/`, `/3ds`, `/3ds/dartbrew-link`, and `/3ds/dartbrew-link/files` cannot be
+  removed or renamed.
+
+Path separators `\`, newlib device prefixes (`:`), control characters,
+FAT32-invalid characters, trailing dots/spaces, and escaping `..` segments are
+rejected. Host loopback tests also reject symlinks with `lstat` / `O_NOFOLLOW`.
+`SITE PUT`/`PUTZ`/`COMMIT`/`RUN` and active-upload `STOR <sha256>.part` stay
+pinned to `/3ds/dartbrew-link/files/` regardless of the current FTP working
+directory.
+
+The app reserves 1 MiB of free space and caps each `SITE PUT[Z]` upload at
+128 MiB (16 MiB for staged `.dill` kernels). `SITE PUTZ <sha256> <bytes>
+[3dsx|dill]` starts a fresh level-1 zlib-compressed upload (`200 0` or
+`200 ready`), bounding compressed wire bytes slightly above `<bytes>` and
+rejecting `REST != 0`, inflate errors, decompression past `<bytes>`, truncated
+streams, and trailing bytes. Older servers that answer `502` fall back
+transparently to uncompressed resumable `SITE PUT <sha256> <bytes>
+[3dsx|dill]`. Uploads stream SHA-256 inline while writing `<sha256>.part` (or
+`<sha256>.dill.part`) with 64 KiB buffered SD I/O. `SITE COMMIT` validates the
+streamed digest and payload header (`3DSX` layout or big-endian `0x90ABCDEF`
+kernel magic) before renaming into place. Clients issue `SITE RUN <sha256>
+[hex]` in the same authenticated session right after `SITE PUT[Z]`/`SITE
+COMMIT`; `SITE RUN` only ever executes `.3dsx` images, caches the just-verified
+app digest for immediate same-session launch (cleared on `DELE`, `RMD`, `RNFR`,
+`RNTO`, non-upload `STOR`, or another `.3dsx` `SITE PUT[Z]`), and performs a
+full SD SHA-256 check on cold launches.
 Arguments are hex-encoded NUL-terminated UTF-8 strings. The 1024-byte loader
 block includes argc and the executable path. A matching digest verifies
 transfer integrity only. Approve only builds you trust.

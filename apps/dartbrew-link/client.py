@@ -511,7 +511,8 @@ def main():
     parser.add_argument("--manual", action="store_true", help="Prompt for the FTP code")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("status")
-    commands.add_parser("list")
+    list_parser = commands.add_parser("list")
+    list_parser.add_argument("path", nargs="?", default="/")
     commands.add_parser("log")
     commands.add_parser("probe").add_argument(
         "--interrupt", action="store_true", help="Test recovery before normal teardown"
@@ -564,10 +565,12 @@ def main():
         if options.command == "status":
             print(_sanitize(_verify_reply(ftp.sendcmd("SITE FREE"), 200)), "bytes free")
         elif options.command == "list":
+            if any(ch in options.path for ch in ("\r", "\n", "\x00")):
+                raise ValueError("List path must not contain control characters.")
             _download(
                 ftp,
                 options.host,
-                "LIST",
+                f"LIST {options.path}",
                 lambda chunk: sys.stdout.buffer.write(_sanitize_list_bytes(chunk)),
                 max_bytes=MAX_LIST_BYTES,
             )
