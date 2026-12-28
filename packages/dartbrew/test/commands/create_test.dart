@@ -269,12 +269,116 @@ void main() {
           } else {
             Link(target).createSync(outside.path);
           }
+          addTearDown(() {
+            if (FileSystemEntity.typeSync(target, followLinks: false) ==
+                FileSystemEntityType.link) {
+              Link(target).deleteSync();
+            }
+          });
         },
       ),
       throwsA(isA<FileSystemException>()),
     );
     expect(secret.readAsStringSync(), 'keep');
     expect(File(p.join(outside.path, 'main.dart')).existsSync(), isFalse);
+  });
+
+  test(
+    'refuses regular file and symlink/junction as target directory',
+    () async {
+      final sdk = fakeSdk(tools: {'dart': 0});
+      final parent = testFolder('dartbrew-create-targets-');
+      final fileTarget = File(p.join(parent.path, 'snake'))
+        ..writeAsStringSync('keep');
+      final runner = CommandRunner<int>('dartbrew', 'test')
+        ..addCommand(createCommand(sdkDir: () => sdk.root.path));
+      for (final args in [
+        ['create', '--no-pub', fileTarget.path],
+        ['create', '--no-pub', '--force', fileTarget.path],
+      ]) {
+        await expectLater(
+          runner.run(args),
+          throwsA(
+            isA<FileSystemException>().having(
+              (e) => e.message,
+              'message',
+              contains('not a directory'),
+            ),
+          ),
+        );
+      }
+      expect(fileTarget.readAsStringSync(), 'keep');
+
+      final outside = Directory(p.join(parent.path, 'outside'))..createSync();
+      final linkTarget = p.join(parent.path, 'lizard');
+      if (Platform.isWindows) {
+        final res = Process.runSync('cmd', [
+          '/c',
+          'mklink',
+          '/J',
+          linkTarget,
+          outside.path,
+        ]);
+        expect(res.exitCode, 0, reason: '${res.stdout}\n${res.stderr}');
+      } else {
+        Link(linkTarget).createSync(outside.path);
+      }
+      addTearDown(() {
+        if (FileSystemEntity.typeSync(linkTarget, followLinks: false) ==
+            FileSystemEntityType.link) {
+          Link(linkTarget).deleteSync();
+        }
+      });
+      for (final args in [
+        ['create', '--no-pub', linkTarget],
+        ['create', '--no-pub', '--force', linkTarget],
+      ]) {
+        await expectLater(
+          runner.run(args),
+          throwsA(
+            isA<FileSystemException>().having(
+              (e) => e.message,
+              'message',
+              contains('symbolic link directory'),
+            ),
+          ),
+        );
+      }
+      expect(outside.listSync(), isEmpty);
+    },
+  );
+
+  test('--force refuses symlinked .dart_tool before running pub get', () async {
+    final outside = testFolder('dartbrew-create-tool-outside-');
+    final sdk = fakeSdk(tools: {'dart': 0});
+    final parent = testFolder('dartbrew-create-tool-');
+    final root = Directory(p.join(parent.path, 'snake'))..createSync();
+    final dartTool = p.join(root.path, '.dart_tool');
+    if (Platform.isWindows) {
+      final res = Process.runSync('cmd', [
+        '/c',
+        'mklink',
+        '/J',
+        dartTool,
+        outside.path,
+      ]);
+      expect(res.exitCode, 0, reason: '${res.stdout}\n${res.stderr}');
+    } else {
+      Link(dartTool).createSync(outside.path);
+    }
+    addTearDown(() {
+      if (FileSystemEntity.typeSync(dartTool, followLinks: false) ==
+          FileSystemEntityType.link) {
+        Link(dartTool).deleteSync();
+      }
+    });
+    final runner = CommandRunner<int>('dartbrew', 'test')
+      ..addCommand(createCommand(sdkDir: () => sdk.root.path));
+    await expectLater(
+      runner.run(['create', '--force', root.path]),
+      throwsA(isA<FileSystemException>()),
+    );
+    expect(sdk.calls('dart'), isEmpty);
   });
 
   test(

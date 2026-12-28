@@ -7,6 +7,7 @@ import 'package:dartbrew/src/device/device.dart';
 import 'package:dartbrew/src/device/run_identity.dart';
 import 'package:dartbrew/src/errors.dart';
 import 'package:dartbrew/src/targets/ctr/azahar.dart';
+import 'package:dartbrew/src/targets/ctr/azahar_device.dart';
 import 'package:dartbrew/src/targets/ctr/pipeline.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
@@ -328,6 +329,131 @@ void main() {
       );
     });
 
+    test('DARTBREW_AZAHAR missing file fails loudly without PATH fallback', () {
+      final dir = _temp().path;
+      final name = Platform.isWindows ? 'azahar.exe' : 'azahar';
+      final onPath = File(p.join(_mkdir(p.join(dir, 'path')), name))
+        ..writeAsStringSync('');
+      final missing = p.join(dir, 'missing', name);
+      final host = _host(Platform.operatingSystem, dir, {
+        'DARTBREW_AZAHAR': missing,
+        'PATH': onPath.parent.path,
+      });
+      expect(
+        () => locateAzahar(host),
+        throwsA(
+          isA<DartbrewException>().having(
+            (e) => e.message,
+            'message',
+            allOf(contains(missing), contains('DARTBREW_AZAHAR')),
+          ),
+        ),
+      );
+    });
+
+    test('quoted sdmc_directory, XDG_DATA_HOME, missing home, and unsafe '
+        'config/user entries', () {
+      final dir = _temp().path;
+      final home = _mkdir(p.join(dir, 'home'));
+      final xdg = _mkdir(p.join(dir, 'xdg'));
+      final custom = p.join(dir, 'quoted sdmc');
+      _emuIni(p.join(xdg, 'azahar-emu'), '"$custom"');
+
+      expect(
+        azaharSdmc(
+          'azahar',
+          _host('linux', dir, {'HOME': home, 'XDG_DATA_HOME': xdg}),
+        ),
+        p.normalize(custom),
+      );
+
+      expect(
+        () => azaharSdmc('azahar', _host('linux', dir, const {})),
+        throwsA(
+          isA<DartbrewException>().having(
+            (e) => e.message,
+            'message',
+            contains('DARTBREW_AZAHAR_SDMC'),
+          ),
+        ),
+      );
+
+      // Non-regular emu.ini (directory) is ignored.
+      final appData = p.join(dir, 'Roaming');
+      _mkdir(p.join(appData, 'Azahar', 'config', 'emu.ini'));
+      expect(
+        azaharSdmc('azahar.exe', _host('windows', dir, {'APPDATA': appData})),
+        p.join(appData, 'Azahar', 'sdmc'),
+      );
+
+      // Symlinked config/, emu.ini, and cwd/user (skip if OS forbids links).
+      final targetDir = _mkdir(p.join(dir, 'target'));
+      final targetFile = File(p.join(targetDir, 'emu.ini'))
+        ..writeAsStringSync(
+          '[Data Storage]\nuse_custom_storage=true\nsdmc_directory=evil\n',
+        );
+      void createDirLink(String linkPath, String targetPath) {
+        if (Platform.isWindows) {
+          final res = Process.runSync('cmd', [
+            '/c',
+            'mklink',
+            '/J',
+            linkPath,
+            targetPath,
+          ]);
+          expect(res.exitCode, 0, reason: '${res.stdout}\n${res.stderr}');
+        } else {
+          Link(linkPath).createSync(targetPath);
+        }
+        addTearDown(() {
+          if (FileSystemEntity.typeSync(linkPath, followLinks: false) ==
+              FileSystemEntityType.link) {
+            Link(linkPath).deleteSync();
+          }
+        });
+      }
+
+      final symUser = _mkdir(
+        p.join(dir, 'sym-cfg-home', '.local', 'share', 'azahar-emu'),
+      );
+      createDirLink(p.join(symUser, 'config'), targetDir);
+      expect(
+        azaharSdmc(
+          'azahar',
+          _host('linux', dir, {'HOME': p.join(dir, 'sym-cfg-home')}),
+        ),
+        p.join(symUser, 'sdmc'),
+      );
+
+      final cwd = _mkdir(p.join(dir, 'sym-cwd'));
+      createDirLink(p.join(cwd, 'user'), targetDir);
+      final exe = p.join(dir, 'bin', 'azahar');
+      expect(
+        azaharWorkingDirectory(exe, _host('linux', cwd, {'HOME': home})),
+        p.dirname(exe),
+      );
+
+      final symIniHome = _mkdir(p.join(dir, 'sym-ini-home'));
+      final symIniUser = _mkdir(
+        p.join(symIniHome, '.local', 'share', 'azahar-emu', 'config'),
+      );
+      final symIniPath = p.join(symIniUser, 'emu.ini');
+      var fileLinkCreated = false;
+      try {
+        Link(symIniPath).createSync(targetFile.path);
+        fileLinkCreated = true;
+      } on FileSystemException catch (error) {
+        if (!Platform.isWindows || error.osError?.errorCode != 1314) rethrow;
+        // File symlinks may require elevation on Windows.
+      }
+      if (fileLinkCreated) {
+        expect(
+          azaharSdmc('azahar', _host('linux', dir, {'HOME': symIniHome})),
+          p.join(symIniHome, '.local', 'share', 'azahar-emu', 'sdmc'),
+        );
+      }
+    });
+
     test('nothing found names --azahar and DARTBREW_AZAHAR', () {
       expect(
         () => locateAzahar(_host(Platform.operatingSystem, _temp().path)),
@@ -535,4 +661,198 @@ void main() {
     expect(r.code, 1);
     expect(r.err, contains(missing));
   });
+
+  group('AzaharDevice safety and journal truncation', () {
+    test('rejects malformed runId and non-regular/symlinked paths', () async {
+      final dir = _temp();
+      final app = File(p.join(dir.path, 'app.3dsx'))..writeAsStringSync('3dsx');
+      final badId = RunIdentity(
+        schema: 2,
+        runId: '../escape',
+        fixture: 'hello',
+        mode: BuildMode.aot,
+        compatibility: 'b' * 64,
+        artifactSha256: 'c' * 64,
+        buildId: 'd' * 64,
+        environment: RunEnvironment.azahar,
+      );
+      final sdmc = _mkdir(p.join(dir.path, 'sdmc'));
+      final device = AzaharDevice(
+        executable: 'azahar',
+        sdmc: sdmc,
+        start:
+            (
+              _,
+              _, {
+              workingDirectory,
+              environment,
+              mode = ProcessStartMode.normal,
+            }) => throw StateError('should not start'),
+      );
+      await expectLater(
+        device.launch(app, badId, 17491),
+        throwsA(isA<DartbrewException>()),
+      );
+
+      final goodId = RunIdentity(
+        schema: 2,
+        runId: 'a' * 32,
+        fixture: 'hello',
+        mode: BuildMode.aot,
+        compatibility: 'b' * 64,
+        artifactSha256: 'c' * 64,
+        buildId: 'd' * 64,
+        environment: RunEnvironment.azahar,
+      );
+      // Non-regular cfg file (directory).
+      final badCfgSdmc = _mkdir(p.join(dir.path, 'bad-cfg-sdmc'));
+      _mkdir(p.join(badCfgSdmc, 'ctr-runtime-run.cfg'));
+      await expectLater(
+        AzaharDevice(
+          executable: 'azahar',
+          sdmc: badCfgSdmc,
+        ).launch(app, goodId, 17491),
+        throwsA(isA<DartbrewException>()),
+      );
+
+      // Symlinked/junctioned sdmc and dartbrew-azahar/, plus file symlinks
+      // for cfg and journal when host permits.
+      final targetDir = _mkdir(p.join(dir.path, 'target'));
+      final targetFile = File(p.join(targetDir, 'file'))..writeAsStringSync('');
+      void createDirLink(String linkPath, String targetPath) {
+        if (Platform.isWindows) {
+          final res = Process.runSync('cmd', [
+            '/c',
+            'mklink',
+            '/J',
+            linkPath,
+            targetPath,
+          ]);
+          expect(res.exitCode, 0, reason: '${res.stdout}\n${res.stderr}');
+        } else {
+          Link(linkPath).createSync(targetPath);
+        }
+        addTearDown(() {
+          if (FileSystemEntity.typeSync(linkPath, followLinks: false) ==
+              FileSystemEntityType.link) {
+            Link(linkPath).deleteSync();
+          }
+        });
+      }
+
+      final symSdmc = p.join(dir.path, 'sym-sdmc');
+      createDirLink(symSdmc, targetDir);
+      await expectLater(
+        AzaharDevice(
+          executable: 'azahar',
+          sdmc: symSdmc,
+        ).launch(app, goodId, 17491),
+        throwsA(isA<DartbrewException>()),
+      );
+      final symAppSdmc = _mkdir(p.join(dir.path, 'sym-app-sdmc'));
+      createDirLink(p.join(symAppSdmc, 'dartbrew-azahar'), targetDir);
+      await expectLater(
+        AzaharDevice(
+          executable: 'azahar',
+          sdmc: symAppSdmc,
+        ).launch(app, goodId, 17491),
+        throwsA(isA<DartbrewException>()),
+      );
+
+      final symCfgSdmc = _mkdir(p.join(dir.path, 'sym-cfg-sdmc'));
+      final symCfgPath = p.join(symCfgSdmc, 'ctr-runtime-run.cfg');
+      var fileLinkCreated = false;
+      try {
+        Link(symCfgPath).createSync(targetFile.path);
+        fileLinkCreated = true;
+      } on FileSystemException catch (error) {
+        if (!Platform.isWindows || error.osError?.errorCode != 1314) rethrow;
+        // File symlinks may require elevation on Windows.
+      }
+      if (fileLinkCreated) {
+        await expectLater(
+          AzaharDevice(
+            executable: 'azahar',
+            sdmc: symCfgSdmc,
+          ).launch(app, goodId, 17491),
+          throwsA(isA<DartbrewException>()),
+        );
+        final symLogSdmc = _mkdir(p.join(dir.path, 'sym-log-sdmc'));
+        Link(p.join(symLogSdmc, 'ctr-runtime.log')).createSync(targetFile.path);
+        await expectLater(
+          AzaharDevice(
+            executable: 'azahar',
+            sdmc: symLogSdmc,
+          ).launch(app, goodId, 17491),
+          throwsA(isA<DartbrewException>()),
+        );
+      }
+    });
+
+    test('resets read offset to 0 when journal file is truncated', () async {
+      final dir = _temp();
+      final sdmc = _mkdir(p.join(dir.path, 'sdmc'));
+      final journalFile = File(p.join(sdmc, 'ctr-runtime.log'))
+        ..writeAsStringSync('0123456789' * 10);
+      final app = File(p.join(dir.path, 'app.3dsx'))..writeAsStringSync('3dsx');
+      final exitCompleter = Completer<int>();
+      final device = AzaharDevice(
+        executable: 'azahar',
+        sdmc: sdmc,
+        pollInterval: const Duration(milliseconds: 20),
+        start:
+            (
+              _,
+              _, {
+              workingDirectory,
+              environment,
+              mode = ProcessStartMode.normal,
+            }) async => _ControlledProcess(exitCompleter),
+      );
+      final identity = RunIdentity(
+        schema: 2,
+        runId: 'b' * 32,
+        fixture: 'trunc',
+        mode: BuildMode.aot,
+        compatibility: 'b' * 64,
+        artifactSha256: 'c' * 64,
+        buildId: 'd' * 64,
+        environment: RunEnvironment.azahar,
+      );
+      await device.launch(app, identity, 17491);
+      // Replace the journal with shorter content after launch recorded offset 100.
+      journalFile.writeAsStringSync('short\n');
+      final chunks = <int>[];
+      final done = Completer<void>();
+      final sub = device.journal().listen((chunk) {
+        chunks.addAll(chunk);
+        if (!done.isCompleted) done.complete();
+      });
+      await done.future.timeout(const Duration(seconds: 5));
+      await sub.cancel();
+      if (!exitCompleter.isCompleted) exitCompleter.complete(0);
+      await device.dispose();
+      expect(String.fromCharCodes(chunks), 'short\n');
+    });
+  });
+}
+
+final class _ControlledProcess implements Process {
+  final Completer<int> _exit;
+  _ControlledProcess(this._exit);
+  @override
+  Future<int> get exitCode => _exit.future;
+  @override
+  Stream<List<int>> get stdout => const Stream.empty();
+  @override
+  Stream<List<int>> get stderr => const Stream.empty();
+  @override
+  IOSink get stdin => throw UnsupportedError('unused');
+  @override
+  int get pid => 0;
+  @override
+  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
+    if (!_exit.isCompleted) _exit.complete(0);
+    return true;
+  }
 }

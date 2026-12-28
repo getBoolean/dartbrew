@@ -1,9 +1,11 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'package:release_tools/src/conformance/batch_executor.dart'
-    show BoundedStringCollector;
+    show BoundedStringCollector, verifiedProcessExit;
 import 'package:release_tools/src/conformance/batch_harness.dart';
 import 'package:release_tools/src/conformance/models.dart';
 import 'package:release_tools/src/conformance/runner.dart';
@@ -23,6 +25,7 @@ final class _FakeExecutor implements BatchExecutor {
     this.throwInfraError = false,
     this.missingDone = false,
     this.onWorkspace,
+    this.sdkManifestSha256,
   });
 
   final Set<String> compileErrorIds;
@@ -35,7 +38,9 @@ final class _FakeExecutor implements BatchExecutor {
   final bool throwInfraError;
   final bool missingDone;
   final Future<void> Function(Directory)? onWorkspace;
+  final String? sdkManifestSha256;
   final List<List<String>> invocations = <List<String>>[];
+  int _receiptSeq = 0;
 
   @override
   Future<BatchExecutionOutcome> executeBatch({
@@ -100,8 +105,31 @@ final class _FakeExecutor implements BatchExecutor {
       );
     }
     if (!missingDone) events.add(BatchDoneEvent(count: tests.length));
-    return BatchCompleted(events: events);
+    final receipt = sdkManifestSha256 == null
+        ? null
+        : (
+            runId: (++_receiptSeq).toRadixString(16).padLeft(32, '0'),
+            artifactSha256: 'a' * 64,
+            sdkManifestSha256: sdkManifestSha256!,
+            count: tests.length,
+          );
+    return BatchCompleted(events: events, receipt: receipt);
   }
+}
+
+final class _FixedOutcomeExecutor implements BatchExecutor {
+  const _FixedOutcomeExecutor(this.outcome);
+
+  final BatchExecutionOutcome outcome;
+
+  @override
+  Future<BatchExecutionOutcome> executeBatch({
+    required List<TestCase> tests,
+    required Directory workspace,
+    required File entrypoint,
+    required String batchToken,
+    required ConformanceRunConfig config,
+  }) async => outcome;
 }
 
 Future<Directory> _makeSyntheticSdk(List<String> names) async {
@@ -479,6 +507,247 @@ corelib/stale_test: Skip # [out-of-scope] Removed upstream.
         expect(report.unexpectedFailureCount, 1);
         expect(report.outcomes.single.actual, ActualOutcome.skipped);
         expect(report.outcomes.single.matched, isFalse);
+      },
+    );
+
+    test(
+      'writes bisected progressFile JSONL records with separate fingerprints and receipts',
+      () async {
+        final sdk = await _makeSyntheticSdk(['p0', 'p1', 'p2', 'p3']);
+        final ctrSdk = testFolder('conformance-ctrsdk-');
+        final manifestBytes = utf8.encode('{"schema":2}');
+        await File(p.join(ctrSdk.path, 'sdk.json')).writeAsBytes(manifestBytes);
+        final manifestSha = sha256.convert(manifestBytes).toString();
+        final progressFile = File(p.join(ctrSdk.path, 'progress.jsonl'));
+
+        final fake = _FakeExecutor(
+          compileErrorIds: {'corelib/p2_test'},
+          reportSource: true,
+          sdkManifestSha256: manifestSha,
+        );
+        const timeout = Duration(seconds: 15);
+        final report = await ConformanceRunner(executor: fake).run(
+          ConformanceRunConfig(
+            dartSdk: sdk,
+            suites: const ['corelib'],
+            mode: ConformanceMode.aot,
+            environment: ConformanceEnvironment.hardware,
+            ctrSdkPath: ctrSdk.path,
+            progressFile: progressFile,
+            perTestTimeout: timeout,
+            batchSize: 4,
+          ),
+        );
+        expect(report.passedCount, 3);
+        expect(report.unexpectedFailureCount, 1);
+        final lines = [
+          for (final line in const LineSplitter().convert(
+            progressFile.readAsStringSync(),
+          ))
+            if (line.trim().isNotEmpty)
+              jsonDecode(line) as Map<String, Object?>,
+        ];
+        expect(lines, hasLength(2));
+        final passingRecord = lines.singleWhere(
+          (l) => (l['outcomes']! as List<Object?>).length == 3,
+        );
+        final failingRecord = lines.singleWhere(
+          (l) => (l['outcomes']! as List<Object?>).length == 1,
+        );
+        expect(passingRecord['sdkManifestSha256'], manifestSha);
+        expect(failingRecord['sdkManifestSha256'], manifestSha);
+        expect(
+          passingRecord['fingerprint'],
+          isNot(failingRecord['fingerprint']),
+        );
+        for (final row
+            in (passingRecord['outcomes']! as List<Object?>)
+                .cast<Map<String, Object?>>()) {
+          expect(row['actual'], 'pass');
+          expect(
+            (row['batch']! as Map<String, Object?>)['sdk_manifest_sha256'],
+            manifestSha,
+          );
+        }
+        final failedRow =
+            (failingRecord['outcomes']! as List<Object?>).single!
+                as Map<String, Object?>;
+        expect(failedRow['id'], 'corelib/p2_test');
+        expect(failedRow['actual'], 'compile-error');
+        expect(failedRow.containsKey('batch'), isFalse);
+      },
+    );
+
+    test(
+      'validateRunConfig refuses --resume-from aliasing --progress without truncating and rejects invalid --report-only',
+      () async {
+        final dir = testFolder('conformance-validate-');
+        final progress = File(p.join(dir.path, 'progress.jsonl'))
+          ..writeAsStringSync('{"sentinel":true}\n');
+        final relProgress = File(
+          p.relative(progress.path, from: Directory.current.path),
+        );
+
+        expect(
+          () => validateRunConfig(
+            ConformanceRunConfig(
+              dartSdk: dir,
+              suites: const ['corelib'],
+              mode: ConformanceMode.aot,
+              environment: ConformanceEnvironment.hardware,
+              inventoryPath: p.join(dir.path, 'inv.json'),
+              ctrSdkPath: dir.path,
+              resumeFrom: progress,
+              progressFile: relProgress,
+            ),
+          ),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              contains('Use separate --resume-from and --progress files'),
+            ),
+          ),
+        );
+        expect(progress.readAsStringSync(), '{"sentinel":true}\n');
+
+        for (final bad in [
+          ConformanceRunConfig(
+            dartSdk: dir,
+            suites: const ['corelib'],
+            mode: ConformanceMode.aot,
+            environment: ConformanceEnvironment.host,
+            inventoryPath: p.join(dir.path, 'inv.json'),
+            reportOnly: true,
+          ),
+          ConformanceRunConfig(
+            dartSdk: dir,
+            suites: const ['corelib'],
+            mode: ConformanceMode.aot,
+            environment: ConformanceEnvironment.hardware,
+            reportOnly: true,
+          ),
+          ConformanceRunConfig(
+            dartSdk: dir,
+            suites: const ['corelib'],
+            mode: ConformanceMode.aot,
+            environment: ConformanceEnvironment.hardware,
+            inventoryPath: p.join(dir.path, 'inv.json'),
+            progressFile: progress,
+            reportOnly: true,
+          ),
+        ]) {
+          expect(
+            () => validateRunConfig(bad),
+            throwsA(
+              isA<FormatException>().having(
+                (e) => e.message,
+                'message',
+                contains('--report-only'),
+              ),
+            ),
+          );
+        }
+      },
+    );
+
+    test(
+      'ConformanceRunner rejects unexpected BatchProcessExit receipt for non-exit tests',
+      () async {
+        final sdk = await _makeSyntheticSdk(['normal']);
+        const exitId = 'co19/LibTest/io/exit/exit_A01_t03';
+        const exitCase = TestCase(
+          id: exitId,
+          suite: 'co19',
+          relativePath: 'tests/co19/exit.dart',
+          absolutePath: 'tests/co19/exit.dart',
+          disposition: TestDisposition.runnable,
+          requiresOwnApp: true,
+          expectsExitZero: true,
+        );
+        final processExit = verifiedProcessExit(
+          test: exitCase,
+          execution: const BatchCrashed(
+            events: [BatchTestStart(index: 0, id: exitId)],
+          ),
+          exitCode: 0,
+          output: jsonEncode({
+            'outcome': 'pass',
+            'reason': null,
+            'exit_code': 0,
+            'run_id': 'a' * 32,
+            'artifact_sha256': 'b' * 64,
+            'sdk_manifest_sha256': 'c' * 64,
+          }),
+        )!;
+        await expectLater(
+          ConformanceRunner(executor: _FixedOutcomeExecutor(processExit)).run(
+            ConformanceRunConfig(
+              dartSdk: sdk,
+              suites: const ['corelib'],
+              mode: ConformanceMode.aot,
+              environment: ConformanceEnvironment.hardware,
+            ),
+          ),
+          throwsA(
+            isA<ConformanceInfrastructureException>().having(
+              (e) => e.message,
+              'message',
+              contains('Unexpected process exit receipt'),
+            ),
+          ),
+        );
+      },
+    );
+
+    test(
+      'SubprocessBatchExecutor fails fast on dartbrew-link confirmation errors with no second upload',
+      () async {
+        final sdk = await _makeSyntheticSdk(['a0', 'a1', 'a2', 'a3']);
+        final work = testFolder('conformance-link-fail-');
+        final logFile = File(p.join(work.path, 'invocations.log'));
+        final script = File(p.join(work.path, 'fake_dartbrew.dart'));
+        for (final message in const [
+          'Could not confirm the return to dartbrew-link',
+          'dartbrew-link transfer failed',
+          'dartbrew-link timed out',
+        ]) {
+          if (logFile.existsSync()) logFile.deleteSync();
+          await script.writeAsString('''
+import 'dart:io';
+void main(List<String> args) {
+  File(${jsonEncode(logFile.path)}).writeAsStringSync('call\\n', mode: FileMode.append);
+  stderr.writeln(${jsonEncode(message)});
+  exit(1);
+}
+''');
+          await expectLater(
+            ConformanceRunner(executor: const SubprocessBatchExecutor()).run(
+              ConformanceRunConfig(
+                dartSdk: sdk,
+                suites: const ['corelib'],
+                mode: ConformanceMode.aot,
+                environment: ConformanceEnvironment.hardware,
+                dartbrewScript: script.path,
+                paired: true,
+                batchSize: 4,
+              ),
+            ),
+            throwsA(
+              isA<ConformanceInfrastructureException>().having(
+                (e) => e.message,
+                'message',
+                contains('Stopping before the next upload'),
+              ),
+            ),
+            reason: message,
+          );
+          expect(
+            const LineSplitter().convert(logFile.readAsStringSync()),
+            hasLength(1),
+            reason: 'Must not bisect or upload a second time for: $message',
+          );
+        }
       },
     );
   });

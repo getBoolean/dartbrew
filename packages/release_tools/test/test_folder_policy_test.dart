@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:isolate';
 
+import 'package:dartbrew/sdk_manifest.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
@@ -101,6 +102,73 @@ void main() {
           reason: 'Unexpected pubspec.yaml in ${dir.path}',
         );
       }
+    },
+  );
+
+  test(
+    'ctrChannelPackageFiles matches repo LICENSE and packages/dartbrew_channels files',
+    () {
+      final repoRoot = Directory(
+        p.normalize(p.join(testRoot.parent.path, '..', '..')),
+      );
+      final channelsRoot = Directory(
+        p.join(repoRoot.path, 'packages', 'dartbrew_channels'),
+      );
+      String posixRel(String path, Directory from) =>
+          p.relative(path, from: from.path).replaceAll(r'\', '/');
+
+      final listed = ctrChannelPackageFiles.toList();
+      expect(
+        listed.toSet().length,
+        listed.length,
+        reason: 'Duplicate entries in ctrChannelPackageFiles',
+      );
+      expect(
+        listed,
+        contains('LICENSE'),
+        reason: 'ctrChannelPackageFiles must include root LICENSE',
+      );
+      expect(
+        File(p.join(repoRoot.path, 'LICENSE')).existsSync(),
+        isTrue,
+        reason: 'Repository root LICENSE is missing',
+      );
+
+      final missingFromDisk = <String>[];
+      for (final entry in listed) {
+        if (entry == 'LICENSE') continue;
+        final file = File(p.join(channelsRoot.path, entry));
+        if (!file.existsSync()) {
+          missingFromDisk.add(entry);
+        }
+      }
+      expect(
+        missingFromDisk,
+        isEmpty,
+        reason:
+            'Stale ctrChannelPackageFiles entries missing on disk:\n'
+            '${missingFromDisk.join('\n')}',
+      );
+
+      final actualFiles = <String>{'pubspec.yaml'};
+      for (final subdir in const ['hook', 'lib', 'native']) {
+        final dir = Directory(p.join(channelsRoot.path, subdir));
+        expect(dir.existsSync(), isTrue, reason: 'Missing ${dir.path}');
+        for (final entity in dir.listSync(recursive: true)) {
+          if (entity is File) {
+            actualFiles.add(posixRel(entity.path, channelsRoot));
+          }
+        }
+      }
+      final unlistedOnDisk = actualFiles.difference(listed.toSet()).toList()
+        ..sort();
+      expect(
+        unlistedOnDisk,
+        isEmpty,
+        reason:
+            'Files in packages/dartbrew_channels missing from ctrChannelPackageFiles:\n'
+            '${unlistedOnDisk.join('\n')}',
+      );
     },
   );
 }

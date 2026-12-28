@@ -23,6 +23,8 @@ jobs:
         run: docker compose exec -T toolchain make test-link
       - name: Test source locking and build configuration
         run: docker compose exec -T toolchain make test-toolchain
+      - name: Test ELF32 loader with real ARM shared objects
+        run: docker compose exec -T toolchain make -C runtime/ctr loader-test REQUIRE_ARM_FIXTURES=1
       - name: Stop toolchain
         if: always()
         run: docker compose down
@@ -46,3 +48,6 @@ jobs:
         with:
           sdk: ${{ env.DART_VERSION }}
       - run: make check-${{ matrix.package }}
+      - name: Test native channel C bridge
+        if: matrix.package == 'dartbrew_channels'
+        run: make -C runtime/ctr channel-test

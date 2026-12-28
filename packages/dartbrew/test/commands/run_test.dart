@@ -16,6 +16,7 @@ import 'package:test/test.dart';
 
 import '../support/ctr_build_stubs.dart';
 import '../support/fake_console.dart';
+import '../support/fake_sdk.dart';
 import '../support/test_folder.dart';
 
 const _deadlines = RunDeadlines(
@@ -59,8 +60,10 @@ Future<_Run> _run(
   List<String> args, {
   String? project,
   ProcessStarter start = startBuildStub,
+  FakeSdk? sdk,
+  DeviceTransport Function()? linkTransport,
 }) async {
-  final sdk = ctrBuildSdk();
+  final activeSdk = sdk ?? ctrBuildSdk();
   final root = project ?? _project();
   final hostPort = await freeTcpPort();
   final out = StringBuffer();
@@ -68,9 +71,10 @@ Future<_Run> _run(
   final runner = CommandRunner<int>('dartbrew', '')
     ..addCommand(
       runCommand(
-        environment: sdk.environment,
+        environment: activeSdk.environment,
         start: start,
         transport: () => transport,
+        linkTransport: linkTransport ?? _unusedLinkTransport,
         listenAddress: InternetAddress.loopbackIPv4,
         deadlines: _deadlines,
         settle: const Duration(milliseconds: 100),
@@ -81,7 +85,7 @@ Future<_Run> _run(
   final code = await runner.run([
     'run',
     '--sdk',
-    sdk.root.path,
+    activeSdk.root.path,
     '--project-directory',
     root,
     '--host-port',
@@ -89,6 +93,46 @@ Future<_Run> _run(
     ...args,
   ]);
   return _Run(code, out.toString(), err.toString(), hostPort, root);
+}
+
+DeviceTransport _unusedLinkTransport() =>
+    throw StateError('No link transport configured for this test');
+
+void _createDirectoryLink(String linkPath, String targetPath) {
+  if (Platform.isWindows) {
+    final res = Process.runSync('cmd', [
+      '/c',
+      'mklink',
+      '/J',
+      linkPath,
+      targetPath,
+    ]);
+    expect(res.exitCode, 0, reason: '${res.stdout}\n${res.stderr}');
+  } else {
+    Link(linkPath).createSync(targetPath);
+  }
+  addTearDown(() {
+    if (FileSystemEntity.typeSync(linkPath, followLinks: false) ==
+        FileSystemEntityType.link) {
+      Link(linkPath).deleteSync();
+    }
+  });
+}
+
+bool _tryCreateFileSymlink(String linkPath, String targetPath) {
+  try {
+    Link(linkPath).createSync(targetPath);
+  } on FileSystemException catch (error) {
+    if (!Platform.isWindows || error.osError?.errorCode != 1314) rethrow;
+    return false;
+  }
+  addTearDown(() {
+    if (FileSystemEntity.typeSync(linkPath, followLinks: false) ==
+        FileSystemEntityType.link) {
+      Link(linkPath).deleteSync();
+    }
+  });
+  return true;
 }
 
 /// Starts a fake console that plays [script] and is closed after the test.
@@ -178,11 +222,15 @@ final class _FixedDiscovery implements DeviceTransport {
 
 void main() {
   test('overlapping runs keep the first build directory intact', () async {
+    final sdk = ctrBuildSdk();
     final project = _project();
     final a = await _console(_passing);
     final b = await _console(_passing);
     final entered = Completer<void>();
     final release = Completer<void>();
+    final secondBeforeLock = Completer<void>();
+    var firstReleased = false;
+    var secondEnteredBuild = false;
     final marker = File(
       p.join(project, '.dart_tool/dartbrew/run/ctr/jit/work/active'),
     );
@@ -190,6 +238,7 @@ void main() {
       _loopbackClient(port: a.port),
       ['-d', '127.0.0.1'],
       project: project,
+      sdk: sdk,
       start:
           (
             tool,
@@ -203,6 +252,7 @@ void main() {
               entered.complete();
               await release.future;
               expect(marker.readAsStringSync(), 'unpublished kernel');
+              marker.deleteSync();
             }
             return startBuildStub(
               tool,
@@ -214,19 +264,58 @@ void main() {
           },
     );
     await entered.future.timeout(const Duration(seconds: 10));
-    final second = _run(_loopbackClient(port: b.port), [
-      '-d',
-      '127.0.0.1',
-    ], project: project);
+    final second = _run(
+      _loopbackClient(port: b.port),
+      ['--build-only', '--link', '-d', '127.0.0.1'],
+      project: project,
+      sdk: sdk,
+      linkTransport: () {
+        if (!secondBeforeLock.isCompleted) secondBeforeLock.complete();
+        return _FakeReturningTransport(
+          _loopbackClient(port: b.port),
+          onWait: (_) {},
+        );
+      },
+      start:
+          (
+            tool,
+            args, {
+            workingDirectory,
+            environment,
+            mode = ProcessStartMode.normal,
+          }) async {
+            secondEnteredBuild = true;
+            expect(
+              firstReleased,
+              isTrue,
+              reason: 'second build started before first released the lock',
+            );
+            expect(
+              marker.existsSync(),
+              isFalse,
+              reason: 'second build saw first build marker',
+            );
+            return startBuildStub(
+              tool,
+              args,
+              workingDirectory: workingDirectory,
+              environment: environment,
+              mode: mode,
+            );
+          },
+    );
     try {
-      await Future<void>.delayed(const Duration(milliseconds: 250));
+      await secondBeforeLock.future.timeout(const Duration(seconds: 10));
+      expect(secondEnteredBuild, isFalse);
       expect(marker.existsSync(), isTrue);
     } finally {
+      firstReleased = true;
       release.complete();
     }
     for (final run in await Future.wait([first, second])) {
       expect(run.code, 0, reason: run.err);
     }
+    expect(secondEnteredBuild, isTrue);
     expect(marker.existsSync(), isFalse);
   });
 
@@ -850,6 +939,196 @@ void main() {
           reason: 'badUri=$badUri',
         );
       }
+    },
+  );
+
+  test(
+    'run rejects symlinked or escaping package_config.json and bin executables',
+    () async {
+      final console = await _console(_passing);
+      final transport = _loopbackClient(port: console.port);
+      final outside = testFolder('dartbrew-run-outside-');
+      final outsideExec = File(p.join(outside.path, 'escape.dart'))
+        ..writeAsStringSync('void main() {}');
+      final outsideMain = File(p.join(outside.path, 'main.dart'))
+        ..writeAsStringSync('void main() {}');
+      final outsideHelper = File(p.join(outside.path, 'helper.dart'))
+        ..writeAsStringSync('void main() {}');
+      final outsideCfg = File(p.join(outside.path, 'package_config.json'))
+        ..writeAsStringSync('{"configVersion":2,"packages":[]}');
+
+      // 1. Default target whose bin/ directory escapes the project via junction/symlink.
+      final escapeDefaultProject = testFolder('dartbrew-run-escape-default-');
+      File(
+        p.join(escapeDefaultProject.path, 'pubspec.yaml'),
+      ).writeAsStringSync('name: hello\n');
+      _createDirectoryLink(
+        p.join(escapeDefaultProject.path, 'bin'),
+        outside.path,
+      );
+      await expectLater(
+        _run(transport, [
+          '-d',
+          '127.0.0.1',
+        ], project: escapeDefaultProject.path),
+        throwsA(
+          isA<UsageException>().having(
+            (e) => e.message,
+            'message',
+            contains('inside the project directory'),
+          ),
+        ),
+      );
+
+      // 2. `:exec` rejects a junctioned/symlinked bin/ directory.
+      await expectLater(
+        _run(transport, [
+          '-d',
+          '127.0.0.1',
+          ':escape',
+        ], project: escapeDefaultProject.path),
+        throwsA(
+          isA<UsageException>().having(
+            (e) => e.message,
+            'message',
+            contains('symbolic link'),
+          ),
+        ),
+      );
+
+      // 3. `:exec` rejects a symlinked bin/<exec>.dart file when host permits.
+      final fileLinkProject = testFolder('dartbrew-run-filelink-');
+      File(
+        p.join(fileLinkProject.path, 'pubspec.yaml'),
+      ).writeAsStringSync('name: hello\n');
+      final fileLinkBin = Directory(p.join(fileLinkProject.path, 'bin'))
+        ..createSync();
+      if (_tryCreateFileSymlink(
+        p.join(fileLinkBin.path, 'escape.dart'),
+        outsideExec.path,
+      )) {
+        await expectLater(
+          _run(transport, [
+            '-d',
+            '127.0.0.1',
+            ':escape',
+          ], project: fileLinkProject.path),
+          throwsA(
+            isA<UsageException>().having(
+              (e) => e.message,
+              'message',
+              contains('symbolic link'),
+            ),
+          ),
+        );
+      }
+
+      // 4. `pkg:exec` rejects a junctioned/symlinked `.dart_tool` directory.
+      final linkedToolProject = testFolder('dartbrew-run-linked-tool-');
+      File(
+        p.join(linkedToolProject.path, 'pubspec.yaml'),
+      ).writeAsStringSync('name: hello\n');
+      _createDirectoryLink(
+        p.join(linkedToolProject.path, '.dart_tool'),
+        outside.path,
+      );
+      await expectLater(
+        _run(transport, [
+          '-d',
+          '127.0.0.1',
+          'my_dep:helper',
+        ], project: linkedToolProject.path),
+        throwsA(isA<FileSystemException>()),
+      );
+
+      // 5. `pkg:exec` rejects a symlinked `.dart_tool/package_config.json`.
+      final linkedCfgProject = testFolder('dartbrew-run-linked-cfg-');
+      File(
+        p.join(linkedCfgProject.path, 'pubspec.yaml'),
+      ).writeAsStringSync('name: hello\n');
+      final dartTool = Directory(p.join(linkedCfgProject.path, '.dart_tool'))
+        ..createSync();
+      if (_tryCreateFileSymlink(
+        p.join(dartTool.path, 'package_config.json'),
+        outsideCfg.path,
+      )) {
+        await expectLater(
+          _run(transport, [
+            '-d',
+            '127.0.0.1',
+            'my_dep:helper',
+          ], project: linkedCfgProject.path),
+          throwsA(anyOf(isA<UsageException>(), isA<FileSystemException>())),
+        );
+      }
+
+      // 6. `pkg:exec` rejects a junctioned/symlinked package `bin/` directory.
+      final depRoot = testFolder('dartbrew-run-dep-');
+      File(
+        p.join(depRoot.path, 'pubspec.yaml'),
+      ).writeAsStringSync('name: my_dep\n');
+      _createDirectoryLink(p.join(depRoot.path, 'bin'), outside.path);
+      final depPkgConfig = File(p.join(outside.path, 'dep_config.json'))
+        ..writeAsStringSync(
+          jsonEncode({
+            'configVersion': 2,
+            'packages': [
+              {
+                'name': 'my_dep',
+                'rootUri': depRoot.uri.toString(),
+                'packageUri': 'lib/',
+              },
+            ],
+          }),
+        );
+      final callerProject = _project();
+      await expectLater(
+        _run(transport, [
+          '-d',
+          '127.0.0.1',
+          '-p',
+          depPkgConfig.path,
+          'my_dep:helper',
+        ], project: callerProject),
+        throwsA(isA<FormatException>()),
+      );
+
+      // 7. `pkg:exec` rejects a symlinked package `bin/<exec>.dart` file when host permits.
+      final depFileLinkRoot = testFolder('dartbrew-run-dep-filelink-');
+      final depFileLinkBin = Directory(p.join(depFileLinkRoot.path, 'bin'))
+        ..createSync();
+      if (_tryCreateFileSymlink(
+        p.join(depFileLinkBin.path, 'helper.dart'),
+        outsideHelper.path,
+      )) {
+        final depFileLinkCfg =
+            File(p.join(outside.path, 'dep_filelink_config.json'))
+              ..writeAsStringSync(
+                jsonEncode({
+                  'configVersion': 2,
+                  'packages': [
+                    {
+                      'name': 'my_dep',
+                      'rootUri': depFileLinkRoot.uri.toString(),
+                      'packageUri': 'lib/',
+                    },
+                  ],
+                }),
+              );
+        await expectLater(
+          _run(transport, [
+            '-d',
+            '127.0.0.1',
+            '-p',
+            depFileLinkCfg.path,
+            'my_dep:helper',
+          ], project: callerProject),
+          throwsA(isA<FormatException>()),
+        );
+      }
+
+      // Sanity check unused fixture files stay untouched.
+      expect(outsideMain.existsSync(), isTrue);
     },
   );
 

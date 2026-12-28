@@ -3,15 +3,20 @@ import 'dart:io';
 
 import 'package:args/command_runner.dart';
 import 'package:dartbrew/src/commands/ffigen.dart';
+import 'package:dartbrew/src/errors.dart';
 import 'package:dartbrew/src/process/stage_runner.dart';
 import 'package:dartbrew/src/sdk/devkitpro.dart';
 import 'package:dartbrew/src/sdk/package_config.dart';
 import 'package:dartbrew/src/sdk/sdk.dart';
+import 'package:dartbrew/src/targets/ctr/build_options.dart';
 import 'package:dartbrew/src/targets/ctr/elf_audit.dart';
 import 'package:dartbrew/src/targets/ctr/hook_defaults.dart';
 import 'package:dartbrew/src/targets/ctr/hooks.dart';
 import 'package:dartbrew/src/targets/ctr/link_template.dart';
 import 'package:dartbrew/src/targets/ctr/native_config.dart';
+import 'package:dartbrew/src/targets/ctr/native_sources.dart';
+import 'package:dartbrew/src/targets/ctr/package.dart';
+import 'package:dartbrew/src/targets/ctr/pipeline.dart';
 import 'package:dartbrew/src/targets/ctr/symbol_table.dart';
 import 'package:dartbrew/src/targets/ctr/toolchain_config.dart';
 import 'package:path/path.dart' as p;
@@ -427,6 +432,30 @@ Attribute Section: aeabi
       );
     });
 
+    test(
+      'ctrBundledSqlite3SourceAsset populates sqlite3 source defines when sealed',
+      () async {
+        final fake = fakeSdk(
+          assets: {ctrBundledSqlite3SourceAsset: '/* sqlite3 amalgamation */'},
+        );
+        final sdk = await NativeSdk.load(fake.root.path);
+        final resolved = resolveHookUserDefines(
+          packageName: 'sqlite3',
+          sdk: sdk,
+          projectOverrides: const {},
+        );
+        expect(resolved['source'], 'source');
+        expect(resolved['path'], sdk.asset(ctrBundledSqlite3SourceAsset));
+        expect(resolved['additional_flags'], ['-Os', '-Wl,-z,undefs']);
+        final defines = resolved['defines']! as Map<String, Object?>;
+        expect(defines['default_options'], isFalse);
+        expect(
+          (defines['defines']! as Map<String, Object?>)['SQLITE_WASI'],
+          '1',
+        );
+      },
+    );
+
     test('encodes native_assets.yaml for ctr_arm and buildHookInputJson', () {
       final yaml = encodeNativeAssetsYaml({
         'package:foo/foo.dart': ['process'],
@@ -520,6 +549,7 @@ Attribute Section: aeabi
                     },
               ),
             );
+          final llvmDir = testFolder('ctr-ffigen-llvm-');
           expect(
             await runner.run([
               'ffigen',
@@ -527,6 +557,8 @@ Attribute Section: aeabi
               fake.root.path,
               '--project-directory',
               project.path,
+              '--llvm-path',
+              llvmDir.path,
               if (config != null) ...['--config', config],
             ]),
             0,
@@ -816,4 +848,888 @@ Attribute Section: aeabi
       );
     });
   });
+
+  group('native interop vertical slices', () {
+    Future<Process> startNativeStub(
+      String executable,
+      List<String> arguments, {
+      String? workingDirectory,
+      Map<String, String>? environment,
+      ProcessStartMode mode = ProcessStartMode.normal,
+      bool emitNativeDepfile = true,
+      void Function(String tool, List<String> args)? onCall,
+      void Function(String outFile, String pkgRoot)? onHook,
+      int? sharedLibSizeBytes,
+      List<int>? debugSoBytes,
+    }) async {
+      final tool = p
+          .basenameWithoutExtension(executable)
+          .replaceFirst('arm-none-eabi-', '');
+      onCall?.call(tool, arguments);
+      if (tool == 'readelf' &&
+          arguments.first == '-h' &&
+          arguments.last.endsWith('.so')) {
+        return _QueryResultProcess(
+          'ELF Header:\n  Class: ELF32\n  Data: little endian\n'
+          '  Type: DYN (Shared object file)\n  Machine: ARM\n'
+          '  Flags: 0x5000400, Version5 EABI, hard-float ABI\n',
+        );
+      }
+      if (tool == 'readelf' &&
+          arguments.first == '-d' &&
+          arguments.last.endsWith('.so')) {
+        return _QueryResultProcess('');
+      }
+      if (tool == 'gcc' &&
+          !arguments.contains('-c') &&
+          arguments.contains('-o') &&
+          !arguments.last.startsWith('-print-file-name=')) {
+        final outPath = arguments[arguments.indexOf('-o') + 1];
+        if (sharedLibSizeBytes != null) {
+          final raf = File(outPath).openSync(mode: FileMode.write);
+          try {
+            raf.truncateSync(sharedLibSizeBytes);
+          } finally {
+            raf.closeSync();
+          }
+        } else {
+          File(outPath).writeAsStringSync('fake shared object');
+        }
+        return _FakeProcess();
+      }
+      if (tool == 'snapshot' &&
+          debugSoBytes != null &&
+          arguments.any((a) => a.startsWith('--save-debugging-info='))) {
+        final debugPath = arguments
+            .firstWhere((a) => a.startsWith('--save-debugging-info='))
+            .substring('--save-debugging-info='.length);
+        final proc = await startDepfileBuildStub(
+          executable,
+          arguments,
+          workingDirectory: workingDirectory,
+          environment: environment,
+          mode: mode,
+          emitNativeDepfile: emitNativeDepfile,
+          onHook: onHook,
+        );
+        final code = await proc.exitCode;
+        File(debugPath).writeAsBytesSync(debugSoBytes);
+        return _StaticExitProcess(code);
+      }
+      return startDepfileBuildStub(
+        executable,
+        arguments,
+        workingDirectory: workingDirectory,
+        environment: environment,
+        mode: mode,
+        emitNativeDepfile: emitNativeDepfile,
+        onHook: onHook,
+      );
+    }
+
+    test(
+      'compiles C++ sources with include_packages, links -fPIC .so, embeds '
+      'RomFS lib/, and packages SDROOT/3ds/<app>/lib and <out>/lib',
+      () async {
+        final fake = ctrBuildSdk();
+        final sdk = await NativeSdk.load(fake.root.path);
+        final owner = testFolder('ctr-native-cpp-');
+        final project = Directory(p.join(owner.path, 'project'))..createSync();
+        final incPkg = Directory(p.join(owner.path, 'inc_pkg'))..createSync();
+        Directory(p.join(incPkg.path, 'native')).createSync();
+        File(p.join(project.path, 'native', 'widget.cpp'))
+          ..createSync(recursive: true)
+          ..writeAsStringSync('extern "C" int w() { return 1; }\n');
+        File(p.join(project.path, 'native', 'plug.c'))
+          ..createSync(recursive: true)
+          ..writeAsStringSync('int plug() { return 2; }\n');
+        File(p.join(project.path, 'pubspec.yaml')).writeAsStringSync('''
+name: cpp_demo
+dartbrew:
+  native:
+    sources:
+      - native/widget.cpp
+    include_packages:
+      - inc_pkg
+    shared_libraries:
+      libplug.so:
+        sources:
+          - native/plug.c
+''');
+        writeFreshPackageManifests(
+          project.path,
+          packageName: 'cpp_demo',
+          extraPackages: {'inc_pkg': incPkg.path},
+        );
+        final entry = File(p.join(project.path, 'main.dart'))
+          ..writeAsStringSync('void main() {}');
+        final work = Directory(p.join(owner.path, 'work'))..createSync();
+        final seen = <(String, List<String>)>[];
+
+        final build = await buildCtrApplication(
+          CtrBuildRequest(
+            sdk: sdk,
+            project: project.path,
+            entry: entry.path,
+            mode: BuildMode.jit,
+            fixture: 'cpp_demo',
+            work: work,
+            application: File(p.join(owner.path, 'cpp_demo.3dsx')),
+            environment: fake.environment,
+            start:
+                (
+                  exe,
+                  args, {
+                  workingDirectory,
+                  environment,
+                  mode = ProcessStartMode.normal,
+                }) => startNativeStub(
+                  exe,
+                  args,
+                  workingDirectory: workingDirectory,
+                  environment: environment,
+                  mode: mode,
+                  onCall: (tool, a) => seen.add((tool, a)),
+                ),
+          ),
+        );
+        expect(
+          seen.any(
+            (c) =>
+                c.$1 == 'g++' &&
+                c.$2.contains('-I${p.join(incPkg.path, 'native')}'),
+          ),
+          isTrue,
+        );
+        expect(
+          seen.any((c) => c.$1 == 'gcc' && c.$2.contains('-fPIC')),
+          isTrue,
+        );
+        expect(build.sharedLibraries.single.fileName, 'libplug.so');
+        expect(build.romfsSha256, isNotNull);
+
+        final packageDir = Directory(p.join(owner.path, 'pkg'))..createSync();
+        packageCtrApplication(sdk, build, packageDir);
+        expect(
+          File(p.join(packageDir.path, 'lib', 'libplug.so')).existsSync(),
+          isTrue,
+        );
+        final sd3ds = Directory(
+          p.join(packageDir.path, 'SDROOT', '3ds'),
+        ).listSync().whereType<Directory>().single;
+        expect(
+          File(p.join(sd3ds.path, 'lib', 'libplug.so')).existsSync(),
+          isTrue,
+        );
+
+        // resolvePackageIncludeDirs rejects missing package & missing native/.
+        final pkgCfg = File(
+          p.join(project.path, '.dart_tool', 'package_config.json'),
+        );
+        expect(
+          () => resolvePackageIncludeDirs(['no_such_pkg'], pkgCfg),
+          throwsFormatException,
+        );
+        Directory(p.join(incPkg.path, 'native')).deleteSync();
+        expect(
+          () => resolvePackageIncludeDirs(['inc_pkg'], pkgCfg),
+          throwsFormatException,
+        );
+      },
+    );
+
+    test(
+      'missing native depfile fails closed and oversized .so is rejected',
+      () async {
+        final fake = ctrBuildSdk();
+        final sdk = await NativeSdk.load(fake.root.path);
+        final owner = testFolder('ctr-native-failclosed-');
+        final project = Directory(p.join(owner.path, 'project'))..createSync();
+        File(p.join(project.path, 'native', 'a.c'))
+          ..createSync(recursive: true)
+          ..writeAsStringSync('int a() { return 1; }\n');
+        File(p.join(project.path, 'pubspec.yaml')).writeAsStringSync('''
+name: nodep_demo
+dartbrew:
+  native:
+    sources:
+      - native/a.c
+''');
+        writeFreshPackageManifests(project.path, packageName: 'nodep_demo');
+        final entry = File(p.join(project.path, 'main.dart'))
+          ..writeAsStringSync('void main() {}');
+        final work = Directory(p.join(owner.path, 'work'))..createSync();
+
+        final built = await buildCtrApplication(
+          CtrBuildRequest(
+            sdk: sdk,
+            project: project.path,
+            entry: entry.path,
+            mode: BuildMode.jit,
+            fixture: 'nodep_demo',
+            work: work,
+            application: File(p.join(owner.path, 'nodep_demo.3dsx')),
+            environment: fake.environment,
+            start:
+                (
+                  exe,
+                  args, {
+                  workingDirectory,
+                  environment,
+                  mode = ProcessStartMode.normal,
+                }) => startNativeStub(
+                  exe,
+                  args,
+                  workingDirectory: workingDirectory,
+                  environment: environment,
+                  mode: mode,
+                  emitNativeDepfile: false,
+                ),
+          ),
+        );
+        expect(built.trackedInputs, isNull);
+
+        // Oversized project shared library is rejected.
+        File(p.join(project.path, 'pubspec.yaml')).writeAsStringSync('''
+name: nodep_demo
+dartbrew:
+  native:
+    shared_libraries:
+      libhuge.so:
+        sources:
+          - native/a.c
+''');
+        final work2 = Directory(p.join(owner.path, 'work2'))..createSync();
+        await expectLater(
+          buildCtrApplication(
+            CtrBuildRequest(
+              sdk: sdk,
+              project: project.path,
+              entry: entry.path,
+              mode: BuildMode.jit,
+              fixture: 'nodep_demo',
+              work: work2,
+              application: File(p.join(owner.path, 'huge.3dsx')),
+              environment: fake.environment,
+              start:
+                  (
+                    exe,
+                    args, {
+                    workingDirectory,
+                    environment,
+                    mode = ProcessStartMode.normal,
+                  }) => startNativeStub(
+                    exe,
+                    args,
+                    workingDirectory: workingDirectory,
+                    environment: environment,
+                    mode: mode,
+                    sharedLibSizeBytes: ctrMaxSharedObjectBytes + 1,
+                  ),
+            ),
+          ),
+          throwsFormatException,
+        );
+      },
+    );
+
+    test(
+      'buildCtrApplication runs all 5 hook linkModeType branches, emits '
+      'native_assets.yaml, passes --native-assets and --start-group/--end-group',
+      () async {
+        final fake = ctrBuildSdk(includeCcWrapper: true);
+        final sdk = await NativeSdk.load(fake.root.path);
+        final owner = testFolder('ctr-hooks-all-modes-');
+        final project = Directory(p.join(owner.path, 'project'))..createSync();
+        final pkgDir = Directory(p.join(owner.path, 'all_modes_pkg'))
+          ..createSync();
+        File(p.join(pkgDir.path, 'hook', 'build.dart'))
+          ..createSync(recursive: true)
+          ..writeAsStringSync('// stub hook\n');
+        File(
+          p.join(project.path, 'pubspec.yaml'),
+        ).writeAsStringSync('name: hooks_all\n');
+        writeFreshPackageManifests(
+          project.path,
+          packageName: 'hooks_all',
+          extraPackages: {'all_modes_pkg': pkgDir.path},
+        );
+        final entry = File(p.join(project.path, 'main.dart'))
+          ..writeAsStringSync('void main() {}');
+        final work = Directory(p.join(owner.path, 'work'))..createSync();
+        List<String>? ldArgs;
+
+        final build = await buildCtrApplication(
+          CtrBuildRequest(
+            sdk: sdk,
+            project: project.path,
+            entry: entry.path,
+            mode: BuildMode.jit,
+            fixture: 'hooks_all',
+            work: work,
+            application: File(p.join(owner.path, 'hooks_all.3dsx')),
+            environment: fake.environment,
+            start:
+                (
+                  exe,
+                  args, {
+                  workingDirectory,
+                  environment,
+                  mode = ProcessStartMode.normal,
+                }) => startNativeStub(
+                  exe,
+                  args,
+                  workingDirectory: workingDirectory,
+                  environment: environment,
+                  mode: mode,
+                  onCall: (tool, a) {
+                    if (tool == 'ld') ldArgs = a;
+                  },
+                  onHook: (outFile, _) {
+                    final outDir = p.dirname(outFile);
+                    final staticLib = File(p.join(outDir, 'libstatic.a'))
+                      ..writeAsStringSync('static archive');
+                    final dynLib = File(p.join(outDir, 'libbundle.so'))
+                      ..writeAsStringSync('shared object');
+                    File(outFile).writeAsStringSync(
+                      jsonEncode({
+                        'assets': [
+                          {
+                            'type': 'code_assets/code',
+                            'encoding': {
+                              'id': 'package:all_modes_pkg/s.dart',
+                              'file': staticLib.path,
+                              'link_mode': {'type': 'static'},
+                            },
+                          },
+                          {
+                            'type': 'code_assets/code',
+                            'encoding': {
+                              'id': 'package:all_modes_pkg/b.dart',
+                              'file': dynLib.path,
+                              'link_mode': {'type': 'dynamic_loading_bundle'},
+                            },
+                          },
+                          {
+                            'type': 'code_assets/code',
+                            'encoding': {
+                              'id': 'package:all_modes_pkg/p.dart',
+                              'link_mode': {'type': 'dynamic_loading_process'},
+                            },
+                          },
+                          {
+                            'type': 'code_assets/code',
+                            'encoding': {
+                              'id': 'package:all_modes_pkg/e.dart',
+                              'link_mode': {
+                                'type': 'dynamic_loading_executable',
+                              },
+                            },
+                          },
+                          {
+                            'type': 'code_assets/code',
+                            'encoding': {
+                              'id': 'package:all_modes_pkg/sys.dart',
+                              'link_mode': {
+                                'type': 'dynamic_loading_system',
+                                'uri': 'libsystem.so',
+                              },
+                            },
+                          },
+                        ],
+                      }),
+                    );
+                  },
+                ),
+          ),
+        );
+        expect(build.sharedLibraries.single.fileName, 'libbundle.so');
+        final nativeAssetsFile = File(
+          p.join(work.path, 'hooks', 'native_assets.yaml'),
+        );
+        expect(nativeAssetsFile.existsSync(), isTrue);
+        final kernelArgs = fake.calls('kernel').single;
+        expect(
+          kernelArgs,
+          contains('--native-assets=${nativeAssetsFile.path}'),
+        );
+        final decoded =
+            jsonDecode(nativeAssetsFile.readAsStringSync())
+                as Map<String, Object?>;
+        final ctrArm =
+            (decoded['native-assets']! as Map<String, Object?>)['ctr_arm']!
+                as Map<String, Object?>;
+        expect(ctrArm['package:all_modes_pkg/s.dart'], ['process']);
+        expect(ctrArm['package:all_modes_pkg/b.dart'], [
+          'relative',
+          'libbundle.so',
+        ]);
+        expect(ctrArm['package:all_modes_pkg/p.dart'], ['process']);
+        expect(ctrArm['package:all_modes_pkg/e.dart'], ['executable']);
+        expect(ctrArm['package:all_modes_pkg/sys.dart'], [
+          'system',
+          'libsystem.so',
+        ]);
+        expect(ldArgs, isNotNull);
+        final startGroup = ldArgs!.indexOf('--start-group');
+        final endGroup = ldArgs!.indexOf('--end-group');
+        expect(startGroup, greaterThan(-1));
+        expect(endGroup, greaterThan(startGroup));
+        expect(
+          ldArgs!.sublist(startGroup + 1, endGroup).single,
+          endsWith('libstatic.a'),
+        );
+      },
+    );
+
+    test(
+      'hooks reject duplicate/oversized .so, missing ctr-cc-wrapper (exit 78), '
+      'wrap sourceBuildHint, and refuse symlinked hook/ and hook/build.dart',
+      () async {
+        final noWrapperFake = ctrBuildSdk(includeCcWrapper: false);
+        final noWrapperSdk = await NativeSdk.load(noWrapperFake.root.path);
+        final devkitPro = await DevkitPro.discover(
+          environment: noWrapperFake.environment,
+          start: startBuildStub,
+        );
+        final toolchain = CtrToolchainConfig(
+          devkitPro: devkitPro,
+          cflags: const ['-marm', '-march=armv6k'],
+          libctruIncludeDir: p.join(devkitPro.root, 'libctru', 'include'),
+        );
+        final temp = testFolder('ctr-hooks-errors-');
+        final pkgDir = Directory(p.join(temp.path, 'sqlite3'))..createSync();
+        File(p.join(pkgDir.path, 'hook', 'build.dart'))
+          ..createSync(recursive: true)
+          ..writeAsStringSync('// hook\n');
+        final pkgCfg =
+            File(p.join(temp.path, '.dart_tool', 'package_config.json'))
+              ..createSync(recursive: true)
+              ..writeAsStringSync(
+                jsonEncode({
+                  'configVersion': 2,
+                  'packages': [
+                    {'name': 'sqlite3', 'rootUri': pkgDir.uri.toString()},
+                  ],
+                }),
+              );
+
+        // Missing ctr-cc-wrapper throws exit 78.
+        final workNoWrap = Directory(p.join(temp.path, 'w-nowrap'))
+          ..createSync();
+        await expectLater(
+          runCtrBuildHooks(
+            sdk: noWrapperSdk,
+            toolchain: toolchain,
+            packageConfig: pkgCfg,
+            projectRoot: temp,
+            nativeConfig: const CtrNativeConfig(),
+            work: workNoWrap,
+            run: SdkStageRunner(
+              noWrapperSdk,
+              workNoWrap,
+              start: startBuildStub,
+            ),
+            runToolOutput: (_, _) async => '',
+          ),
+          throwsA(
+            isA<DartbrewException>().having((e) => e.exitCode, 'exit', 78),
+          ),
+        );
+
+        final wrapperBin = File(p.join(temp.path, 'ctr-cc-wrapper'))
+          ..writeAsStringSync('stub');
+        Future<String> okReadelf(String tool, List<String> args) async {
+          if (tool == 'readelf' && args.first == '-h') {
+            return 'ELF Header:\n  Class: ELF32\n  Data: little endian\n  Type: DYN\n  Machine: ARM\n  Flags: hard-float ABI\n';
+          }
+          if (tool == 'readelf' && args.first == '-A') {
+            return 'Tag_CPU_arch: v6K\nTag_ABI_VFP_args: VFP registers\n';
+          }
+          return ' 0: e12fff1e bx lr\n';
+        }
+
+        SdkStageRunner hookRunner(
+          Directory work,
+          void Function(File outFile) writeOut,
+        ) => SdkStageRunner(
+          noWrapperSdk,
+          work,
+          start:
+              (
+                _,
+                args, {
+                workingDirectory,
+                environment,
+                mode = ProcessStartMode.normal,
+              }) async {
+                final cfg = args
+                    .firstWhere((a) => a.startsWith('--config='))
+                    .substring('--config='.length);
+                final outFile = File(
+                  (jsonDecode(File(cfg).readAsStringSync())
+                          as Map<String, Object?>)['out_file']!
+                      as String,
+                );
+                writeOut(outFile);
+                return _FakeProcess();
+              },
+        );
+
+        // Duplicate .so across hook assets.
+        final workDup = Directory(p.join(temp.path, 'w-dup'))..createSync();
+        await expectLater(
+          runCtrBuildHooks(
+            sdk: noWrapperSdk,
+            toolchain: toolchain,
+            packageConfig: pkgCfg,
+            projectRoot: temp,
+            nativeConfig: const CtrNativeConfig(),
+            work: workDup,
+            compilerWrapperExecutable: wrapperBin,
+            run: hookRunner(workDup, (outFile) {
+              final so = File(p.join(outFile.parent.path, 'libdup.so'))
+                ..writeAsStringSync('so');
+              final entry = {
+                'type': 'code_assets/code',
+                'encoding': {
+                  'id': 'package:sqlite3/a.dart',
+                  'file': so.path,
+                  'link_mode': {'type': 'dynamic_loading_bundle'},
+                },
+              };
+              outFile.writeAsStringSync(
+                jsonEncode({
+                  'assets': [entry, entry],
+                }),
+              );
+            }),
+            runToolOutput: okReadelf,
+          ),
+          throwsFormatException,
+        );
+
+        // Oversized hook .so (> ctrMaxSharedObjectBytes).
+        final workBig = Directory(p.join(temp.path, 'w-big'))..createSync();
+        await expectLater(
+          runCtrBuildHooks(
+            sdk: noWrapperSdk,
+            toolchain: toolchain,
+            packageConfig: pkgCfg,
+            projectRoot: temp,
+            nativeConfig: const CtrNativeConfig(),
+            work: workBig,
+            compilerWrapperExecutable: wrapperBin,
+            run: hookRunner(workBig, (outFile) {
+              final so = File(p.join(outFile.parent.path, 'libbig.so'));
+              final raf = so.openSync(mode: FileMode.write);
+              try {
+                raf.truncateSync(ctrMaxSharedObjectBytes + 1);
+              } finally {
+                raf.closeSync();
+              }
+              outFile.writeAsStringSync(
+                jsonEncode({
+                  'assets': [
+                    {
+                      'type': 'code_assets/code',
+                      'encoding': {
+                        'id': 'package:sqlite3/big.dart',
+                        'file': so.path,
+                        'link_mode': {'type': 'dynamic_loading_bundle'},
+                      },
+                    },
+                  ],
+                }),
+              );
+            }),
+            runToolOutput: okReadelf,
+          ),
+          throwsFormatException,
+        );
+
+        // _auditHookBinary wraps sqlite3 sourceBuildHint.
+        final workHint = Directory(p.join(temp.path, 'w-hint'))..createSync();
+        await expectLater(
+          runCtrBuildHooks(
+            sdk: noWrapperSdk,
+            toolchain: toolchain,
+            packageConfig: pkgCfg,
+            projectRoot: temp,
+            nativeConfig: const CtrNativeConfig(),
+            work: workHint,
+            compilerWrapperExecutable: wrapperBin,
+            run: hookRunner(workHint, (outFile) {
+              final lib = File(p.join(outFile.parent.path, 'libsqlite3.a'))
+                ..writeAsStringSync('bad');
+              outFile.writeAsStringSync(
+                jsonEncode({
+                  'assets': [
+                    {
+                      'type': 'code_assets/code',
+                      'encoding': {
+                        'id': 'package:sqlite3/sqlite3.dart',
+                        'file': lib.path,
+                        'link_mode': {'type': 'static'},
+                      },
+                    },
+                  ],
+                }),
+              );
+            }),
+            runToolOutput: (tool, args) async =>
+                'ELF Header:\n  Class: ELF64\n  Data: little endian\n  Machine: Advanced Micro Devices X86-64\n',
+          ),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              contains('hooks.user_defines.sqlite3.source: source'),
+            ),
+          ),
+        );
+
+        // Symlinked/junctioned hook/ and symlinked hook/build.dart refusal.
+        final symTargetDir = Directory(p.join(temp.path, 'sym-hook-target'))
+          ..createSync();
+        final symTargetFile = File(p.join(symTargetDir.path, 'build.dart'))
+          ..writeAsStringSync('// sym\n');
+        final symPkg = Directory(p.join(temp.path, 'sym_pkg'))..createSync();
+        final symHookPath = p.join(symPkg.path, 'hook');
+        if (Platform.isWindows) {
+          final res = Process.runSync('cmd', [
+            '/c',
+            'mklink',
+            '/J',
+            symHookPath,
+            symTargetDir.path,
+          ]);
+          expect(res.exitCode, 0, reason: '${res.stdout}\n${res.stderr}');
+        } else {
+          Link(symHookPath).createSync(symTargetDir.path);
+        }
+        addTearDown(() {
+          if (FileSystemEntity.typeSync(symHookPath, followLinks: false) ==
+              FileSystemEntityType.link) {
+            Link(symHookPath).deleteSync();
+          }
+        });
+        final symCfg =
+            File(p.join(temp.path, '.dart_tool', 'sym_package_config.json'))
+              ..writeAsStringSync(
+                jsonEncode({
+                  'configVersion': 2,
+                  'packages': [
+                    {'name': 'sym_pkg', 'rootUri': symPkg.uri.toString()},
+                  ],
+                }),
+              );
+        final workSymDir = Directory(p.join(temp.path, 'w-symdir'))
+          ..createSync();
+        await expectLater(
+          runCtrBuildHooks(
+            sdk: noWrapperSdk,
+            toolchain: toolchain,
+            packageConfig: symCfg,
+            projectRoot: temp,
+            nativeConfig: const CtrNativeConfig(),
+            work: workSymDir,
+            compilerWrapperExecutable: wrapperBin,
+            run: hookRunner(workSymDir, (_) {}),
+            runToolOutput: okReadelf,
+          ),
+          throwsFormatException,
+        );
+
+        Link(symHookPath).deleteSync();
+        Directory(symHookPath).createSync();
+        final symBuildFile = p.join(symHookPath, 'build.dart');
+        var fileLinkCreated = false;
+        try {
+          Link(symBuildFile).createSync(symTargetFile.path);
+          fileLinkCreated = true;
+        } on FileSystemException catch (error) {
+          if (!Platform.isWindows || error.osError?.errorCode != 1314) rethrow;
+          // File symlinks may require elevation on Windows.
+        }
+        if (fileLinkCreated) {
+          final workSymFile = Directory(p.join(temp.path, 'w-symfile'))
+            ..createSync();
+          await expectLater(
+            runCtrBuildHooks(
+              sdk: noWrapperSdk,
+              toolchain: toolchain,
+              packageConfig: symCfg,
+              projectRoot: temp,
+              nativeConfig: const CtrNativeConfig(),
+              work: workSymFile,
+              compilerWrapperExecutable: wrapperBin,
+              run: hookRunner(workSymFile, (_) {}),
+              runToolOutput: okReadelf,
+            ),
+            throwsFormatException,
+          );
+        }
+      },
+    );
+
+    test('buildCtrApplication rejects RomFS lib/<name>.so collision, debug.so '
+        'collision, and empty debug.so', () async {
+      final fake = ctrBuildSdk();
+      final sdk = await NativeSdk.load(fake.root.path);
+      final owner = testFolder('ctr-romfs-collisions-');
+      final project = Directory(p.join(owner.path, 'project'))..createSync();
+      File(p.join(project.path, 'native', 'p.c'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('int p() { return 1; }\n');
+      File(p.join(project.path, 'lib', 'libclash.so'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('user asset');
+      File(p.join(project.path, 'debug.so')).writeAsStringSync('user debug');
+      final entry = File(p.join(project.path, 'main.dart'))
+        ..writeAsStringSync('void main() {}');
+
+      // 1. lib/libclash.so collision with declared asset.
+      File(p.join(project.path, 'pubspec.yaml')).writeAsStringSync('''
+name: clash_demo
+dartbrew:
+  assets:
+    - lib/
+  native:
+    shared_libraries:
+      libclash.so:
+        sources:
+          - native/p.c
+''');
+      await expectLater(
+        buildCtrApplication(
+          CtrBuildRequest(
+            sdk: sdk,
+            project: project.path,
+            entry: entry.path,
+            mode: BuildMode.jit,
+            fixture: 'clash_demo',
+            work: Directory(p.join(owner.path, 'w1'))..createSync(),
+            application: File(p.join(owner.path, 'clash1.3dsx')),
+            environment: fake.environment,
+            start: startNativeStub,
+          ),
+        ),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            contains('lib/libclash.so'),
+          ),
+        ),
+      );
+
+      // 2. debug.so collision with declared asset.
+      File(p.join(project.path, 'pubspec.yaml')).writeAsStringSync('''
+name: clash_demo
+dartbrew:
+  assets:
+    - debug.so
+''');
+      await expectLater(
+        buildCtrApplication(
+          CtrBuildRequest(
+            sdk: sdk,
+            project: project.path,
+            entry: entry.path,
+            mode: BuildMode.aot,
+            fixture: 'clash_demo',
+            work: Directory(p.join(owner.path, 'w2'))..createSync(),
+            application: File(p.join(owner.path, 'clash2.3dsx')),
+            buildOptions: const BuildOptions(vmOptions: [ctrDebugInfoOption]),
+            environment: fake.environment,
+            start: startNativeStub,
+          ),
+        ),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            contains('debug.so collides'),
+          ),
+        ),
+      );
+
+      // 3. Empty debug.so rejected.
+      File(
+        p.join(project.path, 'pubspec.yaml'),
+      ).writeAsStringSync('name: clash_demo\n');
+      await expectLater(
+        buildCtrApplication(
+          CtrBuildRequest(
+            sdk: sdk,
+            project: project.path,
+            entry: entry.path,
+            mode: BuildMode.aot,
+            fixture: 'clash_demo',
+            work: Directory(p.join(owner.path, 'w3'))..createSync(),
+            application: File(p.join(owner.path, 'clash3.3dsx')),
+            buildOptions: const BuildOptions(vmOptions: [ctrDebugInfoOption]),
+            environment: fake.environment,
+            start:
+                (
+                  exe,
+                  args, {
+                  workingDirectory,
+                  environment,
+                  mode = ProcessStartMode.normal,
+                }) => startNativeStub(
+                  exe,
+                  args,
+                  workingDirectory: workingDirectory,
+                  environment: environment,
+                  mode: mode,
+                  debugSoBytes: const [],
+                ),
+          ),
+        ),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            contains('no debugging information'),
+          ),
+        ),
+      );
+    });
+  });
+}
+
+final class _StaticExitProcess implements Process {
+  @override
+  final Future<int> exitCode;
+  _StaticExitProcess(int code) : exitCode = Future.value(code);
+  @override
+  Stream<List<int>> get stdout => const Stream.empty();
+  @override
+  Stream<List<int>> get stderr => const Stream.empty();
+  @override
+  IOSink get stdin => throw UnimplementedError();
+  @override
+  int get pid => 1;
+  @override
+  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) => true;
+}
+
+final class _QueryResultProcess implements Process {
+  final String output;
+  _QueryResultProcess(this.output);
+  @override
+  Future<int> get exitCode async => 0;
+  @override
+  Stream<List<int>> get stdout =>
+      output.isEmpty ? const Stream.empty() : Stream.value(utf8.encode(output));
+  @override
+  Stream<List<int>> get stderr => const Stream.empty();
+  @override
+  IOSink get stdin => throw UnimplementedError();
+  @override
+  int get pid => 1;
+  @override
+  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) => true;
 }

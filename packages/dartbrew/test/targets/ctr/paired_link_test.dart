@@ -17,6 +17,43 @@ Stream<String> _lines(Socket socket) => socket
     .transform(utf8.decoder)
     .transform(const LineSplitter());
 
+Future<ServerSocket> _bindPassivePort(
+  InternetAddress host,
+  int controlPort,
+) async {
+  SocketException? lastError;
+  for (var offset = 1; offset <= dartbrewLinkPassivePortCount; offset++) {
+    final candidate = controlPort + offset;
+    if (candidate > 65535) break;
+    try {
+      return await ServerSocket.bind(host, candidate);
+    } on SocketException catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError ??
+      SocketException('No passive port available above $controlPort');
+}
+
+Future<ServerSocket> _bindControlServer(InternetAddress host) async {
+  SocketException? lastError;
+  for (var attempt = 0; attempt < 16; attempt++) {
+    final candidate = await ServerSocket.bind(host, 0);
+    try {
+      final probe = await _bindPassivePort(host, candidate.port);
+      await probe.close();
+      return candidate;
+    } on SocketException catch (error) {
+      lastError = error;
+      await candidate.close();
+    }
+  }
+  throw lastError ??
+      const SocketException(
+        'Could not bind a control port with a free passive port',
+      );
+}
+
 void main() {
   final host = InternetAddress.loopbackIPv4;
   late Directory keys;
@@ -32,7 +69,7 @@ void main() {
       await Process.run('chmod', ['0700', keys.path]);
     }
     app = await File('${keys.path}/probe').writeAsString('3DSX');
-    server = await ServerSocket.bind(host, 0);
+    server = await _bindControlServer(host);
     addTearDown(server.close);
     link = PairedLink(keys: keys, port: server.port);
   });
@@ -161,50 +198,76 @@ void main() {
         ),
       );
       final linkFile = File('${keys.path}/127.0.0.2.key');
+      var fileLinkCreated = false;
       try {
         await Link(linkFile.path).create(app.path);
+        fileLinkCreated = true;
+      } on FileSystemException catch (error) {
+        if (!Platform.isWindows || error.osError?.errorCode != 1314) rethrow;
+        // File symlinks may require elevation on Windows.
+      }
+      if (fileLinkCreated) {
+        addTearDown(() {
+          if (FileSystemEntity.typeSync(linkFile.path, followLinks: false) ==
+              FileSystemEntityType.link) {
+            Link(linkFile.path).deleteSync();
+          }
+        });
         await expectLater(
           link.upload(InternetAddress('127.0.0.2'), app),
           throwsA(isA<DartbrewException>()),
         );
-      } on FileSystemException {
-        // Symlinks may require elevation on Windows.
       }
       final realDir = await Directory('${keys.path}/real').create();
-      final linkDir = Link('${keys.path}/link-dir');
-      try {
-        await linkDir.create(realDir.path);
-        final linked = PairedLink(
-          keys: Directory('${linkDir.path}/nested'),
-          port: server.port,
-        );
-        await expectLater(
-          linked.upload(host, app),
-          throwsA(
-            isA<DartbrewException>().having(
-              (e) => e.message,
-              'message',
-              contains('symbolic links'),
-            ),
-          ),
-        );
-        final dotDot = PairedLink(
-          keys: Directory('${linkDir.path}/../real'),
-          port: server.port,
-        );
-        await expectLater(
-          dotDot.upload(host, app),
-          throwsA(
-            isA<DartbrewException>().having(
-              (e) => e.message,
-              'message',
-              contains('symbolic links'),
-            ),
-          ),
-        );
-      } on FileSystemException {
-        // Symlinks may require elevation on Windows.
+      final linkDirPath = '${keys.path}${Platform.pathSeparator}link-dir';
+      final realDirPath = realDir.path.replaceAll('/', Platform.pathSeparator);
+      final linkDir = Link(linkDirPath);
+      if (Platform.isWindows) {
+        final res = Process.runSync('cmd', [
+          '/c',
+          'mklink',
+          '/J',
+          linkDirPath,
+          realDirPath,
+        ]);
+        expect(res.exitCode, 0, reason: '${res.stdout}\n${res.stderr}');
+      } else {
+        linkDir.createSync(realDir.path);
       }
+      addTearDown(() {
+        if (FileSystemEntity.typeSync(linkDir.path, followLinks: false) ==
+            FileSystemEntityType.link) {
+          Link(linkDir.path).deleteSync();
+        }
+      });
+      final linked = PairedLink(
+        keys: Directory('${linkDir.path}/nested'),
+        port: server.port,
+      );
+      await expectLater(
+        linked.upload(host, app),
+        throwsA(
+          isA<DartbrewException>().having(
+            (e) => e.message,
+            'message',
+            contains('symbolic links'),
+          ),
+        ),
+      );
+      final dotDot = PairedLink(
+        keys: Directory('${linkDir.path}/../real'),
+        port: server.port,
+      );
+      await expectLater(
+        dotDot.upload(host, app),
+        throwsA(
+          isA<DartbrewException>().having(
+            (e) => e.message,
+            'message',
+            contains('symbolic links'),
+          ),
+        ),
+      );
     },
   );
 
@@ -363,8 +426,8 @@ void main() {
       await writeKey(secret);
       final digest = sha256.convert(utf8.encode('3DSX')).toString();
       final received = <int>[];
-      final dataPort = server.port + 1;
-      final dataServer = await ServerSocket.bind(host, dataPort);
+      final dataServer = await _bindPassivePort(host, server.port);
+      final dataPort = dataServer.port;
       final dataSockets = StreamIterator(dataServer);
       addTearDown(() async {
         await dataSockets.cancel();
@@ -436,8 +499,8 @@ void main() {
       final payload = utf8.encode('3DSX' * 5000);
       final bigApp = await File('${keys.path}/big-probe').writeAsBytes(payload);
       final digest = sha256.convert(payload).toString();
-      final dataPort = server.port + 1;
-      final dataServer = await ServerSocket.bind(host, dataPort);
+      final dataServer = await _bindPassivePort(host, server.port);
+      final dataPort = dataServer.port;
       final dataSockets = StreamIterator(dataServer);
       addTearDown(() async {
         await dataSockets.cancel();
@@ -515,8 +578,8 @@ void main() {
         '${keys.path}/incompressible',
       ).writeAsBytes(payload);
       final digest = sha256.convert(payload).toString();
-      final dataPort = server.port + 1;
-      final dataServer = await ServerSocket.bind(host, dataPort);
+      final dataServer = await _bindPassivePort(host, server.port);
+      final dataPort = dataServer.port;
       final dataSockets = StreamIterator(dataServer);
       addTearDown(() async {
         await dataSockets.cancel();
@@ -580,8 +643,8 @@ void main() {
     () async {
       await writeKey(secret);
       final digest = sha256.convert(utf8.encode('3DSX')).toString();
-      final dataPort = server.port + 1;
-      final dataServer = await ServerSocket.bind(host, dataPort);
+      final dataServer = await _bindPassivePort(host, server.port);
+      final dataPort = dataServer.port;
       final dataSockets = StreamIterator(dataServer);
       addTearDown(() async {
         await dataSockets.cancel();
@@ -944,8 +1007,8 @@ void main() {
       ).writeAsBytes(kernelBytes);
       final runnerDigest = sha256.convert(runnerBytes).toString();
       final kernelDigest = sha256.convert(kernelBytes).toString();
-      final dataPort = server.port + 1;
-      final dataServer = await ServerSocket.bind(host, dataPort);
+      final dataServer = await _bindPassivePort(host, server.port);
+      final dataPort = dataServer.port;
       final dataSockets = StreamIterator(dataServer);
       addTearDown(() async {
         await dataSockets.cancel();
@@ -1024,8 +1087,8 @@ void main() {
       final runnerDigest = sha256.convert(runnerBytes).toString();
       final kernelDigest = sha256.convert(kernelBytes).toString();
       final totalBytes = runnerBytes.length + kernelBytes.length;
-      final dataPort = server.port + 1;
-      final dataServer = await ServerSocket.bind(host, dataPort);
+      final dataServer = await _bindPassivePort(host, server.port);
+      final dataPort = dataServer.port;
       final dataSockets = StreamIterator(dataServer);
       addTearDown(() async {
         await dataSockets.cancel();
@@ -1144,4 +1207,397 @@ void main() {
       expect(sawPlainPut, isFalse);
     },
   );
+
+  if (!Platform.isWindows) {
+    test(
+      'POSIX key file and directory permissions reject group/world access',
+      () async {
+        await writeKey(secret);
+        final keyFile = File('${keys.path}/127.0.0.1.key');
+        await Process.run('chmod', ['0644', keyFile.path]);
+        await expectLater(
+          link.upload(host, app),
+          throwsA(
+            isA<DartbrewException>().having(
+              (e) => e.message,
+              'message',
+              contains('permissions are too open'),
+            ),
+          ),
+        );
+        await Process.run('chmod', ['0600', keyFile.path]);
+        await Process.run('chmod', ['0755', keys.path]);
+        await expectLater(
+          link.upload(host, app),
+          throwsA(
+            isA<DartbrewException>().having(
+              (e) => e.message,
+              'message',
+              contains('permissions are too open'),
+            ),
+          ),
+        );
+        await Process.run('chmod', ['0700', keys.path]);
+      },
+    );
+  }
+
+  test('discover handles missing keys dir, skips non-IPv4 and symlink keys, '
+      'and cancels active sockets', () async {
+    final missingLink = PairedLink(
+      keys: Directory('${keys.path}/does-not-exist'),
+      port: server.port,
+    );
+    expect(
+      await missingLink.discover(const Duration(seconds: 1)).toList(),
+      isEmpty,
+    );
+
+    await writeKey(secret, name: 'not-an-ip.key');
+    await writeKey(secret, name: '999.999.999.999.key');
+    if (!Platform.isWindows) {
+      await writeKey(secret, name: '::1.key');
+    }
+    try {
+      await Link('${keys.path}/127.0.0.3.key').create(app.path);
+    } on FileSystemException catch (error) {
+      if (!Platform.isWindows || error.osError?.errorCode != 1314) rethrow;
+      // File symlinks may require elevation on Windows.
+    }
+    expect(await link.discover(const Duration(seconds: 1)).toList(), isEmpty);
+
+    // Cancellation destroys active socket promptly.
+    await writeKey(secret);
+    final accepted = Completer<Socket>();
+    final closed = Completer<void>();
+    final acceptSub = server.listen((socket) {
+      if (!accepted.isCompleted) accepted.complete(socket);
+      socket.listen(
+        (_) {},
+        onDone: () {
+          if (!closed.isCompleted) closed.complete();
+        },
+        onError: (_) {
+          if (!closed.isCompleted) closed.complete();
+        },
+      );
+    });
+    addTearDown(acceptSub.cancel);
+    final sub = link.discover(const Duration(seconds: 5)).listen((_) {});
+    final serverSocket = await accepted.future.timeout(
+      const Duration(seconds: 5),
+    );
+    await sub.cancel();
+    await closed.future.timeout(const Duration(seconds: 5));
+    serverSocket.destroy();
+  });
+
+  test('rejects out-of-range PASV port, invalid PASV syntax, NUL/short/bad '
+      'replies, and invalid SITE LAST token counts', () async {
+    await writeKey(secret);
+    final digest = sha256.convert(utf8.encode('3DSX')).toString();
+    final tooHighPort = server.port + dartbrewLinkPassivePortCount + 1;
+    final responses = [
+      // Out-of-range PASV port.
+      '227 Passive (127,0,0,1,${tooHighPort ~/ 256},${tooHighPort % 256})',
+      // Invalid PASV syntax.
+      '227 NotAPassiveAddress',
+    ];
+    final sockets = StreamIterator(server);
+    addTearDown(sockets.cancel);
+    final serving = () async {
+      for (var i = 0; i < 6; i++) {
+        expect(await sockets.moveNext(), isTrue);
+        final socket = sockets.current;
+        final nonce = '${i + 1}'.padLeft(32, '0');
+        final caseIdx = i;
+        if (caseIdx == 2) {
+          socket.add([...utf8.encode('220 bad'), 0x00, 0x0a]);
+          await socket.flush();
+          socket.destroy();
+          continue;
+        }
+        if (caseIdx == 3) {
+          socket.write('220\r\n');
+          await socket.flush();
+          socket.destroy();
+          continue;
+        }
+        if (caseIdx == 4) {
+          socket.write('abc not numeric\r\n');
+          await socket.flush();
+          socket.destroy();
+          continue;
+        }
+        if (caseIdx == 5) {
+          socket.write('220-multiline dash\r\n');
+          await socket.flush();
+          socket.destroy();
+          continue;
+        }
+        socket.write('220 dartbrew-link\r\n');
+        await for (final line in _lines(socket)) {
+          if (await handleMutualLogin(socket, line, nonce) != null) continue;
+          if (line == 'SITE PUTZ $digest 4') {
+            socket.write('200 0\r\n');
+          } else if (line == 'PASV') {
+            socket.write('${responses[caseIdx]}\r\n');
+          }
+        }
+        socket.destroy();
+      }
+    }();
+
+    await expectLater(
+      link.upload(host, app),
+      throwsA(
+        isA<DartbrewException>().having(
+          (e) => e.message,
+          'm',
+          contains('Unexpected passive port'),
+        ),
+      ),
+    );
+    await expectLater(
+      link.upload(host, app),
+      throwsA(
+        isA<DartbrewException>().having(
+          (e) => e.message,
+          'm',
+          contains('Invalid passive address'),
+        ),
+      ),
+    );
+    await expectLater(
+      link.upload(host, app),
+      throwsA(
+        isA<DartbrewException>().having(
+          (e) => e.message,
+          'm',
+          contains('Invalid NUL byte'),
+        ),
+      ),
+    );
+    for (var k = 0; k < 3; k++) {
+      await expectLater(
+        link.upload(host, app),
+        throwsA(isA<DartbrewException>()),
+      );
+    }
+    await serving;
+
+    // 3-token SITE LAST and empty authenticated SITE LAST.
+    var lastCase = 0;
+    var stopLast = false;
+    final lastServing = () async {
+      while (!stopLast && await sockets.moveNext()) {
+        final socket = sockets.current;
+        final caseIdx = lastCase;
+        final nonce = '${caseIdx + 7}'.padLeft(32, '0');
+        socket.write('220 dartbrew-link\r\n');
+        await for (final line in _lines(socket)) {
+          if (await handleMutualLogin(socket, line, nonce) != null) continue;
+          expect(line, 'SITE LAST');
+          if (caseIdx == 0) {
+            socket.write('200 tok1 tok2 tok3\r\n');
+          } else {
+            socket.write('200 ${_tag(secret, nonce, "LAST ")}\r\n');
+          }
+        }
+        socket.destroy();
+      }
+    }();
+    final shortReturn = PairedLink(
+      keys: keys,
+      port: server.port,
+      returnTimeout: const Duration(milliseconds: 2500),
+    );
+    try {
+      await expectLater(
+        shortReturn.waitForReturn(host, 'a' * 32),
+        throwsA(
+          isA<DartbrewException>().having(
+            (e) => e.message,
+            'm',
+            contains('Invalid SITE LAST'),
+          ),
+        ),
+      );
+      lastCase = 1;
+      await expectLater(
+        shortReturn.waitForReturn(host, 'a' * 32),
+        throwsA(
+          isA<DartbrewException>().having(
+            (e) => e.message,
+            'm',
+            contains('Could not confirm'),
+          ),
+        ),
+      );
+    } finally {
+      stopLast = true;
+      await sockets.cancel();
+      await lastServing;
+    }
+  });
+
+  test('split-JIT wire edge cases: cold runner + cached kernel progress, '
+      'uncompressed dill REST resume + 426 retry, start == size COMMIT, and '
+      'invalid resume offset', () async {
+    await writeKey(secret);
+    final runnerBytes = utf8.encode('R' * 128);
+    final kernelBytes = [0x90, 0xab, 0xcd, 0xef, ...utf8.encode('KERN')];
+    final coldRunner = await File(
+      '${keys.path}/r2.3dsx',
+    ).writeAsBytes(runnerBytes);
+    final kernel = await File('${keys.path}/k2.dill').writeAsBytes(kernelBytes);
+    final runnerDigest = sha256.convert(runnerBytes).toString();
+    final kernelDigest = sha256.convert(kernelBytes).toString();
+    final total = runnerBytes.length + kernelBytes.length;
+    final dataServer = await _bindPassivePort(host, server.port);
+    final dataPort = dataServer.port;
+    final dataSockets = StreamIterator(dataServer);
+    addTearDown(() async {
+      await dataSockets.cancel();
+      await dataServer.close();
+    });
+
+    final ctrlSockets = StreamIterator(server);
+    addTearDown(ctrlSockets.cancel);
+
+    // 1. Cold runner + cached kernel hits 100% progress.
+    final progress1 = <(int, int)>[];
+    final s1 = () async {
+      expect(await ctrlSockets.moveNext(), isTrue);
+      final socket = ctrlSockets.current;
+      final nonce = '1' * 32;
+      socket.write('220 dartbrew-link\r\n');
+      await for (final line in _lines(socket)) {
+        if (await handleMutualLogin(socket, line, nonce) != null) continue;
+        if (line == 'SITE PUTZ $runnerDigest ${runnerBytes.length}') {
+          socket.write('200 0\r\n');
+        } else if (line ==
+            'SITE PUTZ $kernelDigest ${kernelBytes.length} dill') {
+          socket.write('200 ready\r\n');
+        } else if (line == 'PASV') {
+          socket.write(
+            '227 Passive (127,0,0,1,${dataPort ~/ 256},${dataPort % 256})\r\n',
+          );
+        } else if (line == 'STOR $runnerDigest.part') {
+          socket.write('150 Transferring\r\n');
+          expect(await dataSockets.moveNext(), isTrue);
+          final data = dataSockets.current;
+          await data.drain<void>();
+          data.destroy();
+          socket.write('226 Complete\r\n');
+        } else if (line == 'SITE COMMIT' || line.startsWith('SITE RUN ')) {
+          socket.write('200 ok\r\n');
+        }
+      }
+      socket.destroy();
+    }();
+    await link.uploadSplitJit(
+      host,
+      runner: coldRunner,
+      kernel: kernel,
+      onProgress: (s, t) => progress1.add((s, t)),
+    );
+    await s1;
+    expect(progress1.last, (total, total));
+
+    // 2. Uncompressed SITE PUT dill + REST resume + mid-kernel 426 retry.
+    var kernelAttempt = 0;
+    final receivedTail = <int>[];
+    final s2 = () async {
+      for (var i = 0; i < 2; i++) {
+        expect(await ctrlSockets.moveNext(), isTrue);
+        final socket = ctrlSockets.current;
+        final nonce = '2' * 32;
+        socket.write('220 dartbrew-link\r\n');
+        await for (final line in _lines(socket)) {
+          if (await handleMutualLogin(socket, line, nonce) != null) continue;
+          if (line == 'SITE PUTZ $runnerDigest ${runnerBytes.length}') {
+            socket.write('200 ready\r\n');
+          } else if (line ==
+              'SITE PUTZ $kernelDigest ${kernelBytes.length} dill') {
+            socket.write('502 Unsupported\r\n');
+          } else if (line ==
+              'SITE PUT $kernelDigest ${kernelBytes.length} dill') {
+            kernelAttempt++;
+            socket.write('200 ${kernelAttempt == 1 ? 0 : 4}\r\n');
+          } else if (line == 'PASV') {
+            socket.write(
+              '227 Passive (127,0,0,1,${dataPort ~/ 256},${dataPort % 256})\r\n',
+            );
+          } else if (line.startsWith('REST ')) {
+            socket.write('350 Offset set\r\n');
+          } else if (line == 'STOR $kernelDigest.dill.part') {
+            socket.write('150 Transferring\r\n');
+            expect(await dataSockets.moveNext(), isTrue);
+            final data = dataSockets.current;
+            final bytes = await data.fold<List<int>>(
+              [],
+              (a, b) => a..addAll(b),
+            );
+            data.destroy();
+            if (kernelAttempt == 1) {
+              socket.write('426 Interrupted\r\n');
+            } else {
+              receivedTail.addAll(bytes);
+              socket.write('226 Complete\r\n');
+            }
+          } else if (line == 'SITE COMMIT' || line.startsWith('SITE RUN ')) {
+            socket.write('200 ok\r\n');
+          }
+        }
+        socket.destroy();
+      }
+    }();
+    await link.uploadSplitJit(host, runner: coldRunner, kernel: kernel);
+    await s2;
+    expect(kernelAttempt, 2);
+    expect(receivedTail, kernelBytes.sublist(4));
+
+    // 3. start == size skips PASV/STOR and sends SITE COMMIT directly;
+    //    invalid resume offset fails loudly.
+    var sawPasvOnComplete = false;
+    final s3 = () async {
+      for (var i = 0; i < 2; i++) {
+        expect(await ctrlSockets.moveNext(), isTrue);
+        final socket = ctrlSockets.current;
+        final nonce = '3' * 32;
+        socket.write('220 dartbrew-link\r\n');
+        await for (final line in _lines(socket)) {
+          if (await handleMutualLogin(socket, line, nonce) != null) continue;
+          if (line == 'SITE PUTZ $runnerDigest ${runnerBytes.length}') {
+            socket.write('502 Unsupported\r\n');
+          } else if (line == 'SITE PUT $runnerDigest ${runnerBytes.length}') {
+            if (!sawPasvOnComplete) {
+              socket.write('200 ${runnerBytes.length}\r\n');
+              sawPasvOnComplete = true;
+            } else {
+              socket.write('200 999999\r\n');
+            }
+          } else if (line == 'PASV') {
+            fail('PASV must not be sent when start == size');
+          } else if (line == 'SITE COMMIT' || line.startsWith('SITE RUN ')) {
+            socket.write('200 ok\r\n');
+          }
+        }
+        socket.destroy();
+      }
+    }();
+    await link.upload(host, coldRunner);
+    await expectLater(
+      link.upload(host, coldRunner),
+      throwsA(
+        isA<DartbrewException>().having(
+          (e) => e.message,
+          'm',
+          contains('Invalid resume offset'),
+        ),
+      ),
+    );
+    await s3;
+  });
 }
