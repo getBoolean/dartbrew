@@ -12,16 +12,18 @@ ARM11 CPU, in either of two modes:
 - **AOT:** the program is compiled to ARMv6K machine code on your computer.
 - **JIT:** the Dart VM compiles the program on the console itself.
 
-**Experimental preview.** Download the [preview.6 SDK](https://github.com/getBoolean/dartbrew/releases/tag/v0.1.0-preview.6)
+**Experimental preview.** Download the [preview.7 SDK](https://github.com/getBoolean/dartbrew/releases/tag/v0.1.0-preview.7)
 for your host. See [CTR support](docs/ctr-supported-features.md) for coverage
 by feature and execution mode.
 
 ## Requirements
 
 - A Windows x64, Linux x64 (glibc 2.36 or newer) or Apple Silicon Mac. The
-  preview.6 Mac binaries target macOS 14.0 or newer. The SDK build tests ran
-  on macOS 27.0. The CLI and tool binaries are ad-hoc signed (rejected by
-  `spctl`, not Apple-notarized).
+  preview.7 Mac binaries target macOS 14.0 or newer. The SDK build tests ran
+  on macOS 27.0. `dartbrew`, `ctr-cc-wrapper`, `gen_snapshot` and `ctr-kernel`
+  are ad-hoc signed (rejected by `spctl`, not Apple-notarized); bundled
+  `host-dart/bin/dart` is signed by Flutter and rejected by `spctl` as a
+  non-app executable.
 - devkitPro with the **3DS Development** group (devkitARM and libctru). The
   first build compiles the native runtime for the selected mode. Subsequent
   builds reuse it from the local cache. [devkitPro installation guide](https://devkitpro.org/wiki/Getting_Started)
