@@ -367,6 +367,256 @@ Attribute Section: aeabi
         );
       },
     );
+
+    test(
+      'rejects NEON, VFPv3-on-ARMv6K, soft-float shared libraries, '
+      'archive count mismatch, q registers, and Thumb-2 banned mnemonics',
+      () async {
+        // 1. NEON Tag_Advanced_SIMD_arch rejected.
+        await expectLater(
+          auditCtrElf(
+            '/tmp/neon.o',
+            run: (tool, args) async {
+              if (tool == 'readelf' && args.first == '-h') {
+                return 'ELF Header:\n  Class: ELF32\n  Data: little endian\n'
+                    '  Machine: ARM\n';
+              }
+              if (tool == 'readelf' && args.first == '-A') {
+                return 'Tag_CPU_arch: v6K\n'
+                    'Tag_Advanced_SIMD_arch: NEONv1\n'
+                    'Tag_ABI_VFP_args: VFP registers\n';
+              }
+              return ' 0: e12fff1e bx lr\n';
+            },
+          ),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              contains('NEON'),
+            ),
+          ),
+        );
+
+        // 2. VFPv3 on ARMv6K rejected via Tag_FP_arch.
+        await expectLater(
+          auditCtrElf(
+            '/tmp/vfpv3.o',
+            run: (tool, args) async {
+              if (tool == 'readelf' && args.first == '-h') {
+                return 'ELF Header:\n  Class: ELF32\n  Data: little endian\n'
+                    '  Machine: ARM\n';
+              }
+              if (tool == 'readelf' && args.first == '-A') {
+                return 'Tag_CPU_arch: v6K\n'
+                    'Tag_FP_arch: VFPv3-D16\n'
+                    'Tag_ABI_VFP_args: VFP registers\n';
+              }
+              return ' 0: e12fff1e bx lr\n';
+            },
+          ),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              contains('VFPv3-D16'),
+            ),
+          ),
+        );
+
+        // 3. Shared library missing hard-float ABI header flag rejected.
+        await expectLater(
+          auditCtrElf(
+            '/tmp/libsoft_hdr.so',
+            isSharedLibrary: true,
+            run: (tool, args) async {
+              if (tool == 'readelf' && args.first == '-h') {
+                return 'ELF Header:\n  Class: ELF32\n  Data: little endian\n'
+                    '  Type: DYN (Shared object file)\n  Machine: ARM\n'
+                    '  Flags: 0x5000200, Version5 EABI, soft-float ABI\n';
+              }
+              return '';
+            },
+          ),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              contains('hard-float EABI header flag'),
+            ),
+          ),
+        );
+
+        // 4. Shared library declaring Tag_ABI_VFP_args: AAPCS rejected.
+        await expectLater(
+          auditCtrElf(
+            '/tmp/libaapcs.so',
+            isSharedLibrary: true,
+            run: (tool, args) async {
+              if (tool == 'readelf' && args.first == '-h') {
+                return 'ELF Header:\n  Class: ELF32\n  Data: little endian\n'
+                    '  Type: DYN (Shared object file)\n  Machine: ARM\n'
+                    '  Flags: 0x5000400, Version5 EABI, hard-float ABI\n';
+              }
+              if (tool == 'readelf' && args.first == '-d') return '';
+              if (tool == 'readelf' && args.first == '-A') {
+                return 'Tag_CPU_arch: v6K\nTag_ABI_VFP_args: AAPCS\n';
+              }
+              return ' 0: e12fff1e bx lr\n';
+            },
+          ),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              contains('AAPCS'),
+            ),
+          ),
+        );
+
+        // 5. Archive member-count mismatch between headers and attributes.
+        await expectLater(
+          auditCtrElf(
+            '/tmp/libmismatch.a',
+            run: (tool, args) async {
+              if (tool == 'readelf' && args.first == '-h') {
+                return '''
+File: /tmp/libmismatch.a(a.o)
+ELF Header:
+  Class: ELF32
+  Data: little endian
+  Machine: ARM
+
+File: /tmp/libmismatch.a(b.o)
+ELF Header:
+  Class: ELF32
+  Data: little endian
+  Machine: ARM
+''';
+              }
+              if (tool == 'readelf' && args.first == '-A') {
+                return '''
+File: /tmp/libmismatch.a(a.o)
+Attribute Section: aeabi
+  Tag_CPU_arch: v6K
+  Tag_ABI_VFP_args: VFP registers
+''';
+              }
+              return '';
+            },
+          ),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              contains('member count mismatch'),
+            ),
+          ),
+        );
+
+        // 6. NEON q0-q15 registers rejected.
+        for (final reg in ['q0', 'q15']) {
+          expect(
+            () => auditCtrDisassembly(
+              '   0: f2000d00 \tvadd.f32\t$reg, q1, q2\n',
+            ),
+            throwsA(
+              isA<FormatException>().having(
+                (e) => e.message,
+                'message',
+                contains(reg),
+              ),
+            ),
+          );
+        }
+
+        // 7. 32-bit Thumb-2 banned mnemonics rejected.
+        expect(
+          () => auditCtrDisassembly('   0: fb90 f0f1 \tsdiv\tr0, r0, r1\n'),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              contains('sdiv'),
+            ),
+          ),
+        );
+      },
+    );
+
+    test('CtrToolchainConfig.resolve verifies sealed runtime headers and '
+        'propagates compile-plan integrity errors', () async {
+      final devkit = ctrBuildSdk();
+      final devkitPro = await DevkitPro.discover(
+        environment: devkit.environment,
+        start: startBuildStub,
+      );
+
+      // Valid sealed dart_api_dl.h and compile-plan.json resolve cleanly.
+      final validFixture = fakeSdk(
+        assets: {
+          'compile-plan.json': jsonEncode({
+            'cflags': ['-marm', '-march=armv6k', '-mfloat-abi=hard'],
+          }),
+          'native-src/sdk/runtime/include/dart_api_dl.h': '// dl header\n',
+          'native-src/sdk/runtime/include/dart_api.h': '// api header\n',
+        },
+      );
+      final validSdk = await NativeSdk.load(validFixture.root.path);
+      final resolved = CtrToolchainConfig.resolve(
+        devkitPro: devkitPro,
+        sdk: validSdk,
+      );
+      expect(resolved.cflags, ['-marm', '-march=armv6k', '-mfloat-abi=hard']);
+      expect(
+        resolved.sdkRuntimeIncludeDir,
+        p.join(
+          validFixture.root.path,
+          'native-src',
+          'sdk',
+          'runtime',
+          'include',
+        ),
+      );
+
+      // Tampering with a sealed runtime header fails resolution on a fresh load.
+      File(
+        p.join(
+          validFixture.root.path,
+          'native-src',
+          'sdk',
+          'runtime',
+          'include',
+          'dart_api.h',
+        ),
+      ).writeAsStringSync('// tampered\n');
+      final tamperedHeaderSdk = await NativeSdk.load(validFixture.root.path);
+      expect(
+        () => CtrToolchainConfig.resolve(
+          devkitPro: devkitPro,
+          sdk: tamperedHeaderSdk,
+        ),
+        throwsA(isA<FormatException>()),
+      );
+
+      // Tampering with compile-plan.json propagates FormatException instead
+      // of silently falling back to defaultCtrCflags.
+      final planFixture = fakeSdk(
+        assets: {
+          'compile-plan.json': jsonEncode({
+            'cflags': ['-marm', '-march=armv6k'],
+          }),
+        },
+      );
+      final planSdk = await NativeSdk.load(planFixture.root.path);
+      File(
+        p.join(planFixture.root.path, 'compile-plan.json'),
+      ).writeAsStringSync('{"cflags":["-tampered"]}');
+      expect(
+        () => CtrToolchainConfig.resolve(devkitPro: devkitPro, sdk: planSdk),
+        throwsA(isA<FormatException>()),
+      );
+    });
   });
 
   group('ctrLinkArguments nativeInputs', () {

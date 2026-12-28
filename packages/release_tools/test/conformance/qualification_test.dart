@@ -207,6 +207,12 @@ void main() {
       ]),
       isNotEmpty,
     );
+    expect(
+      check([
+        {...match, 'outcome': 'no-matchers', 'matches': 0},
+      ]),
+      isNotEmpty,
+    );
   });
 
   test('progress only resumes clean whole batches of the same SDK', () async {

@@ -1414,6 +1414,431 @@ void main() {
       throwsA(isA<UsageException>()),
     );
   });
+
+  group('run target resolution and option validation', () {
+    test(
+      'auto-runs dart pub get [--offline] when package_config.json is absent',
+      () async {
+        final sdk = ctrBuildSdk();
+        final project = _project();
+        final depRoot = testFolder('dartbrew-autopub-dep-');
+        final depBin = File(p.join(depRoot.path, 'bin', 'helper.dart'))
+          ..createSync(recursive: true)
+          ..writeAsStringSync('void main() {}');
+        final pubGetCalls = <List<String>>[];
+
+        Future<Process> pubStub(
+          String exe,
+          List<String> args, {
+          String? workingDirectory,
+          Map<String, String>? environment,
+          ProcessStartMode mode = ProcessStartMode.normal,
+        }) async {
+          if (args.isNotEmpty && args.first == 'pub') {
+            pubGetCalls.add(List.of(args));
+            writeFreshPackageManifests(
+              workingDirectory!,
+              packageName: 'hello',
+              extraPackages: {'my_dep': depRoot.path},
+            );
+            return _StubExitProcess(0);
+          }
+          return startBuildStub(
+            exe,
+            args,
+            workingDirectory: workingDirectory,
+            environment: environment,
+            mode: mode,
+          );
+        }
+
+        final console = await _console(_passing);
+        final r1 = await _run(
+          _loopbackClient(port: console.port),
+          ['-d', '127.0.0.1', 'my_dep:helper'],
+          project: project,
+          sdk: sdk,
+          start: pubStub,
+        );
+        expect(r1.code, 0, reason: r1.err);
+        expect(pubGetCalls, [
+          ['pub', 'get'],
+        ]);
+        final commands1 =
+            jsonDecode(
+                  File(
+                    p.join(r1.output, 'work/commands.json'),
+                  ).readAsStringSync(),
+                )
+                as List;
+        final kernel1 =
+            commands1.singleWhere((c) => (c as Map)['stage'] == 'kernel')
+                as Map;
+        expect(
+          kernel1['arguments'],
+          contains(depBin.resolveSymbolicLinksSync()),
+        );
+
+        // Remove package_config.json and verify --offline is forwarded.
+        File(p.join(project, '.dart_tool', 'package_config.json')).deleteSync();
+        final console2 = await _console(_passing);
+        final r2 = await _run(
+          _loopbackClient(port: console2.port),
+          ['-d', '127.0.0.1', '--offline', 'my_dep:helper'],
+          project: project,
+          sdk: sdk,
+          start: pubStub,
+        );
+        expect(r2.code, 0, reason: r2.err);
+        expect(pubGetCalls.last, ['pub', 'get', '--offline']);
+
+        // Non-zero pub get exit code throws ProcessException.
+        File(p.join(project, '.dart_tool', 'package_config.json')).deleteSync();
+        await expectLater(
+          _run(
+            _loopbackClient(port: console2.port),
+            ['-d', '127.0.0.1', 'my_dep:helper'],
+            project: project,
+            sdk: sdk,
+            start:
+                (
+                  exe,
+                  args, {
+                  workingDirectory,
+                  environment,
+                  mode = ProcessStartMode.normal,
+                }) async {
+                  if (args.isNotEmpty && args.first == 'pub') {
+                    return _StubExitProcess(69);
+                  }
+                  return startBuildStub(
+                    exe,
+                    args,
+                    workingDirectory: workingDirectory,
+                    environment: environment,
+                    mode: mode,
+                  );
+                },
+          ),
+          throwsA(
+            isA<ProcessException>().having((e) => e.errorCode, 'errorCode', 69),
+          ),
+        );
+
+        // Missing pubspec.yaml and missing package_config.json throws UsageException.
+        final noPubspec = testFolder('dartbrew-no-pubspec-');
+        await expectLater(
+          _run(
+            _loopbackClient(port: console2.port),
+            ['-d', '127.0.0.1', 'my_dep:helper'],
+            project: noPubspec.path,
+            sdk: sdk,
+          ),
+          throwsA(
+            isA<UsageException>().having(
+              (e) => e.message,
+              'message',
+              contains('package_config.json'),
+            ),
+          ),
+        );
+      },
+    );
+
+    test(
+      'bare target disambiguates local file from package executable',
+      () async {
+        final sdk = ctrBuildSdk();
+        final project = _project();
+        final depRoot = testFolder('dartbrew-bare-dep-');
+        final depBin = File(p.join(depRoot.path, 'bin', 'my_dep.dart'))
+          ..createSync(recursive: true)
+          ..writeAsStringSync('void main() {}');
+        final pkgConfig = File(p.join(depRoot.path, 'pkg_config.json'))
+          ..writeAsStringSync(
+            jsonEncode({
+              'configVersion': 2,
+              'packages': [
+                {
+                  'name': 'my_dep',
+                  'rootUri': depRoot.uri.toString(),
+                  'packageUri': 'lib/',
+                },
+              ],
+            }),
+          );
+
+        // Without local file `my_dep`, resolves package executable `my_dep:my_dep`.
+        final console1 = await _console(_passing);
+        final rPkg = await _run(
+          _loopbackClient(port: console1.port),
+          ['-d', '127.0.0.1', '-p', pkgConfig.path, 'my_dep'],
+          project: project,
+          sdk: sdk,
+        );
+        expect(rPkg.code, 0, reason: rPkg.err);
+        final commandsPkg =
+            jsonDecode(
+                  File(
+                    p.join(rPkg.output, 'work/commands.json'),
+                  ).readAsStringSync(),
+                )
+                as List;
+        final kernelPkg =
+            commandsPkg.singleWhere((c) => (c as Map)['stage'] == 'kernel')
+                as Map;
+        expect(
+          kernelPkg['arguments'],
+          contains(depBin.resolveSymbolicLinksSync()),
+        );
+
+        // With local file `my_dep`, resolves local file instead of package.
+        final localFile = File(p.join(project, 'my_dep'))
+          ..writeAsStringSync('void main() {}');
+        final console2 = await _console(_passing);
+        final rFile = await _run(
+          _loopbackClient(port: console2.port),
+          ['-d', '127.0.0.1', '-p', pkgConfig.path, 'my_dep'],
+          project: project,
+          sdk: sdk,
+        );
+        expect(rFile.code, 0, reason: rFile.err);
+        final commandsFile =
+            jsonDecode(
+                  File(
+                    p.join(rFile.output, 'work/commands.json'),
+                  ).readAsStringSync(),
+                )
+                as List;
+        final kernelFile =
+            commandsFile.singleWhere((c) => (c as Map)['stage'] == 'kernel')
+                as Map;
+        expect(
+          kernelFile['arguments'],
+          contains(localFile.resolveSymbolicLinksSync()),
+        );
+      },
+    );
+
+    test(
+      'absolute entrypoint auto-discovers owning project without --project-directory',
+      () async {
+        final sdk = ctrBuildSdk();
+        final root = _project();
+        final entry = File(p.join(root, 'bin', 'main.dart'));
+        final console = await _console(_passing);
+        final hostPort = await freeTcpPort();
+        final out = StringBuffer();
+        final err = StringBuffer();
+        final runner = CommandRunner<int>('dartbrew', '')
+          ..addCommand(
+            runCommand(
+              environment: sdk.environment,
+              start: startBuildStub,
+              transport: () => _loopbackClient(port: console.port),
+              listenAddress: InternetAddress.loopbackIPv4,
+              deadlines: _deadlines,
+              settle: const Duration(milliseconds: 100),
+              out: out,
+              err: err,
+            ),
+          );
+        final code = await runner.run([
+          'run',
+          '--sdk',
+          sdk.root.path,
+          '--host-port',
+          '$hostPort',
+          '-d',
+          '127.0.0.1',
+          entry.path,
+        ]);
+        expect(code, 0, reason: err.toString());
+        expect(out.toString(), 'hello:42\n');
+        expect(
+          File(
+            p.join(
+              root,
+              '.dart_tool/dartbrew/run/ctr/jit/dartbrew-hello-jit.3dsx',
+            ),
+          ).existsSync(),
+          isTrue,
+        );
+      },
+    );
+
+    test(
+      'rejects unknown package, missing package root, missing default entrypoint, and malformed targets',
+      () async {
+        final sdk = ctrBuildSdk();
+        final project = _project();
+        final missingRoot = p.join(
+          testFolder('dartbrew-missing-pkgroot-').path,
+          'gone',
+        );
+        final pkgConfig = File(p.join(project, 'custom_pkg_config.json'))
+          ..writeAsStringSync(
+            jsonEncode({
+              'configVersion': 2,
+              'packages': [
+                {
+                  'name': 'ghost',
+                  'rootUri': Directory(missingRoot).uri.toString(),
+                  'packageUri': 'lib/',
+                },
+              ],
+            }),
+          );
+        final console = await _console(_passing);
+        final transport = _loopbackClient(port: console.port);
+
+        // Unknown package.
+        await expectLater(
+          _run(
+            transport,
+            ['-d', '127.0.0.1', '-p', pkgConfig.path, 'unknown_pkg:tool'],
+            project: project,
+            sdk: sdk,
+          ),
+          throwsA(
+            isA<UsageException>().having(
+              (e) => e.message,
+              'message',
+              contains('Could not find package "unknown_pkg"'),
+            ),
+          ),
+        );
+
+        // Existing package entry whose root directory does not exist.
+        await expectLater(
+          _run(
+            transport,
+            ['-d', '127.0.0.1', '-p', pkgConfig.path, 'ghost:tool'],
+            project: project,
+            sdk: sdk,
+          ),
+          throwsA(
+            isA<UsageException>().having(
+              (e) => e.message,
+              'message',
+              contains('root does not exist'),
+            ),
+          ),
+        );
+
+        // Missing default entrypoint.
+        final emptyProject = testFolder('dartbrew-empty-bin-');
+        File(
+          p.join(emptyProject.path, 'pubspec.yaml'),
+        ).writeAsStringSync('name: empty_app\n');
+        await expectLater(
+          _run(
+            transport,
+            ['-d', '127.0.0.1'],
+            project: emptyProject.path,
+            sdk: sdk,
+          ),
+          throwsA(
+            isA<UsageException>().having(
+              (e) => e.message,
+              'message',
+              contains('No entrypoint at'),
+            ),
+          ),
+        );
+
+        // Malformed targets.
+        for (final bad in [
+          'pkg:',
+          ':',
+          'a:b:c',
+          '',
+          'bad\x00target',
+          'BAD:exec',
+          'pkg:bad!exec',
+        ]) {
+          await expectLater(
+            _run(
+              transport,
+              ['-d', '127.0.0.1', bad],
+              project: project,
+              sdk: sdk,
+            ),
+            throwsA(isA<UsageException>()),
+            reason: 'target=$bad',
+          );
+        }
+      },
+    );
+
+    test('DeviceRunSettings.parse rejects invalid numeric bounds', () async {
+      final sdk = ctrBuildSdk();
+      final project = _project();
+      final console = await _console(_passing);
+      final transport = _loopbackClient(port: console.port);
+
+      Future<void> expectUsage(List<String> args, String reason) => expectLater(
+        () async {
+          final runner = CommandRunner<int>('dartbrew', '')
+            ..addCommand(
+              runCommand(
+                environment: sdk.environment,
+                start: startBuildStub,
+                transport: () => transport,
+                listenAddress: InternetAddress.loopbackIPv4,
+                deadlines: _deadlines,
+                out: StringBuffer(),
+                err: StringBuffer(),
+              ),
+            );
+          await runner.run([
+            'run',
+            '--sdk',
+            sdk.root.path,
+            '--project-directory',
+            project,
+            ...args,
+          ]);
+        }(),
+        throwsA(isA<UsageException>()),
+        reason: reason,
+      );
+
+      for (final badPort in ['0', '65536', 'abc']) {
+        await expectUsage(['--host-port', badPort], '--host-port $badPort');
+      }
+      for (final badTimeout in ['0', '-1', 'NaN', 'Infinity']) {
+        await expectUsage([
+          '--host-port',
+          '${await freeTcpPort()}',
+          '--timeout',
+          badTimeout,
+        ], '--timeout $badTimeout');
+      }
+      await expectUsage([
+        '--host-port',
+        '${await freeTcpPort()}',
+        '--wait',
+        '-1',
+      ], '--wait -1');
+    });
+  });
+}
+
+final class _StubExitProcess implements Process {
+  @override
+  final Future<int> exitCode;
+  _StubExitProcess(int code) : exitCode = Future.value(code);
+  @override
+  Stream<List<int>> get stdout => const Stream.empty();
+  @override
+  Stream<List<int>> get stderr => const Stream.empty();
+  @override
+  IOSink get stdin => throw UnsupportedError('unused');
+  @override
+  int get pid => 0;
+  @override
+  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) => false;
 }
 
 final class _FakeSplitKernelTransport implements SplitKernelTransport {

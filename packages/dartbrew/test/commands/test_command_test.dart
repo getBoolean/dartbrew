@@ -10,6 +10,8 @@ import 'package:dartbrew/src/process/process.dart';
 import 'package:dartbrew/src/process/stage_runner.dart';
 import 'package:dartbrew/src/targets/ctr/azahar.dart';
 import 'package:dartbrew/src/targets/ctr/netloader.dart';
+import 'package:dartbrew/src/targets/ctr/project_pubspec.dart'
+    show maxPubspecBytes;
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
@@ -1361,5 +1363,208 @@ presets:
         throwsA(isA<UsageException>()),
       );
     });
+
+    test(
+      'when all files fail kernel compilation, reports all load errors, skips '
+      'device launch, and emits JSON done(success: false)',
+      () async {
+        final project = _project({
+          'test/bad1_test.dart': 'void main() {',
+          'test/bad2_test.dart': 'void main() {',
+        });
+        final script =
+            File(p.join(testFolder('dartbrew-allfail-').path, 'kfail.dart'))
+              ..writeAsStringSync('''
+import 'dart:io';
+void main(List<String> args) {
+  stderr.writeln("\${args.last}:1:1: Error: syntax error");
+  exitCode = 254;
+}
+''');
+        final console = await FakeConsole.start(
+          script: (app) async {
+            fail('device must not be contacted when all files fail to compile');
+          },
+        );
+        addTearDown(console.close);
+        final r = await _test(
+          project,
+          ['-r', 'json'],
+          console: console,
+          start:
+              (
+                exe,
+                args, {
+                workingDirectory,
+                environment,
+                mode = ProcessStartMode.normal,
+              }) {
+                if (p.basenameWithoutExtension(exe) == 'kernel') {
+                  return Process.start(Platform.resolvedExecutable, [
+                    script.path,
+                    ...args,
+                  ], workingDirectory: workingDirectory);
+                }
+                return startBuildStub(
+                  exe,
+                  args,
+                  workingDirectory: workingDirectory,
+                  environment: environment,
+                  mode: mode,
+                );
+              },
+        );
+        expect(r.code, 1);
+        final events = [
+          for (final line in const LineSplitter().convert(r.out))
+            jsonDecode(line) as Map<String, Object?>,
+        ];
+        final errors = events
+            .where((e) => e['type'] == 'error')
+            .map((e) => e['error']! as String)
+            .toList();
+        expect(errors, hasLength(2));
+        expect(errors.join('\n'), contains('bad1_test.dart'));
+        expect(errors.join('\n'), contains('bad2_test.dart'));
+        expect(events.last, containsPair('type', 'done'));
+        expect(events.last, containsPair('success', false));
+        expect(r.err, isNot(contains('Sending ')));
+      },
+    );
+
+    test('dart_test.yaml edge cases: empty/comment-only, non-map, oversized, '
+        'invalid regex/reporter/field types', () async {
+      // Empty and comment-only files are accepted cleanly.
+      for (final content in ['', '# only a comment\n   \n']) {
+        final project = _project({
+          'test/a_test.dart': _testFile,
+          'dart_test.yaml': content,
+        });
+        final console = await _console(RecordedStream.passing(1));
+        final r = await _test(project, [], console: console);
+        expect(r.code, 0, reason: r.err);
+      }
+
+      // Invalid YAML shapes and values throw FormatException.
+      for (final (label, content) in [
+        ('non-map', '- item\n'),
+        ('oversized', 'a: "${'x' * (maxPubspecBytes + 1)}"\n'),
+        ('invalid names regex', 'names:\n  - "[unclosed"\n'),
+        ('invalid reporter', 'reporter: unknown\n'),
+        ('non-string timeout', 'timeout: 30\n'),
+        ('non-bool fail_fast', 'fail_fast: "yes"\n'),
+        ('non-string list entry', 'names:\n  - 123\n'),
+        ('non-list/string plain_names', 'plain_names: 42\n'),
+        ('non-list/string paths', 'paths:\n  a: b\n'),
+      ]) {
+        final project = _project({
+          'test/a_test.dart': _testFile,
+          'dart_test.yaml': content,
+        });
+        await expectLater(
+          _test(project, []),
+          throwsA(isA<FormatException>()),
+          reason: label,
+        );
+      }
+    });
+
+    test(
+      'dart_test.yaml applies paths, names, plain_names, run_skipped, '
+      'chain_stack_traces and merges include_tags additively with --tags',
+      () async {
+        final project = _project({
+          'test/a_test.dart': _testFile,
+          'test/b_test.dart': _testFile,
+          'dart_test.yaml': '''
+paths:
+  - test/a_test.dart
+names:
+  - "^alpha"
+plain_names:
+  - "needle"
+include_tags: fast
+exclude_tags: slow
+run_skipped: true
+chain_stack_traces: false
+timeout: 1m 30s
+''',
+        });
+        final console = await _console(RecordedStream.passing(1));
+        final r = await _test(project, [
+          '--tags',
+          'unit',
+          '--exclude-tags',
+          'flaky',
+        ], console: console);
+        expect(r.code, 0, reason: r.err);
+        final generated = _entrypoint(project);
+        expect(generated, contains('test/a_test.dart'));
+        expect(generated, isNot(contains('test/b_test.dart')));
+        expect(generated, contains('RegExp("^alpha")'));
+        expect(generated, contains('"needle"'));
+        expect(generated, contains('BooleanSelector.parse("fast")'));
+        expect(generated, contains('BooleanSelector.parse("unit")'));
+        expect(generated, contains('BooleanSelector.parse("slow")'));
+        expect(generated, contains('BooleanSelector.parse("flaky")'));
+        expect(generated, contains('const bool _runSkipped = true;'));
+        expect(generated, contains('chainStackTraces: false'));
+        expect(generated, contains('Timeout.parse("1m 30s")'));
+      },
+    );
+
+    test(
+      'selection edges: random/overflow seed, ?full-name=, unknown/malformed '
+      'queries, none/0x timeouts, invalid --name regex, missing path vs empty dir',
+      () async {
+        final project = _project({'test/a_test.dart': _testFile});
+
+        // --test-randomize-ordering-seed=random prints a notice and embeds seed.
+        final console1 = await _console(RecordedStream.passing(1));
+        final rRandom = await _test(project, [
+          '--test-randomize-ordering-seed=random',
+          '--timeout',
+          'none',
+        ], console: console1);
+        expect(rRandom.code, 0, reason: rRandom.err);
+        expect(
+          rRandom.err,
+          contains('Shuffling test order with --test-randomize-ordering-seed='),
+        );
+        expect(_entrypoint(project), contains('math.Random('));
+        expect(_entrypoint(project), contains('Timeout.parse("none")'));
+
+        // ?full-name= parses cleanly.
+        final console2 = await _console(RecordedStream.passing(1));
+        final rFull = await _test(project, [
+          'test/a_test.dart?full-name=group%20test',
+        ], console: console2);
+        expect(rFull.code, 0, reason: rFull.err);
+        expect(_entrypoint(project), contains('"group test"'));
+
+        // Invalid CLI selection cases throw UsageException.
+        for (final badArgs in [
+          ['--test-randomize-ordering-seed', '4294967296'],
+          ['--timeout', '0x'],
+          ['--name', '[unclosed'],
+          ['test/a_test.dart?full-name=a&full-name=b'],
+          ['test/a_test.dart?unknown=1'],
+          ['?name=foo'],
+          ['test/a_test.dart?name=(bad'],
+          ['test/does_not_exist_test.dart'],
+        ]) {
+          await expectLater(
+            _test(project, badArgs),
+            throwsA(isA<UsageException>()),
+            reason: 'args=$badArgs',
+          );
+        }
+
+        // Empty explicit test directory exits 79 (distinct from non-existent path).
+        final emptyDirProject = _project({'test/sub/.keep': ''});
+        final rEmpty = await _test(emptyDirProject, ['test/sub']);
+        expect(rEmpty.code, 79);
+      },
+    );
   });
 }

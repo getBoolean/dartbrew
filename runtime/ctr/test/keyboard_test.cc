@@ -1,7 +1,8 @@
 #include "keyboard.h"
 #include <atomic>
 #include <cassert>
-#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -16,6 +17,27 @@ bool Entries(std::string* line) {
 bool Never(std::string*) {
   assert(false);
   return false;
+}
+
+struct BlockingPromptState {
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool entered = false;
+  bool released = false;
+};
+BlockingPromptState g_blocking;
+bool BlockingPrompt(std::string* line) {
+  {
+    std::lock_guard<std::mutex> lock(g_blocking.mutex);
+    g_blocking.entered = true;
+    g_blocking.cv.notify_all();
+  }
+  {
+    std::unique_lock<std::mutex> lock(g_blocking.mutex);
+    g_blocking.cv.wait(lock, [] { return g_blocking.released; });
+  }
+  *line = "late";
+  return true;
 }
 }  // namespace
 
@@ -45,8 +67,7 @@ int main() {
   });
   // The main loop serves requests as they come.
   while (!finished) {
-    keyboard.Serve();
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (!keyboard.Serve()) std::this_thread::yield();
   }
   reader.join();
   assert(text == "hello\n\n");
@@ -55,13 +76,28 @@ int main() {
   assert(keyboard.Read(&byte, 1) == 0);
   assert(!keyboard.Serve());
 
-  // StopReading releases a waiting reader with the end of input.
-  ctr::Keyboard stopped(Never);
+  // StopReading releases a waiting reader while Serve() is blocked in the
+  // prompt, and late prompt output arriving afterward is discarded.
+  ctr::Keyboard stopped(BlockingPrompt);
   std::thread waiting([&] {
     uint8_t value;
     assert(stopped.Read(&value, 1) == 0);
   });
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  std::thread server([&] {
+    while (!stopped.Serve()) std::this_thread::yield();
+  });
+  {
+    std::unique_lock<std::mutex> lock(g_blocking.mutex);
+    g_blocking.cv.wait(lock, [] { return g_blocking.entered; });
+  }
   stopped.StopReading();
   waiting.join();
+  {
+    std::lock_guard<std::mutex> lock(g_blocking.mutex);
+    g_blocking.released = true;
+    g_blocking.cv.notify_all();
+  }
+  server.join();
+  assert(stopped.Read(&byte, 1) == 0);
+  assert(!stopped.Serve());
 }

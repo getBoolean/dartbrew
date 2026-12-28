@@ -13,6 +13,29 @@ const _emptyObjSha =
 
 Directory _tempDir(String prefix) => testFolder(prefix);
 
+void _createDirectoryLink(String linkPath, String targetPath) {
+  if (Platform.isWindows) {
+    final result = Process.runSync('cmd', [
+      '/c',
+      'mklink',
+      '/J',
+      linkPath.replaceAll('/', Platform.pathSeparator),
+      targetPath.replaceAll('/', Platform.pathSeparator),
+    ]);
+    if (result.exitCode != 0) {
+      throw ProcessException('cmd', ['mklink', '/J'], '${result.stderr}');
+    }
+  } else {
+    Link(linkPath).createSync(targetPath);
+  }
+  addTearDown(() {
+    if (FileSystemEntity.typeSync(linkPath, followLinks: false) ==
+        FileSystemEntityType.link) {
+      Link(linkPath).deleteSync();
+    }
+  });
+}
+
 File _fakeAzaharExe(Directory parent) {
   final dir = Directory(p.join(parent.path, 'emu-bin'))..createSync();
   return File(p.join(dir.path, Platform.isWindows ? 'azahar.exe' : 'azahar'))
@@ -80,6 +103,11 @@ void main(List<String> args) async {
   }
   final failFixture = Platform.environment['FAKE_CLI_FAIL'];
   if (isBuildOnly) {
+    if (Platform.environment['FAKE_CLI_FAIL_PREBUILD'] == fixture) {
+      stderr.writeln('forced prebuild failure for $fixture');
+      log('end');
+      exit(1);
+    }
     log('end');
     return;
   }
@@ -92,7 +120,8 @@ void main(List<String> args) async {
     ..createSync(recursive: true);
   const binSha = '51a1f05af85e342e3c849b47d387086476282d5f50dc240c19216d6edfb1eb5a';
   File('${dir.path}/dartbrew-$fixture-$mode.3dsx').writeAsStringSync('bin');
-  final runId = fixture.hashCode.abs().toRadixString(16).padLeft(32, '0');
+  final runId = Platform.environment['FAKE_CLI_RUN_ID'] ??
+      fixture.hashCode.abs().toRadixString(16).padLeft(32, '0');
   final isAzahar = args.contains('azahar');
   final identity = {
     'schema': 2,
@@ -142,7 +171,11 @@ void main(List<String> args) async {
   return cliPath;
 }
 
-typedef _CoordClient = ({Map<String, Object?> ready, Socket socket});
+typedef _CoordClient = ({
+  Map<String, Object?> ready,
+  Socket socket,
+  Future<void> disconnected,
+});
 
 final class _CliCoordinator {
   final ServerSocket _server;
@@ -180,7 +213,15 @@ final class _CliCoordinator {
         decoded['fixture']! as String,
         decoded['build_only']! as bool,
       );
-      final client = (ready: decoded, socket: socket);
+      final disconnected = iterator.moveNext().then<void>(
+        (_) {},
+        onError: (Object _) {},
+      );
+      final client = (
+        ready: decoded,
+        socket: socket,
+        disconnected: disconnected,
+      );
       _arrived[key] = client;
       final waiter = _waiters.remove(key);
       if (waiter != null && !waiter.isCompleted) {
@@ -317,11 +358,25 @@ void main() {
         throwsFormatException,
       );
 
-      // Symlink inside programsRoot rejected (when OS permits links).
+      // Symlink inside programsRoot rejected (when OS permits file symlinks).
       final outside = File(p.join(root.path, 'outside.dart'))
         ..writeAsStringSync('// outside\n');
+      final linkedDartPath = p.join(programs.path, 'linked.dart');
+      var dartLinkCreated = false;
       try {
-        Link(p.join(programs.path, 'linked.dart')).createSync(outside.path);
+        Link(linkedDartPath).createSync(outside.path);
+        dartLinkCreated = true;
+      } on FileSystemException catch (error) {
+        if (!Platform.isWindows || error.osError?.errorCode != 1314) rethrow;
+        // File symlinks may require elevation on Windows.
+      }
+      if (dartLinkCreated) {
+        addTearDown(() {
+          if (FileSystemEntity.typeSync(linkedDartPath, followLinks: false) ==
+              FileSystemEntityType.link) {
+            Link(linkedDartPath).deleteSync();
+          }
+        });
         File(
           p.join(programs.path, 'sym_entry.dart'),
         ).writeAsStringSync("import 'linked.dart';\nvoid main() {}\n");
@@ -333,8 +388,6 @@ void main() {
           ),
           throwsFormatException,
         );
-      } on FileSystemException {
-        // Symlinks may require elevation on Windows.
       }
     },
   );
@@ -475,10 +528,23 @@ void main() {
       symDir.path,
       Platform.isWindows ? 'azahar.exe' : 'azahar',
     );
+    var exeLinkCreated = false;
     try {
       Link(
         symExePath,
       ).createSync(Platform.isWindows ? winExe.path : linuxExe.path);
+      exeLinkCreated = true;
+    } on FileSystemException catch (error) {
+      if (!Platform.isWindows || error.osError?.errorCode != 1314) rethrow;
+      // File symlinks may require elevation on Windows.
+    }
+    if (exeLinkCreated) {
+      addTearDown(() {
+        if (FileSystemEntity.typeSync(symExePath, followLinks: false) ==
+            FileSystemEntityType.link) {
+          Link(symExePath).deleteSync();
+        }
+      });
       expect(
         () => prepareAzaharWorkerEnv(
           output: out,
@@ -490,8 +556,6 @@ void main() {
         ),
         throwsFormatException,
       );
-    } on FileSystemException {
-      // Symlinks may require elevation on Windows.
     }
 
     // Portable user/ next to executable rejected on both Linux and Windows.
@@ -773,6 +837,432 @@ void main() {
         events.any((e) => e['fixture'] == 'async' && e['build_only'] == false),
         isFalse,
       );
+    },
+  );
+
+  test(
+    'prebuildSpecFor skips unsupported fixtures and uses test verb for snake '
+    'and dartbrew_test',
+    () {
+      for (final skipped in const [
+        'created_project_test',
+        'kernel_uri',
+        'ffigen_libctru',
+        'package_entry',
+      ]) {
+        expect(
+          prebuildSpecFor(
+            name: skipped,
+            work: 'work',
+            programs: 'programs',
+            standalone: false,
+            azahar: false,
+          ),
+          isNull,
+          reason: skipped,
+        );
+      }
+      final snake = prebuildSpecFor(
+        name: 'snake',
+        work: 'work',
+        programs: 'programs',
+        standalone: false,
+        azahar: false,
+      )!;
+      expect(snake.verb, 'test');
+      expect(snake.trailingArgs, ['test/paired_io.dart']);
+
+      final dbTest = prebuildSpecFor(
+        name: 'dartbrew_test',
+        work: 'work',
+        programs: 'programs',
+        standalone: false,
+        azahar: false,
+      )!;
+      expect(dbTest.verb, 'test');
+      expect(dbTest.trailingArgs, isEmpty);
+
+      final standalone = prebuildSpecFor(
+        name: 'hello',
+        work: 'work',
+        programs: 'programs',
+        standalone: true,
+        azahar: false,
+      )!;
+      expect(standalone.verb, 'run');
+      expect(standalone.trailingArgs, ['hello.dart']);
+    },
+  );
+
+  test('console qualification pipelining completes happy path and survives a '
+      'failing prebuild', () async {
+    final temp = _tempDir('qual-pipe-ok-');
+    final sdkDir = Directory(p.join(temp.path, 'sdk'))..createSync();
+    await _compileFakeCli(sdkDir);
+    File(p.join(sdkDir.path, 'sdk.json')).writeAsStringSync('{}');
+    final logDir = Directory(p.join(temp.path, 'events'))..createSync();
+    final outDir = p.join(temp.path, 'out');
+    final coordinator = await _CliCoordinator.start();
+
+    final procFuture = Process.run(
+      Platform.resolvedExecutable,
+      [
+        'bin/qualify_fixtures.dart',
+        '--sdk',
+        sdkDir.path,
+        '--output',
+        outDir,
+        '-d',
+        '127.0.0.1',
+        '--mode',
+        'jit',
+        '--only',
+        'hello',
+        '--only',
+        'async',
+      ],
+      environment: {
+        'FAKE_CLI_LOG_DIR': logDir.path,
+        'FAKE_MANIFEST': _emptyObjSha,
+        'FAKE_CLI_FAIL_PREBUILD': 'async',
+        'FAKE_CLI_COORD_PORT': '${coordinator.port}',
+      },
+    );
+    coordinator.failIfExited(procFuture);
+    final [hello, asyncPrebuild] = await Future.wait([
+      coordinator.waitFor('hello', buildOnly: false),
+      coordinator.waitFor('async', buildOnly: true),
+    ]);
+    await coordinator.release(asyncPrebuild);
+    await coordinator.release(hello);
+    final asyncRun = await coordinator.waitFor('async', buildOnly: false);
+    await coordinator.release(asyncRun);
+
+    final res = await procFuture;
+    expect(res.exitCode, 0, reason: '${res.stdout}\n${res.stderr}');
+    final fixturesJson =
+        jsonDecode(File(p.join(outDir, 'fixtures.json')).readAsStringSync())
+            as Map<String, Object?>;
+    final rows = fixturesJson['fixtures']! as Map<String, Object?>;
+    expect((rows['hello']! as Map<String, Object?>)['result'], 'pass');
+    expect((rows['async']! as Map<String, Object?>)['result'], 'pass');
+  });
+
+  test('stageStandaloneFixture rejects non-file/query/fragment/encoded escapes '
+      'and stages URI part-of and cyclic imports', () {
+    final root = _tempDir('qual-stage-edge-');
+    final programs = Directory(p.join(root.path, 'programs'))..createSync();
+    final standalone = Directory(p.join(root.path, 'standalone'));
+
+    for (final (name, directive) in [
+      ('bad_file_uri', "import 'file:///etc/passwd';"),
+      ('bad_query', "import 'sub.dart?x=1';"),
+      ('bad_fragment', "import 'sub.dart#frag';"),
+      ('bad_encoded', "import '%2e%2e/outside.dart';"),
+    ]) {
+      File(
+        p.join(programs.path, '$name.dart'),
+      ).writeAsStringSync('$directive\nvoid main() {}\n');
+      expect(
+        () => stageStandaloneFixture(
+          programsRoot: programs.path,
+          standaloneRoot: standalone.path,
+          name: name,
+        ),
+        throwsFormatException,
+        reason: name,
+      );
+    }
+
+    File(p.join(programs.path, 'cycle.dart')).writeAsStringSync(
+      "import 'cycle/a.dart';\npart 'cycle/p.dart';\nvoid main() {}\n",
+    );
+    File(p.join(programs.path, 'cycle', 'a.dart'))
+      ..createSync(recursive: true)
+      ..writeAsStringSync("import 'b.dart';\n");
+    File(p.join(programs.path, 'cycle', 'b.dart'))
+      ..createSync(recursive: true)
+      ..writeAsStringSync("import 'a.dart';\nimport '../cycle.dart';\n");
+    File(p.join(programs.path, 'cycle', 'p.dart'))
+      ..createSync(recursive: true)
+      ..writeAsStringSync("part of '../cycle.dart';\n");
+
+    final staged = stageStandaloneFixture(
+      programsRoot: programs.path,
+      standaloneRoot: standalone.path,
+      name: 'cycle',
+    );
+    for (final rel in [
+      'cycle.dart',
+      'cycle/a.dart',
+      'cycle/b.dart',
+      'cycle/p.dart',
+    ]) {
+      expect(
+        File(p.join(staged.path, p.fromUri(rel))).existsSync(),
+        isTrue,
+        reason: rel,
+      );
+    }
+  });
+
+  test(
+    'writeFileAtomic refuses junctioned/symlinked parent and directory targets',
+    () {
+      final root = _tempDir('qual-atomic-');
+      final realDir = Directory(p.join(root.path, 'real'))..createSync();
+      final targetFile = p.join(realDir.path, 'data.json');
+      writeFileAtomic(targetFile, '{"ok":true}');
+      expect(File(targetFile).readAsStringSync(), '{"ok":true}');
+
+      final linkDirPath = p.join(root.path, 'linked_parent');
+      _createDirectoryLink(linkDirPath, realDir.path);
+      expect(
+        () => writeFileAtomic(p.join(linkDirPath, 'data.json'), 'nope'),
+        throwsA(isA<FileSystemException>()),
+      );
+
+      final subDir = Directory(p.join(realDir.path, 'subdir'))..createSync();
+      expect(
+        () => writeFileAtomic(subDir.path, 'nope'),
+        throwsA(isA<FileSystemException>()),
+      );
+    },
+  );
+
+  test('writeFileAtomic refuses symbolic link file targets', () {
+    final root = _tempDir('qual-atomic-filelink-');
+    final realFile = File(p.join(root.path, 'real.txt'))
+      ..writeAsStringSync('keep');
+    final linkPath = p.join(root.path, 'link.txt');
+    try {
+      Link(linkPath).createSync(realFile.path);
+    } on FileSystemException catch (error) {
+      if (!Platform.isWindows || error.osError?.errorCode != 1314) rethrow;
+      markTestSkipped('Host does not permit creating symbolic links.');
+      return;
+    }
+    addTearDown(() {
+      if (FileSystemEntity.typeSync(linkPath, followLinks: false) ==
+          FileSystemEntityType.link) {
+        Link(linkPath).deleteSync();
+      }
+    });
+    expect(
+      () => writeFileAtomic(linkPath, 'overwrite'),
+      throwsA(isA<FileSystemException>()),
+    );
+    expect(realFile.readAsStringSync(), 'keep');
+  });
+
+  test(
+    'prepareAzaharWorkerEnv checks Linux XDG_DATA_HOME/HOME custom storage and '
+    'discovers Azahar via DARTBREW_AZAHAR and PATH',
+    () {
+      final out = _tempDir('qual-env-linux-');
+      final binDir = Directory(p.join(out.path, 'bin'))..createSync();
+      final linuxExe = File(p.join(binDir.path, 'azahar'))
+        ..writeAsStringSync('stub');
+
+      final viaEnv = prepareAzaharWorkerEnv(
+        output: out,
+        workerIndex: 0,
+        jobs: 2,
+        azaharOption: null,
+        hostEnvironment: {'HOME': out.path, 'DARTBREW_AZAHAR': linuxExe.path},
+        operatingSystem: 'linux',
+      );
+      expect(viaEnv['XDG_DATA_HOME'], isNotNull);
+
+      final viaPath = prepareAzaharWorkerEnv(
+        output: out,
+        workerIndex: 1,
+        jobs: 2,
+        azaharOption: null,
+        hostEnvironment: {'HOME': out.path, 'PATH': binDir.path},
+        operatingSystem: 'linux',
+      );
+      expect(viaPath['XDG_DATA_HOME'], isNotNull);
+
+      final xdgRoot = Directory(p.join(out.path, 'xdg-data'));
+      final xdgConfig = Directory(p.join(xdgRoot.path, 'azahar-emu', 'config'))
+        ..createSync(recursive: true);
+      File(
+        p.join(xdgConfig.path, 'qt-config.ini'),
+      ).writeAsStringSync('[Data%20Storage]\nuse_custom_storage=true\n');
+      expect(
+        () => prepareAzaharWorkerEnv(
+          output: out,
+          workerIndex: 2,
+          jobs: 2,
+          azaharOption: linuxExe.path,
+          hostEnvironment: {'XDG_DATA_HOME': xdgRoot.path},
+          operatingSystem: 'linux',
+        ),
+        throwsFormatException,
+      );
+
+      final homeRoot = Directory(p.join(out.path, 'fake-home'));
+      final homeConfig = Directory(
+        p.join(homeRoot.path, '.local', 'share', 'azahar-emu', 'config'),
+      )..createSync(recursive: true);
+      File(
+        p.join(homeConfig.path, 'emu.ini'),
+      ).writeAsStringSync('[Data Storage]\nuse_custom_storage=true\n');
+      expect(
+        () => prepareAzaharWorkerEnv(
+          output: out,
+          workerIndex: 3,
+          jobs: 2,
+          azaharOption: linuxExe.path,
+          hostEnvironment: {'HOME': homeRoot.path},
+          operatingSystem: 'linux',
+        ),
+        throwsFormatException,
+      );
+    },
+  );
+
+  test('qualify_fixtures rejects duplicate run_id and refuses output inside '
+      'fixture sources', () async {
+    final temp = _tempDir('qual-guards-');
+    final sdkDir = Directory(p.join(temp.path, 'sdk'))..createSync();
+    await _compileFakeCli(sdkDir);
+    File(p.join(sdkDir.path, 'sdk.json')).writeAsStringSync('{}');
+    final logDir = Directory(p.join(temp.path, 'events'))..createSync();
+
+    // Output inside fixture sources refused before creating directory.
+    final repoRoot = p.normalize(p.join(Directory.current.path, '..', '..'));
+    final insideSources = p.join(
+      repoRoot,
+      'test',
+      'programs',
+      '__qualify_refused_output__',
+    );
+    final insideRes = await Process.run(Platform.resolvedExecutable, [
+      'bin/qualify_fixtures.dart',
+      '--sdk',
+      sdkDir.path,
+      '--output',
+      insideSources,
+      '-d',
+      '127.0.0.1',
+      '--mode',
+      'jit',
+      '--only',
+      'hello',
+    ]);
+    expect(insideRes.exitCode, 64);
+    expect(insideRes.stderr, contains('Output inside fixture sources'));
+    expect(Directory(insideSources).existsSync(), isFalse);
+
+    // Duplicate run_id across fixtures fails the run.
+    final dupOut = p.join(temp.path, 'dup-out');
+    final dupRes = await Process.run(
+      Platform.resolvedExecutable,
+      [
+        'bin/qualify_fixtures.dart',
+        '--sdk',
+        sdkDir.path,
+        '--output',
+        dupOut,
+        '-d',
+        '127.0.0.1',
+        '--mode',
+        'jit',
+        '--only',
+        'hello',
+        '--only',
+        'async',
+      ],
+      environment: {
+        'FAKE_CLI_LOG_DIR': logDir.path,
+        'FAKE_MANIFEST': _emptyObjSha,
+        'FAKE_CLI_RUN_ID': 'a' * 32,
+      },
+    );
+    expect(dupRes.exitCode, 1);
+    expect(dupRes.stderr, contains('Reused run ID'));
+  });
+
+  test(
+    'qualify_fixtures tears down peer.py when network_stack fails',
+    () async {
+      final temp = _tempDir('qual-peer-');
+      final sdkDir = Directory(p.join(temp.path, 'sdk'))..createSync();
+      final logDir = Directory(p.join(temp.path, 'logs'))..createSync();
+      await _compileFakeCli(sdkDir);
+      File(p.join(sdkDir.path, 'sdk.json')).writeAsStringSync('{}');
+
+      final pythonProbe = Process.runSync(
+        Platform.isWindows ? 'py' : 'python3',
+        [if (Platform.isWindows) '-3', '--version'],
+      );
+      if (pythonProbe.exitCode != 0) {
+        markTestSkipped('Python 3 launcher unavailable on this host.');
+        return;
+      }
+
+      ServerSocket peerListener;
+      try {
+        peerListener = await ServerSocket.bind(
+          InternetAddress.loopbackIPv4,
+          17527,
+        );
+      } on SocketException {
+        markTestSkipped('Loopback port 17527 is already in use on this host.');
+        return;
+      }
+      addTearDown(peerListener.close);
+
+      final peerConnected = Completer<Socket?>();
+      final peerSub = peerListener.listen((socket) {
+        if (!peerConnected.isCompleted) {
+          peerConnected.complete(socket);
+        } else {
+          socket.destroy();
+        }
+      });
+      addTearDown(peerSub.cancel);
+
+      final coordinator = await _CliCoordinator.start();
+      final peerOut = p.join(temp.path, 'peer-out');
+      final procFuture = Process.run(
+        Platform.resolvedExecutable,
+        [
+          'bin/qualify_fixtures.dart',
+          '--sdk',
+          sdkDir.path,
+          '--output',
+          peerOut,
+          '-d',
+          '127.0.0.1',
+          '--mode',
+          'jit',
+          '--only',
+          'network_stack',
+        ],
+        environment: {
+          'FAKE_CLI_LOG_DIR': logDir.path,
+          'FAKE_MANIFEST': _emptyObjSha,
+          'FAKE_CLI_FAIL': 'network_stack',
+          'FAKE_CLI_COORD_PORT': '${coordinator.port}',
+        },
+      );
+      coordinator.failIfExited(procFuture);
+      final net = await coordinator.waitFor('network_stack', buildOnly: false);
+      final peerSocket = await Future.any<Socket?>([
+        peerConnected.future,
+        procFuture.then((_) => null),
+      ]).timeout(const Duration(seconds: 10));
+      if (peerSocket != null) {
+        addTearDown(peerSocket.destroy);
+      }
+      await coordinator.release(net);
+      final peerRes = await procFuture;
+      expect(peerRes.exitCode, 1);
+      expect(peerSocket, isNotNull);
+      await peerSocket!.drain<void>().catchError((Object _) {});
     },
   );
 }

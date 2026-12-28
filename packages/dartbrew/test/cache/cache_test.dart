@@ -611,4 +611,265 @@ void main() {
       timeout: const Timeout(Duration(minutes: 2)),
     );
   }
+
+  group('NativeCache.forUser, cancellation, key and path validation', () {
+    test('NativeCache.forUser rejects missing/relative env vars and handles '
+        'Linux XDG_CACHE_HOME fallback', () {
+      if (Platform.isWindows) {
+        for (final env in [
+          const <String, String>{},
+          const {'LOCALAPPDATA': 'relative/path'},
+        ]) {
+          expect(
+            () => NativeCache.forUser(environment: env),
+            throwsA(isA<FileSystemException>()),
+            reason: 'env=$env',
+          );
+        }
+      } else if (Platform.isMacOS) {
+        for (final env in [
+          const <String, String>{},
+          const {'HOME': 'relative/home'},
+        ]) {
+          expect(
+            () => NativeCache.forUser(environment: env),
+            throwsA(isA<FileSystemException>()),
+            reason: 'env=$env',
+          );
+        }
+      } else {
+        for (final env in [
+          const <String, String>{},
+          const {'HOME': 'relative/home'},
+          const {'XDG_CACHE_HOME': 'relative/xdg'},
+        ]) {
+          expect(
+            () => NativeCache.forUser(environment: env),
+            throwsA(isA<FileSystemException>()),
+            reason: 'env=$env',
+          );
+        }
+        final home = testFolder('dartbrew-home-');
+        final resolved = NativeCache.forUser(
+          environment: {'HOME': home.path, 'XDG_CACHE_HOME': 'relative/xdg'},
+        );
+        expect(
+          resolved.root.path,
+          p.join(home.path, '.cache', 'dartbrew', 'native'),
+        );
+      }
+    });
+
+    test(
+      'NativeCache.forUser cold-creates dartbrew/native/.locks and refuses '
+      'link at dartbrew/native while allowing link at user cache base',
+      () async {
+        void createDirLink(String linkPath, String targetPath) {
+          if (Platform.isWindows) {
+            final res = Process.runSync('cmd', [
+              '/c',
+              'mklink',
+              '/J',
+              linkPath.replaceAll('/', Platform.pathSeparator),
+              targetPath.replaceAll('/', Platform.pathSeparator),
+            ]);
+            expect(res.exitCode, 0, reason: '${res.stdout}\n${res.stderr}');
+          } else {
+            Link(linkPath).createSync(targetPath);
+          }
+          addTearDown(() {
+            if (FileSystemEntity.typeSync(linkPath, followLinks: false) ==
+                FileSystemEntityType.link) {
+              Link(linkPath).deleteSync();
+            }
+          });
+        }
+
+        // 1. Multi-segment cold creation beneath a non-existent base dir.
+        final coldBase = Directory(p.join(root.path, 'cold-base'));
+        final coldEntry =
+            await NativeCache.forUser(
+              environment: userCacheEnv(coldBase),
+            ).getOrBuild('cold1', (work) async {
+              File(p.join(work.path, 'out.a')).writeAsStringSync('cold');
+            });
+        expect(
+          File(p.join(coldEntry.path, 'out.a')).readAsStringSync(),
+          'cold',
+        );
+        expect(
+          Directory(
+            p.join(userCacheLocation(coldBase), 'dartbrew', 'native', '.locks'),
+          ).existsSync(),
+          isTrue,
+        );
+
+        // 2. Link at user cache base itself is allowed (checkAnchorNotLink: false).
+        final realBaseTarget = Directory(p.join(root.path, 'real-base'))
+          ..createSync();
+        final linkedBase = p.join(root.path, 'linked-base');
+        createDirLink(linkedBase, realBaseTarget.path);
+        final linkedEntry =
+            await NativeCache.forUser(
+              environment: userCacheEnv(Directory(linkedBase)),
+            ).getOrBuild('base1', (work) async {
+              File(p.join(work.path, 'out.a')).writeAsStringSync('via-base');
+            });
+        expect(
+          File(p.join(linkedEntry.path, 'out.a')).readAsStringSync(),
+          'via-base',
+        );
+
+        // 3. Link at dartbrew/native itself is refused.
+        final badNativeBase = Directory(p.join(root.path, 'bad-native-base'))
+          ..createSync();
+        final badNativeTarget = Directory(p.join(root.path, 'bad-native-tgt'))
+          ..createSync();
+        final dartbrewDir = Directory(
+          p.join(userCacheLocation(badNativeBase), 'dartbrew'),
+        )..createSync(recursive: true);
+        createDirLink(p.join(dartbrewDir.path, 'native'), badNativeTarget.path);
+        await expectLater(
+          NativeCache.forUser(
+            environment: userCacheEnv(badNativeBase),
+          ).getOrBuild('nope', (_) async => fail('should not build')),
+          throwsA(isA<FileSystemException>()),
+        );
+        expect(badNativeTarget.listSync(), isEmpty);
+      },
+    );
+
+    test(
+      'pre-publication cancellation removes staging without publishing entry',
+      () async {
+        var built = false;
+        await expectLater(
+          cache.getOrBuild(
+            'cancelme',
+            (work) async {
+              File(p.join(work.path, 'artifact')).writeAsStringSync('done');
+              built = true;
+            },
+            checkCancelled: () {
+              if (built) throw StateError('cancelled before publish');
+            },
+          ),
+          throwsStateError,
+        );
+        expect(built, isTrue);
+        expect(Directory(p.join(root.path, 'cancelme')).existsSync(), isFalse);
+        expect(root.listSync().map((f) => p.basename(f.path)), ['.locks']);
+      },
+    );
+
+    test('refuses symlink or junction at <root>/<key>', () async {
+      final target = Directory(p.join(root.path, 'entry-target'))..createSync();
+      final entryPath = p.join(root.path, 'linkedkey');
+      if (Platform.isWindows) {
+        final res = Process.runSync('cmd', [
+          '/c',
+          'mklink',
+          '/J',
+          entryPath.replaceAll('/', Platform.pathSeparator),
+          target.path.replaceAll('/', Platform.pathSeparator),
+        ]);
+        expect(res.exitCode, 0, reason: '${res.stdout}\n${res.stderr}');
+      } else {
+        Link(entryPath).createSync(target.path);
+      }
+      addTearDown(() {
+        if (FileSystemEntity.typeSync(entryPath, followLinks: false) ==
+            FileSystemEntityType.link) {
+          Link(entryPath).deleteSync();
+        }
+      });
+      await expectLater(
+        cache.getOrBuild('linkedkey', (_) async => fail('should not build')),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(target.listSync(), isEmpty);
+    });
+
+    test('rejects invalid cache keys and lock path segments', () async {
+      for (final badKey in ['', 'A', 'a-b', '../a', 'a_b', 'a/b']) {
+        await expectLater(
+          cache.getOrBuild(badKey, (_) async => fail('should not build')),
+          throwsA(isA<ArgumentError>()),
+          reason: 'key="$badKey"',
+        );
+      }
+
+      for (final badSegment in [
+        '',
+        '.',
+        '..',
+        'a/b',
+        r'a\b',
+        'a:b',
+        'a\u0000b',
+      ]) {
+        await expectLater(
+          withCacheLock(
+            root,
+            [badSegment],
+            null,
+            null,
+            () async => fail('should not run'),
+          ),
+          throwsA(isA<FileSystemException>()),
+          reason: 'segment="$badSegment"',
+        );
+      }
+
+      await expectLater(
+        withCacheLock(
+          root,
+          const [],
+          null,
+          null,
+          () async => fail('should not run'),
+        ),
+        throwsA(isA<ArgumentError>()),
+      );
+    });
+
+    if (Platform.isWindows) {
+      test('normalizes valid Windows extended paths and rejects invalid '
+          'extended/UNC/empty anchors', () async {
+        final extended = r'\\?\' + p.windows.normalize(root.path);
+        var ran = false;
+        await withCacheLock(
+          Directory(extended),
+          const ['extlock'],
+          null,
+          null,
+          () async => ran = true,
+        );
+        expect(ran, isTrue);
+
+        for (final badAnchor in [
+          '',
+          'bad\u0000anchor',
+          r'\\?\Volume{00000000-0000-0000-0000-000000000000}\',
+          r'\\?\UNC\',
+          r'\\?\UNC\server',
+          r'\\?\UNC\.\share',
+          r'\\?\UNC\server\..',
+          r'\\server',
+        ]) {
+          await expectLater(
+            withCacheLock(
+              Directory(badAnchor),
+              const ['k'],
+              null,
+              null,
+              () async => fail('should not run'),
+            ),
+            throwsA(isA<FileSystemException>()),
+            reason: 'anchor="$badAnchor"',
+          );
+        }
+      });
+    }
+  });
 }

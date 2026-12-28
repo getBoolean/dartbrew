@@ -129,6 +129,36 @@ final class _RomfsReader {
     }
     return (dirs: dirs, files: files);
   }
+
+  int countFileHashChainSteps() {
+    final buckets = fileHashSize ~/ 4;
+    var chained = 0;
+    for (var i = 0; i < buckets; i++) {
+      var cursor = _u32(fileHashOffset + i * 4);
+      if (cursor == 0xffffffff) continue;
+      cursor = _u32(fileMetaOffset + cursor + 0x18);
+      while (cursor != 0xffffffff) {
+        chained++;
+        cursor = _u32(fileMetaOffset + cursor + 0x18);
+      }
+    }
+    return chained;
+  }
+
+  int countDirHashChainSteps() {
+    final buckets = dirHashSize ~/ 4;
+    var chained = 0;
+    for (var i = 0; i < buckets; i++) {
+      var cursor = _u32(dirHashOffset + i * 4);
+      if (cursor == 0xffffffff) continue;
+      cursor = _u32(dirMetaOffset + cursor + 0x10);
+      while (cursor != 0xffffffff) {
+        chained++;
+        cursor = _u32(dirMetaOffset + cursor + 0x10);
+      }
+    }
+    return chained;
+  }
 }
 
 Directory _tempProject({String? pubspec}) {
@@ -551,6 +581,43 @@ void main() {
       final actual = encodeRomfs(resolveProjectAssets(project.path)!);
       expect(actual, orderedEquals(expected));
     }, skip: !Platform.isWindows || _findMkromfs3ds() == null);
+
+    test('uses coprime hash table sizing and chains hash collisions cleanly '
+        'for >= 19 directories and files', () {
+      final directories = <String>[for (var d = 0; d < 20; d++) 'dir_$d']
+        ..sort();
+      final files = <String, Uint8List>{
+        for (var i = 0; i < 25; i++)
+          'dir_${i % 20}/file_$i.bin': Uint8List.fromList([i, i ^ 0xaa]),
+      };
+      // Add extra files so collision chaining is guaranteed across buckets.
+      for (var i = 25; i < 45; i++) {
+        files['dir_${i % 20}/extra_$i.dat'] = Uint8List.fromList([i]);
+      }
+      final sortedFiles = {
+        for (final key in files.keys.toList()..sort()) key: files[key]!,
+      };
+      final image = encodeRomfs(
+        RomfsAssetTree(directories: directories, files: sortedFiles),
+      );
+      final reader = _RomfsReader(image);
+
+      // 21 dirs (20 + root): coprime >= 21 is 23.
+      expect(reader.dirHashSize ~/ 4, 23);
+      // 45 files: coprime >= 45 is 47.
+      expect(reader.fileHashSize ~/ 4, 47);
+      expect(
+        reader.countFileHashChainSteps() + reader.countDirHashChainSteps(),
+        greaterThan(0),
+      );
+
+      for (final dir in directories) {
+        expect(reader.findDir(dir), isNotNull, reason: 'missing dir $dir');
+      }
+      for (final MapEntry(:key, :value) in sortedFiles.entries) {
+        expect(reader.readFile(key), orderedEquals(value), reason: key);
+      }
+    });
 
     test('rejects cumulative asset size exceeding maxTotalBytes', () {
       final project = _tempProject(

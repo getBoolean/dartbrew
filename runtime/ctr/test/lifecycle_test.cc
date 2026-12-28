@@ -1,6 +1,7 @@
 #include "lifecycle.h"
 #include <cassert>
-#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <optional>
 #include <thread>
 
@@ -90,11 +91,46 @@ int main() {
 
   // A child isolate thread calling Exit(code) while the main isolate is parked
   // waiting for messages must wake Runner::Run without deadlock.
+  struct BlockingVM final : ctr::Application {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool ready = false;
+    bool bootstrapped = false;
+    bool signal_in_message = false;
+    int messages = 0;
+    int shutdowns = 0;
+    bool Bootstrap() override {
+      bootstrapped = true;
+      return true;
+    }
+    bool HasLivePorts() override {
+      if (!signal_in_message && bootstrapped) {
+        std::lock_guard<std::mutex> lock(mutex);
+        ready = true;
+        cv.notify_all();
+      }
+      return true;
+    }
+    bool HandleMessage() override {
+      ++messages;
+      if (signal_in_message) {
+        std::lock_guard<std::mutex> lock(mutex);
+        ready = true;
+        cv.notify_all();
+      }
+      return true;
+    }
+    void ShutdownIsolate() override { ++shutdowns; }
+    void WaitReady() {
+      std::unique_lock<std::mutex> lock(mutex);
+      cv.wait(lock, [this] { return ready; });
+    }
+  };
   {
     ctr::Runner cross_thread;
-    VM idle;
+    BlockingVM idle;
     std::thread child([&]() {
-      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      idle.WaitReady();
       cross_thread.Exit(7);
     });
     assert(Is(cross_thread.Run(idle, ExitCodeSetting), ctr::Outcome::fail, 7));
@@ -104,15 +140,30 @@ int main() {
   }
   {
     ctr::Runner cross_thread_zero;
-    VM idle;
+    BlockingVM idle;
     std::thread child([&]() {
-      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      idle.WaitReady();
       cross_thread_zero.Exit(0);
     });
     assert(Is(cross_thread_zero.Run(idle, ExitCodeSetting),
               ctr::Outcome::pass, 0));
     child.join();
     assert(cross_thread_zero.exited());
+    assert(idle.shutdowns == 1);
+  }
+  {
+    ctr::Runner after_message;
+    BlockingVM idle;
+    idle.signal_in_message = true;
+    after_message.Notify();
+    std::thread child([&]() {
+      idle.WaitReady();
+      after_message.Exit(5);
+    });
+    assert(Is(after_message.Run(idle, ExitCodeSetting), ctr::Outcome::fail, 5));
+    child.join();
+    assert(after_message.exited());
+    assert(idle.messages == 1);
     assert(idle.shutdowns == 1);
   }
 

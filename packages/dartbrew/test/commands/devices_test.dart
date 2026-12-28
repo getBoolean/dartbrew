@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:args/command_runner.dart';
 import 'package:dartbrew/src/commands/devices.dart';
+import 'package:dartbrew/src/device/transport.dart';
 import 'package:dartbrew/src/targets/ctr/azahar.dart';
 import 'package:dartbrew/src/targets/ctr/netloader.dart';
 import 'package:path/path.dart' as p;
@@ -155,11 +156,96 @@ void main() {
   });
 
   test('a non-numeric or non-finite --wait is a usage error', () async {
-    for (final bad in ['soon', 'NaN', 'Infinity', '-Infinity']) {
+    for (final bad in ['soon', 'NaN', 'Infinity', '-Infinity', '-1']) {
       await expectLater(
         runDevices(loopbackClient(port: 1), ['--wait', bad]),
         throwsA(isA<UsageException>()),
       );
     }
   });
+
+  test('stray positional arguments are a usage error', () async {
+    await expectLater(
+      runDevices(loopbackClient(port: 1), ['extra']),
+      throwsA(
+        isA<UsageException>().having(
+          (e) => e.message,
+          'message',
+          contains('devices takes no arguments.'),
+        ),
+      ),
+    );
+  });
+
+  test('plural heading when two devices are found', () async {
+    final replyPort = await freeUdpPort();
+    final console = await fakeConsole(replyPort);
+    addTearDown(console.close);
+    final dir = testFolder('dartbrew-devices-plural-');
+    final azahar = File(p.join(dir.path, 'azahar.exe'))..writeAsStringSync('');
+
+    final r = await runDevices(
+      loopbackClient(port: console.port, replyPort: replyPort),
+      ['--wait', '0.5'],
+      environment: {'DARTBREW_AZAHAR': azahar.path},
+    );
+
+    expect(r.code, 0);
+    expect(r.out, contains('Found 2 devices:'));
+    expect(r.out, contains('console  127.0.0.1'));
+    expect(r.out, contains('azahar   ${azahar.path}'));
+  });
+
+  test(
+    '--link empty result prints notFoundMessage and suppresses Azahar',
+    () async {
+      final dir = testFolder('dartbrew-devices-link-');
+      final azahar = File(p.join(dir.path, 'azahar.exe'))
+        ..writeAsStringSync('');
+      final out = StringBuffer();
+      final err = StringBuffer();
+      final runner = CommandRunner<int>('dartbrew', 'test')
+        ..addCommand(
+          devicesCommand(
+            transport: () => loopbackClient(port: 1),
+            linkTransport: () => _EmptyReturningTransport(),
+            azaharHost: AzaharHost(
+              environment: {'DARTBREW_AZAHAR': azahar.path},
+              operatingSystem: Platform.operatingSystem,
+              currentDirectory: dir.path,
+            ),
+            out: out,
+            err: err,
+          ),
+        );
+      final code = await runner.run(['devices', '--link', '--wait', '0.2']);
+      expect(code, 0);
+      expect(out.toString(), 'No paired link found after 200ms.\n');
+      expect(out.toString(), isNot(contains('azahar')));
+      expect(err.toString(), isEmpty);
+    },
+  );
+}
+
+final class _EmptyReturningTransport implements ReturningTransport {
+  @override
+  String discoveryPrompt(Duration wait) => 'Looking for link.';
+
+  @override
+  String notFoundMessage(Duration wait) =>
+      'No paired link found after ${wait.inMilliseconds}ms.';
+
+  @override
+  Stream<InternetAddress> discover(Duration wait) => const Stream.empty();
+
+  @override
+  Future<void> upload(
+    InternetAddress device,
+    File app, {
+    List<String> arguments = const [],
+    void Function(int sent, int total)? onProgress,
+  }) => throw StateError('no upload expected');
+
+  @override
+  Future<void> waitForReturn(InternetAddress device, String runId) async {}
 }

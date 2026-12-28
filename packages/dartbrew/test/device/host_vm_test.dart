@@ -38,6 +38,7 @@ Future<({Verdict verdict, int exitCode})> runProgram(
   bool stop = false,
   String? platform,
   String? vmFlag,
+  List<String> args = const [],
 }) async {
   final sdk = _environment['CTR_TEST_SDK']!;
   final directory = _environment['CTR_TEST_TMP'] != null
@@ -59,7 +60,7 @@ Future<({Verdict verdict, int exitCode})> runProgram(
   expect(compile.exitCode, 0, reason: '${compile.stdout}${compile.stderr}');
 
   final identity = RunIdentity(
-    schema: 1,
+    schema: args.isEmpty ? 1 : 2,
     runId: newRunId(),
     fixture: 'async',
     mode: BuildMode.jit,
@@ -67,6 +68,7 @@ Future<({Verdict verdict, int exitCode})> runProgram(
     artifactSha256: 'a' * 64,
     buildId: 'a' * 64,
     environment: RunEnvironment.host,
+    arguments: args,
   );
   final config = File(p.join(directory.path, 'run.cfg'))
     ..writeAsStringSync(identity.runConfig());
@@ -139,6 +141,87 @@ void main() {
         : false,
     timeout: const Timeout(Duration(minutes: 5)),
     () {
+      test(
+        'forwards UTF-8 application args through run config to main',
+        () async {
+          const expected = [
+            'hello world',
+            '',
+            '--ctr-run=x',
+            'caf\u00e9',
+            '\u{1F600}',
+          ];
+          final run = await runProgram(r'''
+import 'dart:convert';
+void main(List<String> args) {
+  print(jsonEncode(args));
+}
+''', args: expected);
+          expect(run.exitCode, 0, reason: run.verdict.output.join('\n'));
+          expect(run.verdict.outcome, Outcome.pass);
+          expect(jsonDecode(run.verdict.output.single), expected);
+        },
+      );
+
+      test(
+        'enforces the child isolate cap and releases slots on exit',
+        () async {
+          final run = await runProgram(r'''
+import 'dart:isolate';
+
+Future<void> _holdOpen(SendPort ready) async {
+  final stop = ReceivePort();
+  ready.send(stop.sendPort);
+  await stop.first;
+  stop.close();
+}
+
+Future<void> main() async {
+  final readyPorts = <ReceivePort>[];
+  final exitPorts = <ReceivePort>[];
+  final stopSenders = <SendPort>[];
+  try {
+    for (var i = 0; i < 32; i++) {
+      final ready = ReceivePort();
+      final exited = ReceivePort();
+      readyPorts.add(ready);
+      exitPorts.add(exited);
+      await Isolate.spawn(_holdOpen, ready.sendPort, onExit: exited.sendPort);
+      stopSenders.add(await ready.first as SendPort);
+    }
+    try {
+      final extra = ReceivePort();
+      try {
+        await Isolate.spawn(_holdOpen, extra.sendPort);
+      } finally {
+        extra.close();
+      }
+      throw StateError('expected child isolate cap rejection');
+    } on IsolateSpawnException {
+      print('cap-enforced');
+    }
+  } finally {
+    for (final sender in stopSenders) {
+      sender.send(null);
+    }
+    for (final exited in exitPorts) {
+      await exited.first;
+      exited.close();
+    }
+    for (final ready in readyPorts) {
+      ready.close();
+    }
+  }
+  final recycled = await Isolate.run(() => 'slot-reused');
+  print(recycled);
+}
+''');
+          expect(run.exitCode, 0, reason: run.verdict.output.join('\n'));
+          expect(run.verdict.outcome, Outcome.pass);
+          expect(run.verdict.output, ['cap-enforced', 'slot-reused']);
+        },
+      );
+
       test(
         'spawnUri accepts a local kernel and rejects invalid inputs',
         () async {

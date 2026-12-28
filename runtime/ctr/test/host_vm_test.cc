@@ -79,7 +79,7 @@ int main(int argc, char** argv) {
     });
   ctr::Completion completion;
   std::thread owner([&] {
-    ctr::Embedder application(program, runner, group);
+    ctr::Embedder application(program, runner, group, run.args);
     completion = runner.Run(application, [] { return 0; });
   });
   owner.join();

@@ -98,4 +98,68 @@ void main() {
       ),
     );
   });
+
+  test('non-object roots are rejected', () {
+    for (final bad in [null, <Object?>[], 'text', 42]) {
+      expect(
+        () => SdkManifest.fromJson(bad),
+        _formatError(contains('not a JSON object')),
+        reason: 'manifest=$bad',
+      );
+      expect(
+        () => SdkRuntime.fromJson(bad),
+        _formatError(contains('not a JSON object')),
+        reason: 'runtime=$bad',
+      );
+    }
+  });
+
+  test('SdkRuntime.fromJson rejects unsafe assetPath values on compile_plan '
+      'and native_src', () {
+    final baseRuntime = _installedShape()['runtime']! as Map<String, Object?>;
+    for (final field in ['compile_plan', 'native_src']) {
+      for (final badPath in [
+        '../outside',
+        'C:foo',
+        'a:b',
+        '.',
+        'dir/',
+        'bad\x00path',
+        'bad\x1fpath',
+        '/abs',
+        r'a\b',
+        'a//b',
+      ]) {
+        final runtimeJson = Map<String, Object?>.of(baseRuntime)
+          ..[field] = badPath;
+        expect(
+          () => SdkRuntime.fromJson(runtimeJson),
+          _formatError(contains('Invalid SDK asset path for $field')),
+          reason: '$field="$badPath"',
+        );
+      }
+    }
+  });
+
+  test('rejects non-string files values and invalid SHA-256 digests', () {
+    for (final badValue in [123, null, true, <String>[]]) {
+      final json = _installedShape();
+      json['files'] = {'a.txt': badValue};
+      expect(
+        () => SdkManifest.fromJson(json),
+        _formatError(contains('`files` must be an object of strings')),
+        reason: 'value=$badValue',
+      );
+    }
+
+    for (final badDigest in ['a' * 63, 'a' * 65, 'g' * 64, 'A' * 64, '']) {
+      final json = _installedShape();
+      json['files'] = {'a.txt': badDigest};
+      expect(
+        () => SdkManifest.fromJson(json),
+        _formatError(contains('Invalid SDK asset digest for a.txt')),
+        reason: 'digest="$badDigest"',
+      );
+    }
+  });
 }

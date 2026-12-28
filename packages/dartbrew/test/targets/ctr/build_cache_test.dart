@@ -154,6 +154,58 @@ void main() {
       expect(parseDepfile(File(p.join(dir.path, 'missing.d'))), isNull);
     });
 
+    test('handles escaped metacharacters, POSIX UNC paths, oversized files, '
+        'and excessive entry counts', () {
+      final dir = _tempDir('depfile-edge-');
+
+      final escaped = File(p.join(dir.path, 'escaped.d'))
+        ..writeAsStringSync(
+          '/tmp/out.o: /tmp/a\$\$b.c /tmp/c\\:d.c /tmp/e\\#f.c /tmp/g\\\th.c\n',
+        );
+      expect(parseDepfile(escaped), [
+        r'/tmp/a$b.c',
+        '/tmp/c:d.c',
+        '/tmp/e#f.c',
+        '/tmp/g\th.c',
+      ]);
+
+      final posixUnc = File(p.join(dir.path, 'posix-unc.d'))
+        ..writeAsStringSync('/tmp/out.dill: //server/share/evil.dart\n');
+      expect(parseDepfile(posixUnc), isNull);
+
+      final oversized = File(p.join(dir.path, 'oversized.d'));
+      final raf = oversized.openSync(mode: FileMode.write);
+      try {
+        raf.truncateSync(maxBuildCacheBytes + 1);
+      } finally {
+        raf.closeSync();
+      }
+      expect(parseDepfile(oversized), isNull);
+
+      final tooMany = File(p.join(dir.path, 'too-many.d'));
+      final entries = List.generate(
+        maxTrackedBuildInputs + 1,
+        (i) => '/tmp/f$i.dart',
+      ).join(' ');
+      tooMany.writeAsStringSync('/tmp/out.dill: $entries\n');
+      expect(parseDepfile(tooMany), isNull);
+    });
+
+    test('rejects symlinked depfile', () {
+      final dir = _tempDir('depfile-sym-');
+      final real = File(p.join(dir.path, 'real.d'))
+        ..writeAsStringSync('/tmp/out.dill: /tmp/a.dart\n');
+      final linkPath = p.join(dir.path, 'link.d');
+      try {
+        Link(linkPath).createSync(real.path);
+      } on FileSystemException catch (error) {
+        if (!Platform.isWindows || error.osError?.errorCode != 1314) rethrow;
+        markTestSkipped('Host does not permit creating symbolic links.');
+        return;
+      }
+      expect(parseDepfile(File(linkPath)), isNull);
+    });
+
     test('relativePathSegmentsWithin matches case-insensitively on Windows '
         'and macOS and rejects escapes', () {
       final root = Platform.isWindows ? r'C:\Users\dev\app' : '/Users/dev/app';

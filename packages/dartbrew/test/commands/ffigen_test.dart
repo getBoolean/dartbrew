@@ -296,6 +296,37 @@ void main() {
   );
 
   test(
+    'mergeFfigenConfig quotes embedded quotes, backslashes, spaces, and empty options',
+    () {
+      final merged = mergeFfigenConfig(
+        baseConfig: const {
+          'name': 'Native',
+          'compiler-opts': ['-DUSER=1'],
+        },
+        ctrCompilerOpts: const [
+          '-march=armv6k',
+          '-I/path with spaces',
+          '',
+          '-DFOO="bar"',
+          r'-Itrail\',
+          r'-Itrail dir\',
+          r'-DBAZ=\"quoted\"',
+        ],
+      );
+      expect(merged['compiler-opts'], [
+        '-march=armv6k',
+        '"-I/path with spaces"',
+        '""',
+        r'"-DFOO=\"bar\""',
+        r'-Itrail\',
+        r'"-Itrail dir\\"',
+        r'"-DBAZ=\\\"quoted\\\""',
+        '-DUSER=1',
+      ]);
+    },
+  );
+
+  test(
     'cleans up temporary config on non-zero exit and start throw, and writes merged config',
     () async {
       final sdk = ctrBuildSdk();

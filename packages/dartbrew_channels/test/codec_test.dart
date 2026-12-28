@@ -95,7 +95,88 @@ void main() {
     );
 
     test(
-      'rejects unknown tags, truncated buffers, trailing bytes, and deep nesting',
+      'round-trips typed-data sublist views with non-zero offsetInBytes',
+      () {
+        final i32Backing = Int32List.fromList([111, -1, 0, 123456, 999]);
+        final i64Backing = Int64List.fromList([
+          111,
+          -0x100000000,
+          0x100000000,
+          999,
+        ]);
+        final f32Backing = Float32List.fromList([1.0, 1.5, -2.25, 9.0]);
+        final f64Backing = Float64List.fromList([1.0, 0.5, -99.75, 9.0]);
+        final payload = <Object?, Object?>{
+          'i32': Int32List.sublistView(i32Backing, 1, 4),
+          'i64': Int64List.sublistView(i64Backing, 1, 3),
+          'f32': Float32List.sublistView(f32Backing, 1, 3),
+          'f64': Float64List.sublistView(f64Backing, 1, 3),
+        };
+        for (final value in payload.values) {
+          expect((value! as TypedData).offsetInBytes, greaterThan(0));
+        }
+        final decoded =
+            codec.decodeMessage(codec.encodeMessage(payload))!
+                as Map<Object?, Object?>;
+        expect(decoded['i32'], equals(Int32List.fromList([-1, 0, 123456])));
+        expect(
+          decoded['i64'],
+          equals(Int64List.fromList([-0x100000000, 0x100000000])),
+        );
+        expect(decoded['f32'], equals(Float32List.fromList([1.5, -2.25])));
+        expect(decoded['f64'], equals(Float64List.fromList([0.5, -99.75])));
+      },
+    );
+
+    test('encodes and decodes uint32 size prefix 255 for >= 65536 bytes', () {
+      const length = 65536;
+      final largeBytes = Uint8List.fromList(
+        List<int>.generate(length, (i) => i & 0xff),
+      );
+      final encodedBytes = codec.encodeMessage(largeBytes)!;
+      expect(encodedBytes[0], 8);
+      expect(encodedBytes[1], 255);
+      final lenView = ByteData.sublistView(encodedBytes, 2, 6);
+      expect(lenView.getUint32(0, Endian.host), length);
+      expect(encodedBytes.length, 6 + length);
+      expect(codec.decodeMessage(encodedBytes), equals(largeBytes));
+
+      final largeString = 'a' * length;
+      final encodedString = codec.encodeMessage(largeString)!;
+      expect(encodedString[0], 7);
+      expect(encodedString[1], 255);
+      expect(
+        ByteData.sublistView(encodedString, 2, 6).getUint32(0, Endian.host),
+        length,
+      );
+      expect(codec.decodeMessage(encodedString), largeString);
+    });
+
+    test(
+      'rejects circular graphs, deep nesting, and unsupported types on encode',
+      () {
+        final circular = <Object?>[];
+        circular.add(circular);
+        expect(() => codec.encodeMessage(circular), throwsFormatException);
+
+        Object? deepList = 0;
+        for (var i = 0; i < 130; i++) {
+          deepList = <Object?>[deepList];
+        }
+        expect(() => codec.encodeMessage(deepList), throwsFormatException);
+
+        expect(() => codec.encodeMessage(Object()), throwsArgumentError);
+        expect(() => codec.encodeMessage(<int>{1, 2}), throwsArgumentError);
+        expect(
+          () => codec.encodeMessage(Uri.parse('https://example.com')),
+          throwsArgumentError,
+        );
+      },
+    );
+
+    test(
+      'rejects unknown tags, truncated buffers, trailing bytes, deep nesting, '
+      'oversized counts, truncated alignment padding, and invalid UTF-8',
       () {
         expect(
           () => codec.decodeMessage(Uint8List.fromList([99])),
@@ -109,9 +190,59 @@ void main() {
           () => codec.decodeMessage(Uint8List.fromList([1, 0])),
           throwsFormatException,
         );
-        // Crafted list claiming 100000 elements in 4 bytes.
+        // Crafted list and map claiming huge counts in tiny buffers.
         expect(
           () => codec.decodeMessage(Uint8List.fromList([12, 254, 0xff, 0xff])),
+          throwsFormatException,
+        );
+        expect(
+          () => codec.decodeMessage(Uint8List.fromList([13, 254, 0xff, 0xff])),
+          throwsFormatException,
+        );
+        expect(
+          () => codec.decodeMessage(
+            Uint8List.fromList([13, 255, 0xff, 0xff, 0xff, 0x7f]),
+          ),
+          throwsFormatException,
+        );
+        // Oversized typed-list counts via uint32 prefix.
+        for (final tag in [8, 9, 10, 11, 14]) {
+          expect(
+            () => codec.decodeMessage(
+              Uint8List.fromList([tag, 255, 0xff, 0xff, 0x00, 0x10]),
+            ),
+            throwsFormatException,
+            reason: 'oversized typed-list tag $tag',
+          );
+        }
+        // Truncated alignment padding before scalar/typed payloads.
+        expect(
+          () => codec.decodeMessage(Uint8List.fromList([6, 0, 0, 0])),
+          throwsFormatException,
+        );
+        expect(
+          () => codec.decodeMessage(Uint8List.fromList([9, 1, 0])),
+          throwsFormatException,
+        );
+        expect(
+          () => codec.decodeMessage(Uint8List.fromList([10, 1, 0, 0])),
+          throwsFormatException,
+        );
+        expect(
+          () => codec.decodeMessage(Uint8List.fromList([14, 1, 0])),
+          throwsFormatException,
+        );
+        expect(
+          () => codec.decodeMessage(Uint8List.fromList([11, 1, 0, 0])),
+          throwsFormatException,
+        );
+        // Invalid UTF-8 sequences for string and large-int tags.
+        expect(
+          () => codec.decodeMessage(Uint8List.fromList([7, 2, 0xc0, 0xaf])),
+          throwsFormatException,
+        );
+        expect(
+          () => codec.decodeMessage(Uint8List.fromList([5, 2, 0xff, 0xfe])),
           throwsFormatException,
         );
         // Excessive nesting (> 128).
@@ -200,5 +331,55 @@ void main() {
         );
       },
     );
+
+    test('rejects malformed method calls and reply envelopes', () {
+      expect(() => methodCodec.decodeMethodCall(null), throwsFormatException);
+      expect(
+        () => methodCodec.decodeMethodCall(Uint8List.fromList([1, 0])),
+        throwsFormatException,
+      );
+      expect(
+        () => methodCodec.decodeMethodCall(
+          Uint8List.fromList([...codec.encodeMessage('ping')!, 0, 0]),
+        ),
+        throwsFormatException,
+      );
+
+      expect(
+        () => methodCodec.decodeEnvelope(Uint8List(0)),
+        throwsFormatException,
+      );
+      expect(
+        () => methodCodec.decodeEnvelope(Uint8List.fromList([2, 0])),
+        throwsFormatException,
+      );
+      expect(
+        () => methodCodec.decodeEnvelope(Uint8List.fromList([255, 0])),
+        throwsFormatException,
+      );
+      expect(
+        () => methodCodec.decodeEnvelope(Uint8List.fromList([0, 1, 0])),
+        throwsFormatException,
+      );
+      // Error envelope with non-string code.
+      expect(
+        () => methodCodec.decodeEnvelope(
+          Uint8List.fromList([1, ...codec.encodeMessage(42)!, 0, 0]),
+        ),
+        throwsFormatException,
+      );
+      // Error envelope with non-string message.
+      expect(
+        () => methodCodec.decodeEnvelope(
+          Uint8List.fromList([
+            1,
+            ...codec.encodeMessage('E_CODE')!,
+            ...codec.encodeMessage(99)!,
+            0,
+          ]),
+        ),
+        throwsFormatException,
+      );
+    });
   });
 }

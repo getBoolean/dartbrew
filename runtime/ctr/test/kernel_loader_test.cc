@@ -1,15 +1,31 @@
 #include "kernel_loader.h"
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
 namespace {
+
+struct TempDirGuard {
+  std::filesystem::path path;
+  explicit TempDirGuard(const char* tmpl) {
+    std::string buf(tmpl);
+    char* created = mkdtemp(buf.data());
+    assert(created != nullptr);
+    path = created;
+  }
+  ~TempDirGuard() {
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+  }
+};
 
 void WriteBytes(const std::string& path, const uint8_t* data, size_t size) {
   FILE* file = std::fopen(path.c_str(), "wb");
@@ -52,10 +68,8 @@ void TestDigestAndMagic() {
 }
 
 void TestLoadVerifiedExternalKernel() {
-  char tmpl[] = "/tmp/ctr-kernel-loader-XXXXXX";
-  char* dir = mkdtemp(tmpl);
-  assert(dir != nullptr);
-  const std::string inbox(dir);
+  TempDirGuard temp("/tmp/ctr-kernel-loader-XXXXXX");
+  const std::string inbox = temp.path.string();
 
   const uint8_t valid_bytes[] = {0x90, 0xAB, 0xCD, 0xEF, 'd', 'i', 'l', 'l'};
   const std::string valid_digest =
@@ -92,6 +106,16 @@ void TestLoadVerifiedExternalKernel() {
   assert(!ctr::LoadVerifiedExternalKernel(inbox, "../evil", &result));
   assert(result.error == "Invalid external kernel SHA-256 digest");
 
+  // Files shorter than 4 bytes (0, 1, 3 bytes) are rejected.
+  const uint8_t short_bytes[] = {0x90, 0xAB, 0xCD};
+  for (size_t short_len : {size_t{0}, size_t{1}, size_t{3}}) {
+    const std::string short_digest = ctr::Sha256Hex(short_bytes, short_len);
+    const std::string short_path = inbox + "/" + short_digest + ".dill";
+    WriteBytes(short_path, short_bytes, short_len);
+    assert(!ctr::LoadVerifiedExternalKernel(inbox, short_digest, &result));
+    assert(result.error == "External kernel size is out of allowed bounds");
+  }
+
   // Oversize (> 16 MiB).
   const std::vector<uint8_t> oversize(
       static_cast<size_t>(ctr::kMaxExternalKernelBytes) + 1, 0x90);
@@ -101,6 +125,20 @@ void TestLoadVerifiedExternalKernel() {
   assert(!ctr::LoadVerifiedExternalKernel(inbox, oversize_digest, &result));
   assert(result.error == "External kernel size is out of allowed bounds");
 
+  // Directory at target path (!S_ISREG).
+  const std::string dir_digest(64, '3');
+  const std::string dir_path = inbox + "/" + dir_digest + ".dill";
+  assert(mkdir(dir_path.c_str(), 0700) == 0);
+  assert(!ctr::LoadVerifiedExternalKernel(inbox, dir_digest, &result));
+  assert(result.error == "Cannot open external kernel file");
+
+  // Named pipe / FIFO must fail immediately via O_NONBLOCK without hanging.
+  const std::string fifo_digest(64, '4');
+  const std::string fifo_path = inbox + "/" + fifo_digest + ".dill";
+  assert(mkfifo(fifo_path.c_str(), 0600) == 0);
+  assert(!ctr::LoadVerifiedExternalKernel(inbox, fifo_digest, &result));
+  assert(result.error == "Cannot open external kernel file");
+
   // Host symlink refusal.
   WriteBytes(valid_path, valid_bytes, sizeof(valid_bytes));
   const std::string sym_digest(64, '2');
@@ -108,12 +146,6 @@ void TestLoadVerifiedExternalKernel() {
   assert(symlink(valid_path.c_str(), sym_path.c_str()) == 0);
   assert(!ctr::LoadVerifiedExternalKernel(inbox, sym_digest, &result));
   assert(result.error == "Cannot open external kernel file");
-
-  unlink(sym_path.c_str());
-  unlink(oversize_path.c_str());
-  unlink(wrong_magic_path.c_str());
-  unlink(valid_path.c_str());
-  rmdir(dir);
 }
 
 }  // namespace

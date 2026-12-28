@@ -1,5 +1,7 @@
 import 'dart:io';
 
+import 'package:dartbrew/src/targets/ctr/project_pubspec.dart'
+    show maxPubspecBytes;
 import 'package:dartbrew/src/targets/ctr/test_entrypoint.dart';
 import 'package:dartbrew/src/test_runner/reporter.dart';
 import 'package:dartbrew/src/test_runner/selection.dart';
@@ -118,6 +120,65 @@ packages:
     expect(isTestedTestApi('0.8.1'), isFalse);
     expect(isTestedTestApi('0.7.15'), isTrue);
     expect(isTestedTestApi('0.70.0'), isFalse);
+  });
+
+  test('resolvedTestApiVersion ignores oversized pubspec.lock', () {
+    final project = _tempProject();
+    _write(project, '.dart_tool/package_config.json', '''
+{"configVersion": 2, "packages": [
+  {"name": "test_api", "rootUri": "file:///cache/hosted/pub.dev/test_api-0.7.14", "packageUri": "lib/"}
+]}''');
+    final lock = File(p.join(project, 'pubspec.lock'));
+    final raf = lock.openSync(mode: FileMode.write);
+    try {
+      raf.truncateSync(maxPubspecBytes + 1);
+    } finally {
+      raf.closeSync();
+    }
+    expect(resolvedTestApiVersion(project), '0.7.14');
+  });
+
+  test('resolvedTestApiVersion ignores symlinked pubspec.lock', () {
+    final project = _tempProject();
+    final outside = _tempProject();
+    final realLock = File(p.join(outside, 'pubspec.lock'))
+      ..writeAsStringSync('''
+packages:
+  test_api:
+    dependency: transitive
+    source: hosted
+    version: "0.9.9"
+''');
+    _write(project, '.dart_tool/package_config.json', '''
+{"configVersion": 2, "packages": [
+  {"name": "test_api", "rootUri": "file:///cache/hosted/pub.dev/test_api-0.7.14", "packageUri": "lib/"}
+]}''');
+    final linkPath = p.join(project, 'pubspec.lock');
+    try {
+      Link(linkPath).createSync(realLock.path);
+    } on FileSystemException catch (error) {
+      if (!Platform.isWindows || error.osError?.errorCode != 1314) rethrow;
+      markTestSkipped('Host does not permit creating symbolic links.');
+      return;
+    }
+    expect(resolvedTestApiVersion(project), '0.7.14');
+  });
+
+  test('testEntrypointSource rejects more than maxTestEntrypointSuites', () {
+    final imports = List.generate(
+      maxTestEntrypointSuites + 1,
+      (i) => 't_$i.dart',
+    );
+    expect(
+      () => testEntrypointSource(imports: imports, paths: imports),
+      throwsA(
+        isA<FormatException>().having(
+          (e) => e.message,
+          'message',
+          contains('$maxTestEntrypointSuites'),
+        ),
+      ),
+    );
   });
 
   group('against a project resolving test $_testVersion', () {
@@ -376,6 +437,88 @@ void main() {
       expect(r5.code, 0, reason: r5.report);
       expect(r5.report, contains('unit pass'));
       expect(r5.report, endsWith('+1: All tests passed!\n'));
+    });
+
+    test('handles setUpAll failure, main(args), synchronous throw in main(), '
+        'and skipped groups', () async {
+      if (project.isEmpty) return markTestSkipped(_noCache);
+
+      // 1. setUpAll failure skips group body and tearDownAll.
+      _write(project, 'test/setup_fail_test.dart', '''
+import 'package:test/test.dart';
+
+void main() {
+  group('broken', () {
+    setUpAll(() {
+      throw StateError('setup boom');
+    });
+    tearDownAll(() {
+      print('TEARDOWN_MUST_NOT_RUN');
+    });
+    test('body skipped', () {
+      print('BODY_MUST_NOT_RUN');
+    });
+  });
+}
+''');
+      writeTestEntrypoint(
+        project: project,
+        testFiles: [p.join(project, 'test', 'setup_fail_test.dart')],
+      );
+      final setupFail = await runOnHost();
+      expect(setupFail.code, 1, reason: setupFail.report);
+      expect(setupFail.report, contains('setup boom'));
+      expect(setupFail.report, isNot(contains('BODY_MUST_NOT_RUN')));
+      expect(setupFail.report, isNot(contains('TEARDOWN_MUST_NOT_RUN')));
+
+      // 2. main(args) signature emits load error.
+      _write(project, 'test/main_args_test.dart', '''
+void main(List<String> args) {}
+''');
+      writeTestEntrypoint(
+        project: project,
+        testFiles: [p.join(project, 'test', 'main_args_test.dart')],
+      );
+      final mainArgs = await runOnHost();
+      expect(mainArgs.code, 1, reason: mainArgs.report);
+      expect(mainArgs.report, contains('takes arguments'));
+
+      // 3. Synchronous throw inside main() emits load error.
+      _write(project, 'test/main_throw_test.dart', '''
+void main() {
+  throw ArgumentError('boom in main');
+}
+''');
+      writeTestEntrypoint(
+        project: project,
+        testFiles: [p.join(project, 'test', 'main_throw_test.dart')],
+      );
+      final mainThrow = await runOnHost();
+      expect(mainThrow.code, 1, reason: mainThrow.report);
+      expect(mainThrow.report, contains('boom in main'));
+
+      // 4. Skipped group skips child tests without running them.
+      _write(project, 'test/skip_group_test.dart', '''
+import 'package:test/test.dart';
+
+void main() {
+  group('skipped group', () {
+    test('inside skipped', () {
+      print('SKIPPED_GROUP_BODY_RAN');
+    });
+  }, skip: 'group disabled');
+  test('outside runs', () => expect(true, isTrue));
+}
+''');
+      writeTestEntrypoint(
+        project: project,
+        testFiles: [p.join(project, 'test', 'skip_group_test.dart')],
+      );
+      final skipGroup = await runOnHost();
+      expect(skipGroup.code, 0, reason: skipGroup.report);
+      expect(skipGroup.report, isNot(contains('SKIPPED_GROUP_BODY_RAN')));
+      expect(skipGroup.report, contains('outside runs'));
+      expect(skipGroup.report, endsWith('+1 ~1: All other tests passed!\n'));
     });
   }, timeout: const Timeout(Duration(minutes: 3)));
 }

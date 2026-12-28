@@ -3,8 +3,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
-#include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -36,6 +37,27 @@ bool ReadLine(ctr::StdinSource& input, std::string* line) {
 }
 bool Entry(std::string* line) {
   *line = "typed";
+  return true;
+}
+
+struct BlockingPromptState {
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool entered = false;
+  bool released = false;
+};
+BlockingPromptState g_blocking;
+bool BlockingPrompt(std::string* line) {
+  {
+    std::lock_guard<std::mutex> lock(g_blocking.mutex);
+    g_blocking.entered = true;
+    g_blocking.cv.notify_all();
+  }
+  {
+    std::unique_lock<std::mutex> lock(g_blocking.mutex);
+    g_blocking.cv.wait(lock, [] { return g_blocking.released; });
+  }
+  *line = "late";
   return true;
 }
 }  // namespace
@@ -100,18 +122,35 @@ int main() {
     finished = true;
   });
   while (!finished) {
-    keyboard.Serve();
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (!keyboard.Serve()) std::this_thread::yield();
   }
   reader.join();
   assert(typed == "typed");
 
-  // Stop releases a reader waiting on the keyboard with the end of input.
+  // Stop releases a reader waiting on the keyboard while Serve() is blocked
+  // in the prompt, and late prompt output arriving afterward is discarded.
+  ctr::Keyboard blocking_keyboard(BlockingPrompt);
+  ctr::StdinSource blocked_stdin(blocking_keyboard);
   std::thread waiting([&] {
     uint8_t byte;
-    assert(from_keyboard.Read(&byte, 1) == 0);
+    assert(blocked_stdin.Read(&byte, 1) == 0);
   });
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  from_keyboard.Stop();
+  std::thread server([&] {
+    while (!blocking_keyboard.Serve()) std::this_thread::yield();
+  });
+  {
+    std::unique_lock<std::mutex> lock(g_blocking.mutex);
+    g_blocking.cv.wait(lock, [] { return g_blocking.entered; });
+  }
+  blocked_stdin.Stop();
   waiting.join();
+  {
+    std::lock_guard<std::mutex> lock(g_blocking.mutex);
+    g_blocking.released = true;
+    g_blocking.cv.notify_all();
+  }
+  server.join();
+  uint8_t byte;
+  assert(blocked_stdin.Read(&byte, 1) == 0);
+  assert(!blocking_keyboard.Serve());
 }

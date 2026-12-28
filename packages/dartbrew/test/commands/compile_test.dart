@@ -6,6 +6,8 @@ import 'dart:typed_data';
 import 'package:args/command_runner.dart';
 import 'package:crypto/crypto.dart';
 import 'package:dartbrew/src/commands/compile.dart';
+import 'package:dartbrew/src/process/stage_runner.dart';
+import 'package:dartbrew/src/targets/ctr/build_options.dart';
 import 'package:dartbrew/src/targets/ctr/pipeline.dart';
 import 'package:dartbrew/src/targets/ctr/project_pubspec.dart';
 import 'package:path/path.dart' as p;
@@ -1630,5 +1632,242 @@ void main() {
         }
       },
     );
+
+    test(
+      'rejects invalid --enable-experiment names before invoking tools',
+      () async {
+        final sdk = ctrBuildSdk();
+        final project = _project();
+        for (final bad in ['123', 'BadName', 'foo_bar', '-lead', '']) {
+          await expectLater(
+            _compile(sdk, [
+              '--enable-experiment=$bad',
+              '-o',
+              project.output,
+              project.entry,
+            ]),
+            throwsA(isA<UsageException>()),
+            reason: 'experiment="$bad"',
+          );
+        }
+        expect(sdk.calls('kernel'), isEmpty);
+      },
+    );
+
+    test(
+      'rejects AOT-only VM flags in JIT mode before invoking tools',
+      () async {
+        final sdk = ctrBuildSdk();
+        final project = _project();
+        for (final flag in [
+          '--always-generate-trampolines-for-testing',
+          ctrDebugInfoOption,
+        ]) {
+          await expectLater(
+            _compile(sdk, [
+              '--mode',
+              'jit',
+              '--vm-option=$flag',
+              '-o',
+              project.output,
+              project.entry,
+            ]),
+            throwsA(isA<FormatException>()),
+            reason: 'flag=$flag',
+          );
+        }
+        expect(sdk.calls('kernel'), isEmpty);
+      },
+    );
+
+    test('--force recovers a failed dir with work/commands.json and rejects '
+        'wrong-scope or oversized artifact.json', () async {
+      final sdk = ctrBuildSdk();
+      final project = _project();
+      final runner = CommandRunner<int>('dartbrew', '')
+        ..addCommand(
+          CompileCommand(environment: sdk.environment, start: startBuildStub),
+        );
+
+      final wrongScope = Directory(p.join(project.owner.path, 'wrong-scope'))
+        ..createSync();
+      File(
+        p.join(wrongScope.path, 'artifact.json'),
+      ).writeAsStringSync(jsonEncode({'scope': 'other'}));
+      await expectLater(
+        runner.run([
+          'compile',
+          '--sdk',
+          sdk.root.path,
+          '--force',
+          '-o',
+          wrongScope.path,
+          project.entry,
+        ]),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(
+        File(p.join(wrongScope.path, 'artifact.json')).existsSync(),
+        isTrue,
+      );
+
+      final oversized = Directory(p.join(project.owner.path, 'oversized'))
+        ..createSync();
+      File(p.join(oversized.path, 'artifact.json')).writeAsStringSync(
+        jsonEncode({
+          'scope': 'compile-link-package-only',
+          'pad': 'a' * (64 * 1024),
+        }),
+      );
+      await expectLater(
+        runner.run([
+          'compile',
+          '--sdk',
+          sdk.root.path,
+          '--force',
+          '-o',
+          oversized.path,
+          project.entry,
+        ]),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(
+        File(p.join(oversized.path, 'artifact.json')).existsSync(),
+        isTrue,
+      );
+
+      // Prior failed output containing only work/commands.json is recovered.
+      final failedDir = Directory(p.join(project.owner.path, 'failed-out'))
+        ..createSync();
+      File(p.join(failedDir.path, 'work', 'commands.json'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('[]');
+      await _compile(sdk, ['--force', '-o', failedDir.path, project.entry]);
+      expect(
+        File(p.join(failedDir.path, 'application.3dsx')).existsSync(),
+        isTrue,
+      );
+    });
+
+    test('compile kernel keeps .dartbrew-kernel-* logs on StageFailure and '
+        'leaves an existing .dill intact on --force failure', () async {
+      final sdk = ctrBuildSdk();
+      final project = _project();
+      final failScript = File(p.join(project.owner.path, 'fail_kernel.dart'))
+        ..writeAsStringSync(
+          'import "dart:io"; void main() { stderr.writeln("kernel boom"); exitCode = 9; }',
+        );
+      final target = File(p.join(project.owner.path, 'existing.dill'))
+        ..writeAsBytesSync([0x90, 0xab, 0xcd, 0xef, 1, 2, 3, 4]);
+      final originalBytes = target.readAsBytesSync();
+      final runner = CommandRunner<int>('dartbrew', '')
+        ..addCommand(
+          CompileCommand(
+            environment: sdk.environment,
+            start:
+                (
+                  exe,
+                  args, {
+                  workingDirectory,
+                  environment,
+                  mode = ProcessStartMode.normal,
+                }) {
+                  if (p.basenameWithoutExtension(exe) == 'kernel') {
+                    return Process.start(Platform.resolvedExecutable, [
+                      failScript.path,
+                    ], workingDirectory: workingDirectory);
+                  }
+                  return startBuildStub(
+                    exe,
+                    args,
+                    workingDirectory: workingDirectory,
+                    environment: environment,
+                    mode: mode,
+                  );
+                },
+          ),
+        );
+      await expectLater(
+        runner.run([
+          'compile',
+          'kernel',
+          '--sdk',
+          sdk.root.path,
+          '--force',
+          '-o',
+          target.path,
+          project.entry,
+        ]),
+        throwsA(isA<StageFailure>().having((e) => e.stage, 'stage', 'kernel')),
+      );
+      expect(target.readAsBytesSync(), originalBytes);
+      final logs = project.owner
+          .listSync(followLinks: false)
+          .whereType<Directory>()
+          .where((d) => p.basename(d.path).startsWith('.dartbrew-kernel-'))
+          .toList();
+      expect(logs, hasLength(1));
+      expect(File(p.join(logs.single.path, 'kernel.log')).existsSync(), isTrue);
+    });
+
+    test('project_pubspec rejects oversized/symlinked pubspec.yaml and skips '
+        'symlinked ancestor pubspec.yaml in findOwningProject', () {
+      // Oversized pubspec.yaml.
+      final oversizedDir = testFolder('dartbrew-big-pubspec-');
+      File(
+        p.join(oversizedDir.path, 'pubspec.yaml'),
+      ).writeAsStringSync('a' * (maxPubspecBytes + 1));
+      expect(
+        () => readDartbrewPubspec(oversizedDir.path),
+        throwsA(isA<FormatException>()),
+      );
+      expect(readPubspecName(oversizedDir.path), isNull);
+
+      // Directory at pubspec.yaml (treated as non-regular file).
+      final outer = testFolder('dartbrew-ancestor-pubspec-');
+      File(
+        p.join(outer.path, 'pubspec.yaml'),
+      ).writeAsStringSync('name: outer\n');
+      final mid = Directory(p.join(outer.path, 'mid'))..createSync();
+      Directory(p.join(mid.path, 'pubspec.yaml')).createSync();
+      final entry = File(p.join(mid.path, 'bin', 'main.dart'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('void main() {}');
+      expect(
+        () => readDartbrewPubspec(mid.path),
+        throwsA(isA<FormatException>()),
+      );
+      expect(readPubspecName(mid.path), isNull);
+      expect(findOwningProject(entry.path), outer.path);
+
+      // Symlinked pubspec.yaml when host permits file symlinks.
+      final realPubspec = File(p.join(outer.path, 'real.yaml'))
+        ..writeAsStringSync('name: real\n');
+      final symMid = Directory(p.join(outer.path, 'sym_mid'))..createSync();
+      final symPubspec = p.join(symMid.path, 'pubspec.yaml');
+      var created = false;
+      try {
+        Link(symPubspec).createSync(realPubspec.path);
+        created = true;
+      } on FileSystemException catch (error) {
+        if (!Platform.isWindows || error.osError?.errorCode != 1314) rethrow;
+      }
+      if (created) {
+        addTearDown(() {
+          if (FileSystemEntity.typeSync(symPubspec, followLinks: false) ==
+              FileSystemEntityType.link) {
+            Link(symPubspec).deleteSync();
+          }
+        });
+        final symEntry = File(p.join(symMid.path, 'main.dart'))
+          ..writeAsStringSync('void main() {}');
+        expect(
+          () => readDartbrewPubspec(symMid.path),
+          throwsA(isA<FormatException>()),
+        );
+        expect(readPubspecName(symMid.path), isNull);
+        expect(findOwningProject(symEntry.path), outer.path);
+      }
+    });
   });
 }

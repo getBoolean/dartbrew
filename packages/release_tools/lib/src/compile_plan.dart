@@ -59,9 +59,25 @@ final class SourceClosure {
   final String devkitPro;
   final Map<String, File> files = {};
 
-  SourceClosure(this.roots, this.devkitPro);
+  SourceClosure(Map<String, String> roots, String devkitPro)
+    : roots = {
+        for (final entry in roots.entries) p.normalize(entry.key): entry.value,
+      },
+      devkitPro = p.normalize(devkitPro);
 
-  String _inRoot(String path, String root) => p.relative(path, from: root);
+  String _inRoot(String path, String root) {
+    final segments = p.split(p.relative(path, from: root));
+    for (final segment in segments) {
+      if (segment.isEmpty ||
+          segment == '.' ||
+          segment == '..' ||
+          segment.contains('/') ||
+          segment.contains(r'\')) {
+        throw FormatException('Unsupported path segment in dependency: $path');
+      }
+    }
+    return p.posix.joinAll(segments);
+  }
 
   String mapPath(String path) {
     final absolute = p.normalize(path);
@@ -234,10 +250,10 @@ captureCompilePlan({
   required TargetProfile profile,
   required Future<String> Function(String, List<String>, {String? cwd}) run,
 }) async {
-  final devkit = p.dirname(profile.libctru);
-  final launcher = p.join(repository.path, 'runtime/ctr/source');
+  final devkit = p.normalize(p.dirname(profile.libctru));
+  final launcher = p.join(repository.path, 'runtime', 'ctr', 'source');
   final tools = p.join(repository.path, 'toolchain');
-  final ninja = p.join(sourcePath, 'buildtools/ninja/ninja');
+  final ninja = p.join(sourcePath, 'buildtools', 'ninja', 'ninja');
   final groups = {
     'runtime': mode == BuildMode.aot
         ? 'obj/runtime/libdart_aotruntime.a'
@@ -328,7 +344,7 @@ String _producerFlag(String flag, SourceClosure closure) {
     for (final entry in closure.roots.entries) {
       if (value == entry.value) return '-I${entry.key}';
       if (value.startsWith('${entry.value}/')) {
-        return '-I${p.join(entry.key, value.substring(entry.value.length + 1))}';
+        return '-I${p.normalize(p.joinAll([entry.key, ...value.substring(entry.value.length + 1).split('/')]))}';
       }
     }
     throw FormatException('Unknown source include path: $flag');

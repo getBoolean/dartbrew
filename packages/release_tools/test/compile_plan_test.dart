@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'package:release_tools/src/build_identity.dart';
@@ -6,6 +7,29 @@ import 'package:release_tools/src/release_check.dart';
 import 'package:test/test.dart';
 
 import 'support/test_folder.dart';
+
+void _createDirectoryLink(String linkPath, String targetPath) {
+  if (Platform.isWindows) {
+    final result = Process.runSync('cmd', [
+      '/c',
+      'mklink',
+      '/J',
+      linkPath.replaceAll('/', Platform.pathSeparator),
+      targetPath.replaceAll('/', Platform.pathSeparator),
+    ]);
+    if (result.exitCode != 0) {
+      throw ProcessException('cmd', ['mklink', '/J'], '${result.stderr}');
+    }
+  } else {
+    Link(linkPath).createSync(targetPath);
+  }
+  addTearDown(() {
+    if (FileSystemEntity.typeSync(linkPath, followLinks: false) ==
+        FileSystemEntityType.link) {
+      Link(linkPath).deleteSync();
+    }
+  });
+}
 
 void main() {
   test(
@@ -117,6 +141,220 @@ void main() {
           ),
           throwsFormatException,
           reason: command,
+        );
+      }
+    },
+  );
+
+  group('captureCompilePlan', () {
+    late Directory root;
+    late Directory sdkDir;
+    late Directory buildDir;
+    late Directory repoDir;
+    late TargetProfile profile;
+    late File vmFile;
+    late File ioFile;
+    late File launcherFile;
+    late File layoutCheckFile;
+    late File softMathFile;
+    late File spacedHeaderFile;
+
+    setUp(() async {
+      root = testFolder('compile-plan-');
+      sdkDir = Directory(p.join(root.path, 'sdk'))..createSync();
+      buildDir = Directory(p.join(root.path, 'build'))..createSync();
+      repoDir = Directory(p.join(root.path, 'repo'))..createSync();
+      profile = TargetProfile.load(
+        File(p.join(await repositoryRoot(), 'toolchain', 'target-ctr.json')),
+      );
+      vmFile = File(p.join(sdkDir.path, 'runtime/vm/os_thread_ctr.cc'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('// vm\n');
+      ioFile = File(p.join(sdkDir.path, 'runtime/bin/ctr/io_ctr.cc'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('// io\n');
+      launcherFile = File(p.join(repoDir.path, 'runtime/ctr/source/main.cc'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('// launcher\n');
+      layoutCheckFile =
+          File(p.join(repoDir.path, 'toolchain/native_layout_check.cc'))
+            ..createSync(recursive: true)
+            ..writeAsStringSync('// layout\n');
+      softMathFile = File(p.join(repoDir.path, 'toolchain/soft_math_bridge.cc'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('// soft math\n');
+      spacedHeaderFile = File(p.join(repoDir.path, 'toolchain/my header.h'))
+        ..writeAsStringSync('// header\n');
+    });
+
+    Future<String> fakeRun(
+      String exe,
+      List<String> args, {
+      String? cwd,
+      List<String>? queriedArchives,
+      bool omitIoCompdb = false,
+      String? extraDep,
+    }) async {
+      if (args.contains('compdb-targets')) {
+        queriedArchives?.addAll(
+          args.sublist(args.indexOf('compdb-targets') + 1),
+        );
+        final runtimeInclude = p.join(sdkDir.path, 'runtime');
+        return jsonEncode([
+          {
+            'directory': buildDir.path,
+            'output': 'obj/runtime/os_thread_ctr.o',
+            'file': vmFile.path,
+            'command':
+                "${profile.compilerPrefix}g++ -O2 -I'$runtimeInclude' -c '${vmFile.path}' -o obj/runtime/os_thread_ctr.o",
+          },
+          if (!omitIoCompdb)
+            {
+              'directory': buildDir.path,
+              'output': 'obj/runtime/bin/ctr/io_ctr.o',
+              'file': ioFile.path,
+              'command':
+                  "${profile.compilerPrefix}g++ -O2 -c '${ioFile.path}' -o obj/runtime/bin/ctr/io_ctr.o",
+            },
+        ]);
+      }
+      if (args.contains('query')) {
+        final target = args.last;
+        final obj = target.endsWith('libdart_io.a')
+            ? 'obj/runtime/bin/ctr/io_ctr.o'
+            : 'obj/runtime/os_thread_ctr.o';
+        return '$target:\n  input: alink\n    $obj\n  outputs:\n    $target\n';
+      }
+      if (args.contains('deps')) {
+        return 'obj/runtime/os_thread_ctr.o: #deps 1, deps mtime 1 (VALID)\n'
+            '    ${vmFile.path}\n'
+            'obj/runtime/bin/ctr/io_ctr.o: #deps 1, deps mtime 1 (VALID)\n'
+            '    ${ioFile.path}\n';
+      }
+      if (args.contains('-MM')) {
+        final escapedHeader = spacedHeaderFile.path
+            .replaceAll(r'\', '/')
+            .replaceAll(' ', r'\ ');
+        final source = args.last.replaceAll(r'\', '/');
+        final extra = extraDep == null ? '' : ' \\\n  $extraDep';
+        return 'unit: $source \\\n  $escapedHeader$extra\n';
+      }
+      throw StateError('Unexpected command: $exe $args');
+    }
+
+    test('selects AOT vs JIT runtime archive, handles -MM continuations and '
+        'escaped spaces, and excludes soft_math_bridge.cc from units while '
+        'keeping it in closure', () async {
+      for (final (mode, expectedArchive) in [
+        (BuildMode.aot, 'obj/runtime/libdart_aotruntime.a'),
+        (BuildMode.jit, 'obj/runtime/libdart_jit.a'),
+      ]) {
+        final archives = <String>[];
+        final result = await captureCompilePlan(
+          sourcePath: sdkDir.path,
+          build: buildDir.path,
+          repository: repoDir,
+          mode: mode,
+          profile: profile,
+          run: (exe, args, {cwd}) =>
+              fakeRun(exe, args, cwd: cwd, queriedArchives: archives),
+        );
+        expect(archives, [expectedArchive, 'obj/runtime/bin/ctr/libdart_io.a']);
+        final sources = result.units.map((u) => u['source']).toList();
+        expect(sources, contains('sdk/runtime/vm/os_thread_ctr.cc'));
+        expect(sources, contains('sdk/runtime/bin/ctr/io_ctr.cc'));
+        expect(sources, contains('launcher/main.cc'));
+        expect(sources, contains('toolchain/native_layout_check.cc'));
+        expect(sources, isNot(contains('toolchain/soft_math_bridge.cc')));
+        expect(
+          result.files.keys,
+          containsAll([
+            'toolchain/soft_math_bridge.cc',
+            'toolchain/my header.h',
+          ]),
+        );
+        expect(
+          result.files['toolchain/soft_math_bridge.cc']!.path,
+          p.normalize(softMathFile.path),
+        );
+        expect(launcherFile.existsSync(), isTrue);
+        expect(layoutCheckFile.existsSync(), isTrue);
+      }
+    });
+
+    test('rejects missing compdb entry for an archived object', () async {
+      await expectLater(
+        captureCompilePlan(
+          sourcePath: sdkDir.path,
+          build: buildDir.path,
+          repository: repoDir,
+          mode: BuildMode.aot,
+          profile: profile,
+          run: (exe, args, {cwd}) =>
+              fakeRun(exe, args, cwd: cwd, omitIoCompdb: true),
+        ),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            contains(
+              'Missing compiler command for obj/runtime/bin/ctr/io_ctr.o',
+            ),
+          ),
+        ),
+      );
+    });
+  });
+
+  test(
+    'SourceClosure.collect rejects directory symlink/junction escape outside root',
+    () {
+      final root = testFolder('closure-escape-');
+      final declared = Directory(p.join(root.path, 'sdk'))..createSync();
+      final outside = Directory(p.join(root.path, 'outside'))..createSync();
+      final secret = File(p.join(outside.path, 'secret.h'))
+        ..writeAsStringSync('// outside\n');
+      final linkPath = p.join(declared.path, 'escape_dir');
+      _createDirectoryLink(linkPath, outside.path);
+
+      final closure = SourceClosure({
+        declared.path: 'sdk',
+      }, p.join(root.path, 'devkitpro'));
+      expect(
+        () => closure.collect(p.join(linkPath, 'secret.h')),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            contains('escapes'),
+          ),
+        ),
+      );
+      expect(secret.existsSync(), isTrue);
+    },
+  );
+
+  test(
+    'SourceClosure.mapPath normalizes roots and rejects traversal segments',
+    () {
+      final root = testFolder('closure-segments-');
+      final declared = Directory(p.join(root.path, 'sdk'))..createSync();
+      final closure = SourceClosure({
+        '${declared.path}/sub/..': 'sdk',
+      }, '${root.path}/devkitpro/x/..');
+      expect(closure.mapPath(declared.path), '@src@/sdk');
+      expect(closure.mapPath(p.join(root.path, 'devkitpro')), '@devkitpro@');
+      if (!Platform.isWindows) {
+        final tricky = p.join(declared.path, 'sub', r'..\..\..\escaped.txt');
+        expect(
+          () => closure.mapPath(tricky),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              contains('Unsupported path segment'),
+            ),
+          ),
         );
       }
     },

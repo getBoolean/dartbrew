@@ -333,6 +333,226 @@ void main() {
     },
   );
 
+  test('rejects malformed compile-plan.json variants', () async {
+    List<Map<String, Object?>> validUnits() => [
+      for (final group in ['runtime', 'io', 'launcher', 'check'])
+        {
+          'compiler': 'g++',
+          'source': '$group.cc',
+          'flags': _targetFlags,
+          'group': group,
+        },
+    ];
+    final cases = <(String, Map<String, Object?>)>[
+      (
+        'bad schema',
+        {
+          'schema': 2,
+          'cflags': _targetFlags,
+          'soft_math_source': 'math.cc',
+          'modes': {'aot': validUnits(), 'jit': validUnits()},
+        },
+      ),
+      (
+        'missing check group',
+        {
+          'schema': 1,
+          'cflags': _targetFlags,
+          'soft_math_source': 'math.cc',
+          'modes': {
+            'aot': validUnits()..removeWhere((u) => u['group'] == 'check'),
+            'jit': validUnits(),
+          },
+        },
+      ),
+      (
+        'missing launcher group',
+        {
+          'schema': 1,
+          'cflags': _targetFlags,
+          'soft_math_source': 'math.cc',
+          'modes': {
+            'aot': validUnits()..removeWhere((u) => u['group'] == 'launcher'),
+            'jit': validUnits(),
+          },
+        },
+      ),
+      (
+        'invalid compiler',
+        {
+          'schema': 1,
+          'cflags': _targetFlags,
+          'soft_math_source': 'math.cc',
+          'modes': {
+            'aot': [
+              ...validUnits().skip(1),
+              {...validUnits().first, 'compiler': 'clang'},
+            ],
+            'jit': validUnits(),
+          },
+        },
+      ),
+      (
+        'escaping source path',
+        {
+          'schema': 1,
+          'cflags': _targetFlags,
+          'soft_math_source': 'math.cc',
+          'modes': {
+            'aot': [
+              ...validUnits().skip(1),
+              {...validUnits().first, 'source': '../evil.cc'},
+            ],
+            'jit': validUnits(),
+          },
+        },
+      ),
+      (
+        'newline in flags',
+        {
+          'schema': 1,
+          'cflags': _targetFlags,
+          'soft_math_source': 'math.cc',
+          'modes': {
+            'aot': [
+              ...validUnits().skip(1),
+              {
+                ...validUnits().first,
+                'flags': ['-marm', '-DFOO=1\n-DBAR=2'],
+              },
+            ],
+            'jit': validUnits(),
+          },
+        },
+      ),
+      (
+        'NUL byte in flags',
+        {
+          'schema': 1,
+          'cflags': _targetFlags,
+          'soft_math_source': 'math.cc',
+          'modes': {
+            'aot': [
+              ...validUnits().skip(1),
+              {
+                ...validUnits().first,
+                'flags': ['-marm', '-DFOO=1\x00'],
+              },
+            ],
+            'jit': validUnits(),
+          },
+        },
+      ),
+      (
+        'newline in cflags',
+        {
+          'schema': 1,
+          'cflags': ['-marm\n-march=armv6k'],
+          'soft_math_source': 'math.cc',
+          'modes': {'aot': validUnits(), 'jit': validUnits()},
+        },
+      ),
+    ];
+
+    final install = await _tools(work);
+    for (final (label, plan) in cases) {
+      final fixture = fakeSdk(assets: {'compile-plan.json': jsonEncode(plan)});
+      final sdk = await NativeSdk.load(fixture.root.path);
+      final build = NativeBuild(
+        sdk: sdk,
+        devkitPro: install,
+        cacheDirectory: cache,
+        start:
+            (
+              exe,
+              args, {
+              workingDirectory,
+              environment,
+              mode = ProcessStartMode.normal,
+            }) async => fail('started $exe for $label'),
+      );
+      await expectLater(
+        build.build(mode: 'aot', sdkManifestSha256: payloadDigest),
+        throwsA(isA<FormatException>()),
+        reason: label,
+      );
+    }
+  });
+
+  test(
+    'fails when compiler or archiver exits 0 without producing output',
+    () async {
+      final sdk = await NativeSdk.load(_sources().root.path);
+      final install = await _tools(work);
+
+      // Compiler exits 0 without creating .o.
+      final missingObj = NativeBuild(
+        sdk: sdk,
+        devkitPro: install,
+        cacheDirectory: cache,
+        start:
+            (
+              exe,
+              args, {
+              workingDirectory,
+              environment,
+              mode = ProcessStartMode.normal,
+            }) async => _Pending().._exit.complete(0),
+      );
+      await expectLater(
+        missingObj.build(mode: 'aot', sdkManifestSha256: payloadDigest),
+        throwsA(
+          isA<FileSystemException>().having(
+            (e) => e.message,
+            'message',
+            contains('Compiler did not produce an object'),
+          ),
+        ),
+      );
+
+      // Archiver exits 0 without creating .a.
+      final missingArchive = NativeBuild(
+        sdk: sdk,
+        devkitPro: install,
+        cacheDirectory: cache,
+        start:
+            (
+              exe,
+              args, {
+              workingDirectory,
+              environment,
+              mode = ProcessStartMode.normal,
+            }) async {
+              if (!p.basenameWithoutExtension(exe).endsWith('ar')) {
+                final response = File(
+                  args.single.substring(1),
+                ).readAsStringSync();
+                final output = response.trimRight().split('\n').last;
+                File(
+                  output
+                      .substring(1, output.length - 1)
+                      .replaceAll(r'\\', r'\'),
+                ).createSync();
+              }
+              return _Pending().._exit.complete(0);
+            },
+      );
+      await expectLater(
+        missingArchive.build(mode: 'aot', sdkManifestSha256: payloadDigest),
+        throwsA(
+          isA<FileSystemException>().having(
+            (e) => e.message,
+            'message',
+            contains('Archiver did not produce'),
+          ),
+        ),
+      );
+      expect(cache.listSync().map((entry) => p.basename(entry.path)), [
+        '.locks',
+      ]);
+    },
+  );
+
   final skipNative =
       Platform.environment['DARTBREW_NATIVE_BUILD_INTEGRATION'] == '1'
       ? false

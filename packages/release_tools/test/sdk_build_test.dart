@@ -107,4 +107,116 @@ void main() {
       isFalse,
     );
   });
+
+  test(
+    'SdkBuildScope.configure writes args.gn and stops before Ninja',
+    () async {
+      final configureRequest = SdkBuildRequest(
+        source: request.source,
+        manifestFile: request.manifestFile,
+        manifest: request.manifest,
+        profile: request.profile,
+        identity: request.identity,
+        bootstrapScript: request.bootstrapScript,
+        outputRoot: request.outputRoot,
+        scope: SdkBuildScope.configure,
+      );
+      final output = await buildSdk(
+        configureRequest,
+        runStage: recordStage,
+        queryToolchain: (_) async => pinned,
+      );
+      expect(stages, ['verify', 'gn']);
+      expect(File(p.join(output.path, 'args.gn')).existsSync(), isTrue);
+      expect(
+        File(p.join(output.path, 'compatibility.json')).existsSync(),
+        isTrue,
+      );
+    },
+  );
+
+  test(
+    'SdkComponent.host omits ctr_* GN args and strips //: from rootTarget',
+    () async {
+      final hostIdentity = BuildIdentity.of(
+        manifest: request.manifest,
+        profile: request.profile,
+        component: SdkComponent.host,
+        mode: BuildMode.jit,
+      );
+      expect(hostIdentity.rootTarget, '//:create_sdk');
+      final recordedArgs = <String, List<String>>{};
+      final hostRequest = SdkBuildRequest(
+        source: request.source,
+        manifestFile: request.manifestFile,
+        manifest: request.manifest,
+        profile: request.profile,
+        identity: hostIdentity,
+        bootstrapScript: request.bootstrapScript,
+        outputRoot: request.outputRoot,
+        scope: SdkBuildScope.build,
+      );
+      final output = await buildSdk(
+        hostRequest,
+        runStage: (executable, arguments, stage, {workingDirectory}) async {
+          stages.add(stage);
+          recordedArgs[stage] = arguments;
+        },
+        queryToolchain: (_) async => pinned,
+      );
+      final lines = File(p.join(output.path, 'args.gn')).readAsLinesSync();
+      expect(lines.where((line) => line.startsWith('ctr_')), isEmpty);
+      expect(recordedArgs['ninja'], contains('create_sdk'));
+      expect(recordedArgs['ninja'], isNot(contains('//:create_sdk')));
+    },
+  );
+
+  test(
+    'missing or tampered pinned GN fails before args.gn is written',
+    () async {
+      final gn = File(p.join(request.source, 'buildtools', 'gn'));
+      gn.writeAsStringSync('tampered gn');
+      await expectLater(
+        buildSdk(
+          request,
+          runStage: recordStage,
+          queryToolchain: (_) async => pinned,
+        ),
+        throwsA(
+          isA<SdkBuildFailure>().having(
+            (failure) => failure.message,
+            'message',
+            contains('GN hash mismatch'),
+          ),
+        ),
+      );
+      expect(stages, ['verify']);
+      expect(
+        File(p.join(request.outputDirectory.path, 'args.gn')).existsSync(),
+        isFalse,
+      );
+
+      gn.deleteSync();
+      stages.clear();
+      await expectLater(
+        buildSdk(
+          request,
+          runStage: recordStage,
+          queryToolchain: (_) async => pinned,
+        ),
+        throwsA(
+          isA<SdkBuildFailure>().having(
+            (failure) => failure.message,
+            'message',
+            contains('pinned GN unavailable'),
+          ),
+        ),
+      );
+      expect(stages, ['verify']);
+      expect(
+        File(p.join(request.outputDirectory.path, 'args.gn')).existsSync(),
+        isFalse,
+      );
+    },
+  );
 }
