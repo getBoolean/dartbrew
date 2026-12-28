@@ -255,4 +255,116 @@ void main() {
       );
     },
   );
+
+  test('rejects directory, trailing-slash, and oversized icon PNG paths', () {
+    final project = _project(pubspec: 'name: snake\ndartbrew:\n  icon: art\n');
+    Directory(p.join(project, 'art')).createSync();
+    expect(
+      () => _smdh(project),
+      throwsA(
+        isA<FormatException>().having(
+          (e) => e.message,
+          'message',
+          contains('not a regular file'),
+        ),
+      ),
+    );
+
+    final trailingSlash = _project(
+      pubspec: 'name: snake\ndartbrew:\n  icon: art/icon.png/\n',
+    );
+    File(p.join(trailingSlash, 'art', 'icon.png'))
+      ..createSync(recursive: true)
+      ..writeAsBytesSync(
+        img.encodePng(
+          img.Image(width: 8, height: 8)..clear(img.ColorRgb8(255, 0, 0)),
+        ),
+      );
+    expect(
+      () => _smdh(trailingSlash),
+      throwsA(
+        isA<FormatException>().having(
+          (e) => e.message,
+          'message',
+          contains('must name a file'),
+        ),
+      ),
+    );
+
+    final oversized = _project(
+      pubspec: 'name: snake\ndartbrew:\n  icon: huge.png\n',
+    );
+    final hugeFile = File(p.join(oversized, 'huge.png'));
+    final raf = hugeFile.openSync(mode: FileMode.write);
+    try {
+      raf.truncateSync(maxIconFileBytes + 1);
+    } finally {
+      raf.closeSync();
+    }
+    expect(
+      () => _smdh(oversized),
+      throwsA(
+        isA<FormatException>().having(
+          (e) => e.message,
+          'message',
+          contains('exceeds maximum size'),
+        ),
+      ),
+    );
+  });
+
+  test('rejects a symlinked icon PNG', () {
+    final outside = testFolder('dartbrew-smdh-outside-');
+    final realIcon = File(p.join(outside.path, 'icon.png'))
+      ..writeAsBytesSync(
+        img.encodePng(
+          img.Image(width: 8, height: 8)..clear(img.ColorRgb8(0, 255, 0)),
+        ),
+      );
+    final project = _project(
+      pubspec: 'name: snake\ndartbrew:\n  icon: icon.png\n',
+    );
+    final linkPath = p.join(project, 'icon.png');
+    try {
+      Link(linkPath).createSync(realIcon.path);
+    } on FileSystemException catch (error) {
+      if (!Platform.isWindows || error.osError?.errorCode != 1314) rethrow;
+      markTestSkipped('Host does not permit creating symbolic links.');
+      return;
+    }
+    expect(() => _smdh(project), throwsA(isA<FormatException>()));
+  });
+
+  test('blends semi-transparent and transparent PNG pixels onto black', () {
+    final image = img.Image(width: 24, height: 24, numChannels: 4);
+    for (final pixel in image) {
+      if (pixel.x == 0 && pixel.y == 0) {
+        pixel
+          ..r = 255
+          ..g = 255
+          ..b = 255
+          ..a = 0;
+      } else if (pixel.x == 1 && pixel.y == 0) {
+        pixel
+          ..r = 255
+          ..g = 0
+          ..b = 0
+          ..a = 128;
+      } else {
+        pixel
+          ..r = 0
+          ..g = 255
+          ..b = 0
+          ..a = 255;
+      }
+    }
+    final icon = ByteData.sublistView(encodeIcon(image, 24));
+    // Morton index 0 is (0, 0) -> fully transparent -> black (0x0000).
+    expect(icon.getUint16(0, Endian.little), 0x0000);
+    // Morton index 1 is (1, 0) -> half-alpha red blended onto black.
+    // (1.0 * (128 / 255) * 255).round() == 128; 128 >> 3 == 16; 16 << 11 == 0x8000.
+    expect(icon.getUint16(2, Endian.little), 0x8000);
+    // Morton index 2 is (0, 1) -> opaque green -> 0x07e0.
+    expect(icon.getUint16(4, Endian.little), 0x07e0);
+  });
 }

@@ -1075,4 +1075,125 @@ void main() {
       expect(orphanEvents.last, {'type': 'done', 'success': false, 'time': 0});
     });
   });
+
+  group('event parsing, early crashes, hidden tests, and summaries', () {
+    test('malformed DARTBREW_TEST lines fall back to plain text output', () {
+      const malformed = [
+        'DARTBREW_TEST {not-json',
+        'DARTBREW_TEST [1,2,3]',
+        'DARTBREW_TEST {}',
+        'DARTBREW_TEST {"type":123}',
+      ];
+      final compact = _render([
+        ...malformed,
+        ...RecordedStream.passing(1).lines,
+      ]);
+      expect(compact.code, 0);
+      for (final line in malformed) {
+        expect(compact.out, contains('$line\n'));
+      }
+
+      final jsonReport = _render([
+        ...malformed,
+        ...RecordedStream.passing(1).lines,
+      ], json: true);
+      expect(jsonReport.code, 0);
+      for (final line in malformed) {
+        expect(jsonReport.err, contains('$line\n'));
+      }
+    });
+
+    test(
+      'early crash before any plan or testStart emits a note and exits 1',
+      () {
+        final r = _render([], runMessage: 'boot failed');
+        expect(r.code, 1);
+        expect(
+          r.out,
+          contains(
+            'The test program stopped before reporting results: boot failed',
+          ),
+        );
+      },
+    );
+
+    test('crash between tests with remaining planned tests fails them without '
+        'during clause', () {
+      final stream = RecordedStream();
+      final suite = stream.suite('test/a_test.dart');
+      stream
+        ..plan(suite, ['one', 'two', 'three'])
+        ..pass(suite, 'one');
+      final r = _render(stream.lines, runMessage: 'lost connection');
+      expect(r.code, 1);
+      expect(
+        r.out,
+        contains('Did not run: the test program stopped: lost connection'),
+      );
+      expect(r.out, isNot(contains('during ')));
+      expect(r.out, endsWith('+1 -2: Some tests failed.\n'));
+    });
+
+    test('hidden setUpAll/tearDownAll tests are excluded from passed and do '
+        'not mask exit 79', () {
+      final lines = [
+        'DARTBREW_TEST ${jsonEncode({
+          'type': 'suite',
+          'time': 0,
+          'suite': {'id': 0, 'platform': 'vm', 'path': 'test/a_test.dart'},
+        })}',
+        'DARTBREW_TEST ${jsonEncode({
+          'type': 'testStart',
+          'time': 1,
+          'test': {
+            'id': 1,
+            'name': '(setUpAll)',
+            'suiteID': 0,
+            'groupIDs': <int>[],
+            'metadata': {'skip': false, 'skipReason': null},
+            'line': null,
+            'column': null,
+            'url': null,
+          },
+        })}',
+        'DARTBREW_TEST ${jsonEncode({'type': 'testDone', 'testID': 1, 'result': 'success', 'skipped': false, 'hidden': true})}',
+        'DARTBREW_TEST ${jsonEncode({'type': 'done', 'success': true})}',
+      ];
+      final r = _render(lines);
+      expect(r.code, noTestsRanExitCode);
+      expect(r.out, endsWith('00:00 +0: No tests ran.\n'));
+    });
+
+    test(
+      'summary reports "All tests skipped." when only skipped tests ran',
+      () {
+        final stream = RecordedStream();
+        final suite = stream.suite('test/a_test.dart');
+        final id = stream.start(suite, 'later');
+        stream
+          ..testDone(id, 'success', skipped: true)
+          ..done();
+        final r = _render(stream.lines);
+        expect(r.code, 0);
+        expect(r.out, endsWith('00:00 +0 ~1: All tests skipped.\n'));
+      },
+    );
+
+    test(
+      'summary reports "All other tests passed!" when passed and skipped',
+      () {
+        final stream = RecordedStream();
+        final suite = stream.suite('test/a_test.dart');
+        final passId = stream.start(suite, 'now');
+        stream.testDone(passId, 'success');
+        final skipId = stream.start(suite, 'later');
+        stream
+          ..testDone(skipId, 'success', skipped: true)
+          ..done();
+        final r = _render(stream.lines);
+        expect(r.code, 0);
+        expect(r.out, endsWith('00:00 +1 ~1: All other tests passed!\n'));
+      },
+    );
+  });
 }

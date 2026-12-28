@@ -18,11 +18,18 @@ Future<ProcessResult> invoke(
   List<String> args, {
   List<String> vm = const [],
   Map<String, String>? environment,
-}) => Process.run(Platform.resolvedExecutable, [
-  ...vm,
-  hostCli,
-  ...args,
-], environment: environment);
+  bool includeParentEnvironment = true,
+}) => Process.run(
+  Platform.resolvedExecutable,
+  [...vm, hostCli, ...args],
+  environment: environment,
+  includeParentEnvironment: includeParentEnvironment,
+);
+
+Map<String, String> _isolatedDoctorEnv(FakeSdk sdk) => {
+  ...sdk.environment,
+  'PATH': '',
+};
 
 class _TargetProbe extends Command<int> {
   @override
@@ -47,6 +54,7 @@ void main() {
       'run',
       'test',
       'devices',
+      'ffigen',
       'doctor',
       'pub',
       'analyze',
@@ -72,11 +80,11 @@ void main() {
 
   test('root --sdk works before subcommands', () async {
     final sdk = ctrBuildSdk();
-    final result = await invoke([
-      '--sdk',
-      sdk.root.path,
-      'doctor',
-    ], environment: sdk.environment);
+    final result = await invoke(
+      ['--sdk', sdk.root.path, 'doctor'],
+      environment: _isolatedDoctorEnv(sdk),
+      includeParentEnvironment: false,
+    );
     expect(result.exitCode, 0, reason: '${result.stderr}');
     expect(result.stdout, contains('Verified native SDK for '));
   });
@@ -123,11 +131,11 @@ void main() {
 
   test('doctor verifies a sealed SDK', () async {
     final sdk = ctrBuildSdk();
-    final result = await invoke([
-      'doctor',
-      '--sdk',
-      sdk.root.path,
-    ], environment: sdk.environment);
+    final result = await invoke(
+      ['doctor', '--sdk', sdk.root.path],
+      environment: _isolatedDoctorEnv(sdk),
+      includeParentEnvironment: false,
+    );
     expect(result.stderr, isEmpty);
     expect(result.exitCode, 0);
     expect(result.stdout, contains('Verified native SDK for '));
@@ -140,10 +148,75 @@ void main() {
   test('doctor names a modified file', () async {
     final sdk = fakeSdk(tools: {'dart': 0});
     File(p.join(sdk.root.path, 'tools', 'dart.dart')).writeAsStringSync('x');
-    final result = await invoke(['doctor', '--sdk', sdk.root.path]);
+    final result = await invoke(
+      ['doctor', '--sdk', sdk.root.path],
+      environment: _isolatedDoctorEnv(sdk),
+      includeParentEnvironment: false,
+    );
     expect(result.exitCode, 65);
     expect(result.stdout, isEmpty);
     expect(result.stderr, contains('SDK asset hash mismatch: tools/dart.dart'));
+  });
+
+  test('doctor rejects extra positional arguments with exit 64', () async {
+    final sdk = ctrBuildSdk();
+    final result = await invoke(
+      ['doctor', '--sdk', sdk.root.path, 'extra'],
+      environment: _isolatedDoctorEnv(sdk),
+      includeParentEnvironment: false,
+    );
+    expect(result.exitCode, 64);
+    expect(result.stderr, contains('doctor takes no arguments.'));
+  });
+
+  group('runCli exit-code mapping', () {
+    test('direct .dart invocation exits 64 with suggestion', () async {
+      final result = await invoke(['app.dart']);
+      expect(result.exitCode, 64);
+      expect(result.stdout, isEmpty);
+      expect(result.stderr, contains('dartbrew run app.dart'));
+    });
+
+    test('FileSystemException exits 78', () async {
+      final sdk = ctrBuildSdk();
+      final missing = p.join(sdk.root.path, 'does-not-exist');
+      final result = await invoke(
+        ['doctor', '--sdk', missing],
+        environment: _isolatedDoctorEnv(sdk),
+        includeParentEnvironment: false,
+      );
+      expect(result.exitCode, 78);
+      expect(result.stderr, isNotEmpty);
+    });
+
+    test('DartbrewException exits with its own code', () async {
+      final sdk = ctrBuildSdk();
+      final missingDevkit = p.join(sdk.root.path, 'no-devkitpro');
+      final result = await invoke(
+        ['doctor', '--sdk', sdk.root.path],
+        environment: {
+          ..._isolatedDoctorEnv(sdk),
+          'DEVKITPRO': missingDevkit,
+          'DEVKITARM': '',
+        },
+        includeParentEnvironment: false,
+      );
+      expect(result.exitCode, 78);
+      expect(result.stderr, contains('DEVKITARM'));
+    });
+
+    test('ProcessException with positive errorCode preserves it', () async {
+      final sdk = fakeSdk(tools: {'dart': 0});
+      final result = await invoke(
+        ['--sdk', sdk.root.path, 'info'],
+        environment: _isolatedDoctorEnv(sdk),
+        includeParentEnvironment: false,
+      );
+      final expectedCode = Platform.isWindows ? 193 : 13;
+      expect(result.exitCode, expectedCode, reason: '${result.stderr}');
+      expect(result.stderr, isNot(contains('Invalid SDK asset path')));
+      expect(result.stderr, isNotEmpty);
+    });
   });
 
   group('--target', () {

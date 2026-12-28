@@ -136,6 +136,116 @@ void main() {
     );
     expect(File(p.join(outside.path, 'commands.json')).existsSync(), isFalse);
   });
+
+  test(
+    'refuses pre-existing directory or symlink at commands.json and stage log',
+    () async {
+      final sdk = await NativeSdk.load(fake.root.path);
+      final target = testFolder('dartbrew-stage-target-');
+      void createDirLink(String linkPath, String targetPath) {
+        if (Platform.isWindows) {
+          final res = Process.runSync('cmd', [
+            '/c',
+            'mklink',
+            '/J',
+            linkPath.replaceAll('/', Platform.pathSeparator),
+            targetPath.replaceAll('/', Platform.pathSeparator),
+          ]);
+          expect(res.exitCode, 0, reason: '${res.stdout}\n${res.stderr}');
+        } else {
+          Link(linkPath).createSync(targetPath);
+        }
+        addTearDown(() {
+          if (FileSystemEntity.typeSync(linkPath, followLinks: false) ==
+              FileSystemEntityType.link) {
+            Link(linkPath).deleteSync();
+          }
+        });
+      }
+
+      final dirCmdWork = testFolder('dartbrew-stage-dircmd-');
+      Directory(p.join(dirCmdWork.path, 'commands.json')).createSync();
+      await expectLater(
+        SdkStageRunner(sdk, dirCmdWork, start: startStub)('kernel', [], 'k'),
+        throwsA(isA<FileSystemException>()),
+      );
+
+      final linkCmdWork = testFolder('dartbrew-stage-linkcmd-');
+      createDirLink(p.join(linkCmdWork.path, 'commands.json'), target.path);
+      await expectLater(
+        SdkStageRunner(sdk, linkCmdWork, start: startStub)('kernel', [], 'k'),
+        throwsA(isA<FileSystemException>()),
+      );
+
+      final dirLogWork = testFolder('dartbrew-stage-dirlog-');
+      Directory(p.join(dirLogWork.path, 'k.log')).createSync();
+      await expectLater(
+        SdkStageRunner(sdk, dirLogWork, start: startStub)('kernel', [], 'k'),
+        throwsA(isA<FileSystemException>()),
+      );
+
+      final linkLogWork = testFolder('dartbrew-stage-linklog-');
+      createDirLink(p.join(linkLogWork.path, 'k.log'), target.path);
+      await expectLater(
+        SdkStageRunner(sdk, linkLogWork, start: startStub)('kernel', [], 'k'),
+        throwsA(isA<FileSystemException>()),
+      );
+    },
+  );
+
+  test(
+    'SdkStageRunner scopes PATH to tool dir and sdk bin, and progress echoes '
+    'stage headers and stderr while excluding stdout',
+    () async {
+      final sdk = await NativeSdk.load(fake.root.path);
+      final localWork = testFolder('dartbrew-stage-progress-');
+      final progressFile = File(p.join(localWork.path, 'progress.txt'));
+      final progress = progressFile.openWrite();
+      Map<String, String>? capturedEnv;
+      final runner = SdkStageRunner(
+        sdk,
+        localWork,
+        progress: progress,
+        start:
+            (
+              exe,
+              args, {
+              workingDirectory,
+              environment,
+              mode = ProcessStartMode.normal,
+            }) {
+              capturedEnv = environment;
+              return startStub(
+                exe,
+                args,
+                workingDirectory: workingDirectory,
+                environment: environment,
+                mode: mode,
+              );
+            },
+      );
+      await runner('kernel', ['main.dart'], 'compile-kernel');
+      await progress.close();
+
+      final expectedToolDir = p.dirname(sdk.tool('kernel'));
+      final sep = Platform.isWindows ? ';' : ':';
+      expect(
+        capturedEnv,
+        equals({'PATH': '$expectedToolDir$sep${p.join(sdk.root, 'bin')}'}),
+      );
+
+      final progressText = progressFile.readAsStringSync();
+      expect(progressText, contains('compile-kernel'));
+      expect(progressText, contains('kernel stderr'));
+      expect(progressText, isNot(contains('kernel stdout')));
+
+      final stageLog = File(
+        p.join(localWork.path, 'compile-kernel.log'),
+      ).readAsStringSync();
+      expect(stageLog, contains('kernel stdout'));
+      expect(stageLog, contains('kernel stderr'));
+    },
+  );
 }
 
 final class _BrokenOutputProcess implements Process {

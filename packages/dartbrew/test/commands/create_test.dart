@@ -160,6 +160,31 @@ void main() {
     expect(r.workingDirectories, [r.root.path]);
   });
 
+  test('pub get non-zero exit code is propagated', () async {
+    final sdk = fakeSdk(tools: {'dart': 7});
+    final parent = testFolder('dartbrew-create-fail-');
+    final root = Directory(p.join(parent.path, 'snake'));
+    final runner = CommandRunner<int>('dartbrew', 'test')
+      ..addCommand(
+        createCommand(
+          sdkDir: () => sdk.root.path,
+          start:
+              (
+                exe,
+                args, {
+                workingDirectory,
+                environment,
+                mode = ProcessStartMode.normal,
+              }) => startStub(exe, args),
+        ),
+      );
+    final code = await runner.run(['create', root.path]);
+    expect(code, 7);
+    expect(sdk.calls('dart'), [
+      ['pub', 'get'],
+    ]);
+  });
+
   test(
     '-t console and --offline forward cleanly; unknown template fails',
     () async {

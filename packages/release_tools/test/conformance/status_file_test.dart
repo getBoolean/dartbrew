@@ -138,6 +138,121 @@ corelib/other_test: Skip # [out-of-scope] Unrelated suite.
       },
     );
 
+    test('last matching active rule overrides earlier rules', () {
+      final status = StatusFile.parse('''
+corelib/target_test: Skip # [out-of-scope] Earlier skip.
+[ \$mode == aot ]
+corelib/target_test: Fail # [resource-limit] AOT failure.
+[ \$mode == jit ]
+corelib/target_test: Pass
+''');
+      expect(
+        status
+            .match(
+              'corelib/target_test',
+              mode: ConformanceMode.aot,
+              environment: ConformanceEnvironment.hardware,
+            )
+            ?.expectedOutcomes,
+        [ExpectedOutcome.fail],
+      );
+      expect(
+        status
+            .match(
+              'corelib/target_test',
+              mode: ConformanceMode.jit,
+              environment: ConformanceEnvironment.hardware,
+            )
+            ?.expectedOutcomes,
+        [ExpectedOutcome.pass],
+      );
+    });
+
+    test('supports != operator and && binding tighter than ||', () {
+      final status = StatusFile.parse('''
+[ \$mode != jit && \$environment == hardware || \$mode == jit && \$environment != hardware ]
+corelib/combo_test: Fail # [out-of-scope] XOR condition.
+''');
+      expect(
+        status.match(
+          'corelib/combo_test',
+          mode: ConformanceMode.aot,
+          environment: ConformanceEnvironment.hardware,
+        ),
+        isNotNull,
+      );
+      expect(
+        status.match(
+          'corelib/combo_test',
+          mode: ConformanceMode.jit,
+          environment: ConformanceEnvironment.azahar,
+        ),
+        isNotNull,
+      );
+      expect(
+        status.match(
+          'corelib/combo_test',
+          mode: ConformanceMode.aot,
+          environment: ConformanceEnvironment.azahar,
+        ),
+        isNull,
+      );
+      expect(
+        status.match(
+          'corelib/combo_test',
+          mode: ConformanceMode.jit,
+          environment: ConformanceEnvironment.hardware,
+        ),
+        isNull,
+      );
+    });
+
+    test(
+      'rejects malformed section headers and dangling boolean operators',
+      () {
+        for (final bad in [
+          '[ \$mode == aot\ncorelib/a: Pass',
+          '[]\ncorelib/a: Pass',
+          '[   ]\ncorelib/a: Pass',
+          '[ \$mode == aot || ]\ncorelib/a: Pass',
+          '[ \$mode == aot && ]\ncorelib/a: Pass',
+          '[ || \$mode == aot ]\ncorelib/a: Pass',
+          '[ \$mode == aot || \$mode == bogus ]\ncorelib/a: Pass',
+        ]) {
+          expect(
+            () => StatusFile.parse(bad),
+            throwsFormatException,
+            reason: bad,
+          );
+        }
+      },
+    );
+
+    test(
+      'findStaleRules detects unmatched @shared-object/ and @vm-option/ rules',
+      () {
+        final status = StatusFile.parse('''
+@shared-object/active_lib: Skip # [out-of-scope] Used shared object.
+@shared-object/stale_lib: Skip # [out-of-scope] Unused shared object.
+@vm-option/--active-flag: Skip # [out-of-scope] Used vm option.
+@vm-option/--stale-flag: Skip # [out-of-scope] Unused vm option.
+''');
+        final stale = status.findStaleRules(
+          discoveredTestIds: const [
+            'ffi/example_test',
+            '@shared-object/active_lib',
+            '@vm-option/--active-flag',
+          ],
+          mode: ConformanceMode.aot,
+          environment: ConformanceEnvironment.hardware,
+        );
+        expect(stale.map((r) => r.pattern), [
+          '@shared-object/stale_lib',
+          '@vm-option/--stale-flag',
+        ]);
+      },
+    );
+
     test('repository test/conformance/ctr.status parses cleanly', () {
       final repoRoot = p.normalize(p.join(Directory.current.path, '..', '..'));
       final file = File(p.join(repoRoot, 'test', 'conformance', 'ctr.status'));

@@ -14,6 +14,29 @@ import 'support/test_folder.dart';
 
 String _sha(String text) => sha256.convert(utf8.encode(text)).toString();
 
+void _createDirectoryLink(String linkPath, String targetPath) {
+  if (Platform.isWindows) {
+    final result = Process.runSync('cmd', [
+      '/c',
+      'mklink',
+      '/J',
+      linkPath.replaceAll('/', Platform.pathSeparator),
+      targetPath.replaceAll('/', Platform.pathSeparator),
+    ]);
+    if (result.exitCode != 0) {
+      throw ProcessException('cmd', ['mklink', '/J'], '${result.stderr}');
+    }
+  } else {
+    Link(linkPath).createSync(targetPath);
+  }
+  addTearDown(() {
+    if (FileSystemEntity.typeSync(linkPath, followLinks: false) ==
+        FileSystemEntityType.link) {
+      Link(linkPath).deleteSync();
+    }
+  });
+}
+
 const _head = 'abcdef0123456789abcdef0123456789abcdef01';
 const _snapshotHash = '0123456789abcdef0123456789abcdef';
 const _versionSource =
@@ -194,6 +217,41 @@ void main() {
       expect(graph.readAsStringSync(), _graph);
       expect(osSource.readAsStringSync(), _osSource);
       expect(helper.existsSync(), isFalse);
+    });
+
+    test('restores overlaid sources when build throws', () async {
+      await expectLater(
+        withProducerOverlay(
+          Directory(p.join(root.path, 'sdk')),
+          stableSort,
+          (_) async => throw StateError('simulated build failure'),
+        ),
+        throwsA(isA<StateError>()),
+      );
+      expect(graph.readAsStringSync(), _graph);
+      expect(osSource.readAsStringSync(), _osSource);
+      expect(helper.existsSync(), isFalse);
+    });
+
+    test('refuses overlay when ctr_stable_sort.c already exists', () async {
+      helper.writeAsStringSync('existing helper');
+      await expectLater(
+        withProducerOverlay(
+          Directory(p.join(root.path, 'sdk')),
+          stableSort,
+          (_) async => fail('build callback must not run'),
+        ),
+        throwsA(
+          isA<PrecompilerFailure>().having(
+            (failure) => failure.message,
+            'message',
+            contains('already exists'),
+          ),
+        ),
+      );
+      expect(helper.readAsStringSync(), 'existing helper');
+      expect(graph.readAsStringSync(), _graph);
+      expect(osSource.readAsStringSync(), _osSource);
     });
 
     test('preserves a foreign edit made during the build', () async {
@@ -465,6 +523,169 @@ void main() {
         );
       }
       expect(stages, isEmpty);
+    });
+
+    test('refuses mismatched args.gn in a reused work directory', () async {
+      buildDirectory.createSync(recursive: true);
+      File(
+        p.join(buildDirectory.path, 'args.gn'),
+      ).writeAsStringSync('target_os = "wrong"\n');
+      await expectLater(
+        buildPrecompiler(request, run: fakeTools),
+        throwsA(
+          isA<PrecompilerFailure>().having(
+            (failure) => failure.message,
+            'message',
+            contains('differ'),
+          ),
+        ),
+      );
+      expect(stages, ['verify-checkout']);
+    });
+
+    test(
+      'passes Windows clang-cl flags and macOS xcrun/SDKROOT wrapper flags',
+      () async {
+        Future<void> runHost(Host targetHost) async {
+          final hostRoot = testFolder('precompiler-${targetHost.id}-');
+          File w(String relative, String content) =>
+              File(p.join(hostRoot.path, relative))
+                ..createSync(recursive: true)
+                ..writeAsStringSync(content);
+          final suffix = targetHost.executableSuffix;
+          final osDir = targetHost.os == HostOs.windows
+              ? 'win-x64'
+              : 'mac-arm64';
+          final ccName = targetHost.os == HostOs.windows
+              ? 'clang-cl.exe'
+              : 'clang';
+          w('repository/toolchain/native_kernel.dart', 'driver');
+          w('repository/toolchain/ctr_cc_wrapper.c', 'wrapper source');
+          w('repository/release/native_stable_sort.c', 'stable sort');
+          w('sdk/runtime/bin/BUILD.gn', _graph);
+          w('sdk/runtime/vm/os_macos.cc', _osSource);
+          w('sdk/buildtools/gn$suffix', 'gn binary');
+          w('sdk/buildtools/ninja/ninja$suffix', 'ninja binary');
+          w('sdk/buildtools/$osDir/clang/bin/$ccName', 'clang binary');
+          w('sdk/tools/sdks/dart-sdk/bin/dart$suffix', 'dart binary');
+          w('sdk/tools/sdks/dart-sdk/version', '3.14.0');
+          final manifest = w(
+            'versions.json',
+            jsonEncode({
+              'patches': <Object>[],
+              'dependencies': {
+                'gn': {
+                  'revision': 'gn-revision',
+                  'hosts': {
+                    targetHost.id: {
+                      'package': 'gn/gn/${targetHost.id}',
+                      'binary_sha256': _sha('gn binary'),
+                    },
+                  },
+                },
+                'clang': {'revision': 'clang-revision'},
+                'ninja': {'version': '1.12.1'},
+              },
+            }),
+          );
+          final work = Directory(p.join(hostRoot.path, 'work'))..createSync();
+          final buildDir = Directory(p.join(work.path, 'native-build'));
+          final hostRequest = PrecompilerRequest(
+            host: targetHost,
+            repository: Directory(p.join(hostRoot.path, 'repository')),
+            source: Directory(p.join(hostRoot.path, 'sdk')),
+            depotTools: Directory(p.join(hostRoot.path, 'depot_tools')),
+            work: work,
+            output: Directory(p.join(hostRoot.path, 'output')),
+            manifest: manifest,
+            python: 'python3',
+            jobs: 2,
+          );
+          final recorded = <String, (String exe, List<String> args)>{};
+          await buildPrecompiler(
+            hostRequest,
+            run: (exe, args, stage, {workingDirectory, environment}) async {
+              recorded[stage] = (exe, args);
+              void log(String text) =>
+                  File(p.join(work.path, '$stage.log')).writeAsStringSync(text);
+              void produce(String path, String content) => File(path)
+                ..createSync(recursive: true)
+                ..writeAsStringSync(content);
+              switch (stage) {
+                case 'verify-checkout' || 'reverify-checkout':
+                  log('{"head": "$_head", "inputs": {}}\n');
+                case 'clang-version':
+                  log('clang version 20.0.0\n');
+                case 'ninja-version':
+                  log('1.12.1\n');
+                case 'gn-defines':
+                  log(
+                    'DART_TARGET_OS_CTR\nTARGET_ARCH_ARM\nDART_TARGET_ARMV6K\n',
+                  );
+                case 'ninja':
+                  produce(p.join(buildDir.path, 'gen_snapshot$suffix'), 'snap');
+                  produce(
+                    p.join(buildDir.path, 'gen/runtime/version.cc'),
+                    _versionSource,
+                  );
+                case 'gen-snapshot-version':
+                  log('Dart SDK version: 3.14.0 (ctr)\n');
+                case 'ctr-kernel':
+                  produce(args[args.indexOf('-o') + 1], 'kernel');
+                case 'macos-sdk-path':
+                  log('/Library/Developer/MacOSX.sdk\n');
+                case 'ctr-cc-wrapper':
+                  final outArg = args.contains('-o')
+                      ? args[args.indexOf('-o') + 1]
+                      : args
+                            .firstWhere((a) => a.startsWith('/Fe:'))
+                            .substring(4);
+                  produce(outArg, 'wrapper');
+              }
+            },
+          );
+          final (wrapperExe, wrapperArgs) = recorded['ctr-cc-wrapper']!;
+          if (targetHost.os == HostOs.windows) {
+            expect(p.basename(wrapperExe), 'clang-cl.exe');
+            expect(wrapperArgs, containsAll(['/nologo', '/O2', '/W3']));
+            expect(wrapperArgs.any((a) => a.startsWith('/Fe:')), isTrue);
+            expect(recorded.containsKey('macos-sdk-path'), isFalse);
+          } else {
+            expect(wrapperArgs, contains('-mmacosx-version-min=14.0'));
+            final sysrootIndex = wrapperArgs.indexOf('-isysroot');
+            expect(sysrootIndex, greaterThanOrEqualTo(0));
+            expect(wrapperArgs[sysrootIndex + 1], isNotEmpty);
+          }
+        }
+
+        await runHost(Host.windowsX64);
+        await runHost(Host.macosArm64);
+      },
+    );
+
+    test('rejects symlink/junction inside host-dart during copy', () async {
+      final outside = Directory(p.join(root.path, 'outside'))..createSync();
+      File(p.join(outside.path, 'extra.txt')).writeAsStringSync('outside');
+      final linkPath = p.join(
+        root.path,
+        'sdk',
+        'tools',
+        'sdks',
+        'dart-sdk',
+        'linked_dir',
+      );
+      _createDirectoryLink(linkPath, outside.path);
+
+      await expectLater(
+        buildPrecompiler(request, run: fakeTools),
+        throwsA(
+          isA<PrecompilerFailure>().having(
+            (failure) => failure.message,
+            'message',
+            contains('unexpected link in host SDK'),
+          ),
+        ),
+      );
     });
   });
 

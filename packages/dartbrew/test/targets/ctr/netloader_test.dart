@@ -61,6 +61,68 @@ void main() {
         ),
       );
     });
+
+    test(
+      'ignores non-boot3ds UDP noise and survives an unbindable interface',
+      () async {
+        final noiseReplyPort = await freeUdpPort();
+        final noisePort = await freeUdpPort();
+        final noiseResponder = await RawDatagramSocket.bind(
+          InternetAddress.loopbackIPv4,
+          noisePort,
+        );
+        addTearDown(noiseResponder.close);
+        var noisePings = 0;
+        final noiseSub = noiseResponder.listen((event) {
+          if (event != RawSocketEvent.read) return;
+          final datagram = noiseResponder.receive();
+          if (datagram == null) return;
+          noisePings++;
+          noiseResponder.send(
+            ascii.encode('not-boot3ds'),
+            datagram.address,
+            noiseReplyPort,
+          );
+        });
+        addTearDown(noiseSub.cancel);
+
+        final noiseClient = NetloaderClient(
+          port: noisePort,
+          replyPort: noiseReplyPort,
+          receiveAddress: InternetAddress.loopbackIPv4,
+          broadcastAddress: InternetAddress.loopbackIPv4,
+          interfaceAddresses: () async => [InternetAddress.loopbackIPv4],
+        );
+        expect(
+          await noiseClient
+              .discover(const Duration(milliseconds: 350))
+              .toList(),
+          isEmpty,
+        );
+        expect(noisePings, greaterThanOrEqualTo(1));
+
+        final replyPort = await freeUdpPort();
+        final console = await FakeConsoleResponder.start(replyPort);
+        addTearDown(console.close);
+        final client = NetloaderClient(
+          port: console.port,
+          replyPort: replyPort,
+          receiveAddress: InternetAddress.loopbackIPv4,
+          broadcastAddress: InternetAddress.loopbackIPv4,
+          // TEST-NET-1 (192.0.2.1) is not a local address so binding it fails.
+          interfaceAddresses: () async => [
+            InternetAddress('192.0.2.1'),
+            InternetAddress.loopbackIPv4,
+          ],
+        );
+        final found = await client
+            .discover(const Duration(milliseconds: 450))
+            .toList();
+
+        expect(found.map((a) => a.address), ['127.0.0.1']);
+        expect(console.pings, greaterThanOrEqualTo(1));
+      },
+    );
   });
 
   group('upload', () {
@@ -172,6 +234,60 @@ void main() {
             (e) => e.message,
             'message',
             contains('Lost the connection'),
+          ),
+        ),
+      );
+    });
+
+    test('fails cleanly when the console closes mid-int32 ack', () async {
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(server.close);
+      final acceptSub = server.listen((socket) async {
+        socket.done.ignore();
+        final input = StreamIterator(socket);
+        final pending = <int>[];
+        Future<List<int>> take(int n) async {
+          while (pending.length < n) {
+            if (!await input.moveNext()) {
+              throw StateError('Client closed before sending header');
+            }
+            pending.addAll(input.current);
+          }
+          final bytes = pending.sublist(0, n);
+          pending.removeRange(0, n);
+          return bytes;
+        }
+
+        try {
+          // Consume nameLen, name, and fileSize so the client enters ack().
+          final nameLen = ByteData.sublistView(
+            Uint8List.fromList(await take(4)),
+          ).getInt32(0, Endian.little);
+          await take(nameLen);
+          await take(4);
+          // Send only 2 bytes of the 4-byte little-endian ack, then close.
+          socket.add([0x00, 0x00]);
+          await socket.flush();
+          await socket.close();
+        } finally {
+          await input.cancel();
+          socket.destroy();
+        }
+      });
+      addTearDown(acceptSub.cancel);
+
+      await expectLater(
+        loopbackClient(
+          port: server.port,
+        ).upload(InternetAddress.loopbackIPv4, app([1, 2, 3])),
+        throwsA(
+          isA<DartbrewException>().having(
+            (e) => e.message,
+            'message',
+            allOf(
+              contains('Lost the connection'),
+              contains('connection closed'),
+            ),
           ),
         ),
       );

@@ -22,6 +22,7 @@ FetchJson recordedFetch({
   Object? Function(List<Object?>)? libctru,
   Object? Function(List<Object?>)? commits,
   Object? Function(List<Object?>)? tags,
+  Object? Function(Uri url)? dart,
 }) => (url) async {
   Object? edited(String name, Object? Function(List<Object?>)? edit) {
     final response = recorded(name);
@@ -29,7 +30,8 @@ FetchJson recordedFetch({
   }
 
   return switch (url.host) {
-    'storage.googleapis.com' => recorded('dart_beta_version.json'),
+    'storage.googleapis.com' =>
+      dart == null ? recorded('dart_beta_version.json') : dart(url),
     'hub.docker.com' => {
       ...recorded('devkitarm_tags.json') as Map<String, Object?>,
       if (tags != null)
@@ -135,6 +137,52 @@ void main() {
       ));
     });
 
+    test('checks stable and dev Dart channels and skips libctru drafts and '
+        'prereleases', () async {
+      expect(dartChannel('3.14.0'), 'stable');
+      expect(dartChannel('3.14.0-100.0.dev'), 'dev');
+      expect(dartChannel('3.14.0-100.0.beta'), 'beta');
+
+      final requestedDartUrls = <Uri>[];
+      for (final (version, channel) in [
+        ('3.14.0', 'stable'),
+        ('3.14.0-100.0.dev', 'dev'),
+      ]) {
+        requestedDartUrls.clear();
+        final customPins = Pins.parse(
+          versionsText.replaceFirst('3.14.0-315.3.beta', version),
+        );
+        final result = await checkUpstream(
+          customPins,
+          recordedFetch(
+            dart: (url) {
+              requestedDartUrls.add(url);
+              return {'version': version, 'date': '2026-11-01'};
+            },
+            libctru: (releases) => [
+              {
+                'tag_name': 'v9.9.9-draft',
+                'draft': true,
+                'prerelease': false,
+                'published_at': '2026-12-01T00:00:00Z',
+              },
+              {
+                'tag_name': 'v9.9.9-rc1',
+                'draft': false,
+                'prerelease': true,
+                'published_at': '2026-12-01T00:00:00Z',
+              },
+              ...releases,
+            ],
+          ),
+        );
+        expect(requestedDartUrls.single.path, contains('/channels/$channel/'));
+        expect(result.dartChannel, channel);
+        expect(result.isDartCurrent, isTrue);
+        expect(result.libctru.version, '2.7.1');
+      }
+    });
+
     test('names the source that cannot be read', () async {
       final failing = recordedFetch();
       await expectLater(
@@ -174,6 +222,29 @@ void main() {
             (e) => e.reason,
             'reason',
             'HTTP 403: rate limited',
+          ),
+        ),
+      );
+    });
+
+    test('reports a non-JSON HTTP 200 response as unavailable', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(server.close);
+      server.listen(
+        (request) => request.response
+          ..statusCode = HttpStatus.ok
+          ..write('<html>not json</html>')
+          ..close(),
+      );
+      final client = upstreamHttpClient();
+      addTearDown(client.close);
+      await expectLater(
+        httpFetchJson(client)(Uri.parse('http://127.0.0.1:${server.port}/')),
+        throwsA(
+          isA<UpstreamUnavailable>().having(
+            (e) => e.reason,
+            'reason',
+            startsWith('not JSON:'),
           ),
         ),
       );
@@ -249,6 +320,34 @@ void main() {
         (pin.digest, pin.devkitArm, pin.libctru, pin.gcc),
         (newPin.digest, 'r69-1', '2.7.2-1', '16.2.0'),
       );
+    });
+
+    test('rejects malformed parseImageVersions and rewriteContainerPin inputs', () {
+      for (final incomplete in [
+        '',
+        'devkitARM r69-1\nlibctru 2.7.2-1\n',
+        'devkitARM r69-1\n16.2.0\n',
+        'libctru 2.7.2-1\n16.2.0\n',
+      ]) {
+        expect(
+          () => parseImageVersions(newPin.digest, incomplete),
+          throwsFormatException,
+          reason: incomplete,
+        );
+      }
+      for (final badJson in [
+        '{}',
+        '{"container": {',
+        '{"container": {"image": "a", "devkitARM": "r1"}}',
+        '{"container": {"image": "a", "devkitARM": "r1", "gcc": "1", "libctru": "2"}, '
+            '"container": {"image": "a", "devkitARM": "r1", "gcc": "1", "libctru": "2"}}',
+      ]) {
+        expect(
+          () => rewriteContainerPin(badJson, newPin),
+          throwsFormatException,
+          reason: badJson,
+        );
+      }
     });
 
     test('an unknown component exits with a usage error naming the valid '

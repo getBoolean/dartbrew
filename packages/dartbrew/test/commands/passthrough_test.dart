@@ -88,10 +88,13 @@ void main() {
         (['help', 'format'], ['format', '--help']),
         (['help', 'pub', 'add'], ['pub', 'add', '--help']),
         (['--sdk', '/ignored', 'help', 'pub', 'get'], ['pub', 'get', '--help']),
+        (['--sdk=/ignored', 'help', 'pub', 'get'], ['pub', 'get', '--help']),
       ]) {
         final normalized = forwardHelpArguments(args);
         if (args.first == '--sdk') {
           expect(normalized, ['--sdk', '/ignored', ...expected]);
+        } else if (args.first.startsWith('--sdk=')) {
+          expect(normalized, ['--sdk=/ignored', ...expected]);
         } else {
           final r = await run(args);
           expect(r.sdk.calls('dart'), [expected]);
@@ -145,6 +148,10 @@ void main() {
       unsupportedInvocationMessage(['--sdk', '/x', 'hello.dart']),
       contains('dartbrew run hello.dart'),
     );
+    expect(
+      unsupportedInvocationMessage(['--sdk=/x', 'hello.dart']),
+      contains('dartbrew run hello.dart'),
+    );
     expect(unsupportedInvocationMessage(['format', 'hello.dart']), isNull);
     expect(unsupportedInvocationMessage(['--version']), isNull);
     expect(unsupportedInvocationMessage([]), isNull);
@@ -180,6 +187,13 @@ void main() {
     expect(sdk.calls('dart'), [
       ['pub', 'get'],
     ]);
+    final equalsCode = await runner.run([
+      '--sdk=${sdk.root.path}',
+      'pub',
+      'deps',
+    ]);
+    expect(equalsCode, 0);
+    expect(sdk.calls('dart').last, ['pub', 'deps']);
   });
 
   test('without an injected SDK directory, the SDK next to the running '

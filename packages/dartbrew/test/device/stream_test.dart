@@ -208,4 +208,72 @@ void main() {
       },
     );
   });
+
+  group('line limits and encoding resilience', () {
+    test('accepts exact maxLineLength with CRLF and rejects maxLineLength + 1 '
+        'with LF', () {
+      final exactPrefix =
+          '${RuntimeLineParser.prefix}{"event":"output","text":"';
+      const suffix = '"}';
+      final exactFiller =
+          'a' *
+          (RuntimeLineParser.maxLineLength -
+              exactPrefix.length -
+              suffix.length);
+      final exactLine = '$exactPrefix$exactFiller$suffix';
+      expect(exactLine.length, RuntimeLineParser.maxLineLength);
+
+      final parser = RuntimeLineParser();
+      final accepted = [
+        ...parser.feed(utf8.encode('$exactLine\r\n')),
+        ...parser.close(),
+      ];
+      expect(accepted, hasLength(1));
+      final record = accepted.single as RuntimeRecord;
+      expect(record.fields['text'], exactFiller);
+
+      final tooLongLine = '$exactPrefix${exactFiller}b$suffix';
+      expect(tooLongLine.length, RuntimeLineParser.maxLineLength + 1);
+      final parser2 = RuntimeLineParser();
+      final rejected = [
+        ...parser2.feed(utf8.encode('$tooLongLine\n')),
+        ...parser2.close(),
+      ];
+      expect(rejected, [isA<MalformedRecord>()]);
+    });
+
+    test('overflow mid-continuation resets cleanly for subsequent records', () {
+      final parser = RuntimeLineParser(expectedRunId: runId);
+      final oversized =
+          '${RuntimeLineParser.prefix}${'x' * (RuntimeLineParser.maxLineLength + 10)}\n';
+      final emitted = <RuntimeLine>[
+        ...parser.feed(utf8.encode('${output('dropped-', continues: true)}\n')),
+        ...parser.feed(utf8.encode(oversized)),
+        ...parser.feed(utf8.encode('${output('fresh')}\n')),
+        ...parser.close(),
+      ];
+      expect(emitted, hasLength(2));
+      expect(emitted.first, isA<MalformedRecord>());
+      final kept = emitted.last as RuntimeRecord;
+      expect(kept.fields['text'], 'fresh');
+    });
+
+    test('handles invalid UTF-8 bytes without crashing', () {
+      final parser = RuntimeLineParser();
+      final invalidBytes = <int>[
+        ...utf8.encode('${RuntimeLineParser.prefix}{"event":"output","text":"'),
+        0xff,
+        0xfe,
+        ...utf8.encode('"}\n'),
+        0xc0,
+        0xaf,
+        0x0a,
+        ...utf8.encode('${output('after-invalid')}\n'),
+      ];
+      final emitted = [...parser.feed(invalidBytes), ...parser.close()];
+      expect(emitted, hasLength(2));
+      expect((emitted.first as RuntimeRecord).fields['text'], '\ufffd\ufffd');
+      expect((emitted.last as RuntimeRecord).fields['text'], 'after-invalid');
+    });
+  });
 }

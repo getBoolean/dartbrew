@@ -288,10 +288,254 @@ void InvalidUtf8Sanitized() {
   assert(report.Begin(run, journal, build));
   const char raw[] = {'a', '\xFF', '\x80', 'b', '\n'};
   report.Stdio(1, raw, sizeof(raw));
+
+  // Overlong 2-, 3-, and 4-byte UTF-8 encodings.
+  const char overlong2[] = {'\xC0', '\xAF', '\xC1', '\xBF', '\n'};
+  report.Stdio(1, overlong2, sizeof(overlong2));
+  const char overlong3[] = {'\xE0', '\x80', '\xAF', '\n'};
+  report.Stdio(1, overlong3, sizeof(overlong3));
+  const char overlong4[] = {'\xF0', '\x80', '\x80', '\xAF', '\n'};
+  report.Stdio(1, overlong4, sizeof(overlong4));
+
+  // UTF-8 surrogates (U+D800 and U+DFFF).
+  const char surrogates[] = {'\xED', '\xA0', '\x80', '\xED', '\xBF', '\xBF', '\n'};
+  report.Stdio(1, surrogates, sizeof(surrogates));
+
+  // Code point above U+10FFFF (U+110000).
+  const char above_max[] = {'\xF4', '\x90', '\x80', '\x80', '\n'};
+  report.Stdio(1, above_max, sizeof(above_max));
+
+  // Truncated multi-byte sequences at end of record.
+  const char trunc2[] = {'x', '\xC3', '\n'};
+  report.Stdio(1, trunc2, sizeof(trunc2));
+  const char trunc3[] = {'y', '\xE2', '\x82', '\n'};
+  report.Stdio(1, trunc3, sizeof(trunc3));
+  const char trunc4[] = {'z', '\xF0', '\x9F', '\x98', '\n'};
+  report.Stdio(1, trunc4, sizeof(trunc4));
+
+  // Valid 2-, 3-, and 4-byte UTF-8 sequences pass through unchanged.
+  const char valid_utf8[] = "\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80\n";
+  report.Stdio(1, valid_utf8, sizeof(valid_utf8) - 1);
+
   assert(report.End(passed, true) == ctr::Outcome::pass);
-  assert(Contents(journal).find(OutputRecord("a\xEF\xBF\xBD\xEF\xBF\xBD" "b")) !=
-         std::string::npos);
+  const std::string rep = "\xEF\xBF\xBD";
+  const std::string out = Contents(journal);
+  assert(out.find(OutputRecord("a" + rep + rep + "b")) != std::string::npos);
+  assert(out.find(OutputRecord(rep + rep + rep + rep)) != std::string::npos);
+  assert(out.find(OutputRecord(rep + rep + rep)) != std::string::npos);
+  assert(out.find(OutputRecord(rep + rep + rep + rep + rep + rep)) != std::string::npos);
+  assert(out.find(OutputRecord("x" + rep)) != std::string::npos);
+  assert(out.find(OutputRecord("y" + rep + rep)) != std::string::npos);
+  assert(out.find(OutputRecord("z" + rep + rep + rep)) != std::string::npos);
+  assert(out.find(OutputRecord("\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80")) != std::string::npos);
   fclose(journal);
+}
+
+void ReadLineEdgeCases() {
+  ctr::RunConfig run;
+  // CRLF line endings are stripped cleanly for schema 2 and host=.
+  const std::string crlf =
+      "schema=2\r\nrun_id=" + run_id + "\r\nfixture=hello\r\nmode=jit\r\n"
+      "compatibility=" + hash + "\r\nartifact_sha256=" + hash + "\r\n"
+      "build_id=" + hash + "\r\nenvironment=host\r\nhost=127.0.0.1:17491\r\n";
+  assert(Read(crlf, &run));
+  assert(run.schema == "2" && run.run_id == run_id && run.fixture == "hello" &&
+         run.mode == "jit" && run.environment == "host" && run.host &&
+         run.port == 17491);
+
+  // Exact kMaxConfigLine (4096) bytes before LF is accepted by ReadConfig
+  // (and later rejected by Report::Begin as an invalid run_id).
+  const std::string prefix = "run_id=";
+  const std::string exact_line =
+      "schema=2\n" + prefix + std::string(ctr::kMaxConfigLine - prefix.size(), 'b') +
+      "\nfixture=hello\nmode=jit\ncompatibility=" + hash +
+      "\nartifact_sha256=" + hash + "\nbuild_id=" + hash + "\nenvironment=host\n";
+  assert(Read(exact_line, &run));
+  assert(run.run_id.size() == ctr::kMaxConfigLine - prefix.size());
+
+  // kMaxConfigLine + 1 (4097) bytes before LF is rejected by ReadLine.
+  const std::string overlong_line =
+      "schema=2\n" + prefix + std::string(ctr::kMaxConfigLine - prefix.size() + 1, 'b') +
+      "\nfixture=hello\nmode=jit\ncompatibility=" + hash +
+      "\nartifact_sha256=" + hash + "\nbuild_id=" + hash + "\nenvironment=host\n";
+  assert(!Read(overlong_line, &run));
+
+  // Missing trailing LF on the last line is rejected.
+  const std::string no_trailing_lf = Identity("1").substr(0, Identity("1").size() - 1);
+  assert(!Read(no_trailing_lf, &run));
+}
+
+void Base64UrlAndJsonArgsEdgeCases() {
+  ctr::RunConfig run;
+  // Valid base64url characters '-' (62) and '_' (63): [">"] -> WyI-Il0, ["?"] -> WyI_Il0.
+  assert(Read(Identity("2") + "args=WyI-Il0\n", &run));
+  assert(run.args == std::vector<std::string>{">"});
+  assert(Read(Identity("2") + "args=WyI_Il0\n", &run));
+  assert(run.args == std::vector<std::string>{"?"});
+
+  // Valid JSON standard escapes: \" \\ \/ \b \f \n \r \t.
+  // JSON: ["\"\\\/\b\f\n\r\t"]
+  assert(Read(Identity("2") + "args=WyJcIlxcXC9cYlxmXG5cclx0Il0\n", &run));
+  assert(run.args.size() == 1);
+  assert(run.args[0] == std::string("\"\\/\b\f\n\r\t", 8));
+
+  // DecodeBase64Url rejections: rem == 1, non-zero trailing bits for rem == 2
+  // and rem == 3, and standard base64 characters '+', '/', '='.
+  const char* bad_encoded[] = {
+      "A",          // rem == 1
+      "W10AA",      // rem == 1
+      "WyIiXR",     // rem == 2 with non-zero trailing bits (valid is WyIiXQ -> [""])
+      "WyJhIl1",    // rem == 3 with non-zero trailing bits (valid is WyJhIl0 -> ["a"])
+      "WyI+Il0",    // '+' rejected (must be '-')
+      "WyI/Il0",    // '/' rejected (must be '_')
+      "W10=",       // '=' padding rejected
+  };
+  for (const char* bad : bad_encoded) {
+    assert(!Read(Identity("2") + "args=" + bad + "\n", &run));
+  }
+
+  // DecodeJsonStringArray rejections: invalid UTF-8, unescaped < 0x20,
+  // trailing comma, trailing garbage, lone low surrogate, broken surrogate pair.
+  const char* bad_json_args[] = {
+      "WyL_Il0",                   // ["\xFF"] invalid UTF-8
+      "WyJhCmIiXQ",                // ["a\nb"] unescaped LF
+      "WyJhAQIiXQ",                // ["a\x01\x02"] unescaped control bytes
+      "WyJhIixd",                  // ["a",] trailing comma
+      "W114",                      // []x trailing garbage
+      "WyJhIl0gZ2FyYmFnZQ",        // ["a"] garbage
+      "WyJcdURDMDAiXQ",            // ["\uDC00"] lone low surrogate
+      "WyJcdUQ4MDBcdTAwNDEiXQ",    // ["\uD800\u0041"] broken surrogate pair
+      "WyJcdUQ4MDBhYmMiXQ",        // ["\uD800abc"] missing low surrogate
+      "WyJhYmM",                   // ["abc unterminated string
+      "WyJceCJd",                  // ["\x"] unknown escape
+  };
+  for (const char* bad : bad_json_args) {
+    assert(!Read(Identity("2") + "args=" + bad + "\n", &run));
+  }
+}
+
+void ReportStateAndEndEdgeCases() {
+  ctr::RunConfig run;
+  assert(Read(Identity("2"), &run));
+
+  // Output before Begin marks the report failed so Begin returns false.
+  {
+    FILE* journal = tmpfile();
+    ctr::Report report;
+    report.Output("too early");
+    assert(!report.Begin(run, journal, build));
+    assert(report.End(passed, true) == ctr::Outcome::fail);
+    fclose(journal);
+  }
+
+  // Stdio before Begin marks the report failed so Begin returns false.
+  {
+    FILE* journal = tmpfile();
+    ctr::Report report;
+    report.Stdio(1, "too early\n", 10);
+    assert(!report.Begin(run, journal, build));
+    fclose(journal);
+  }
+
+  // Stdio on invalid fd emits nothing and fails the run at End.
+  for (int bad_fd : {-1, 0, 3}) {
+    FILE* journal = tmpfile();
+    ctr::Report report;
+    assert(report.Begin(run, journal, build));
+    const long after_begin = ftell(journal);
+    report.Stdio(bad_fd, "bad\n", 4);
+    assert(ftell(journal) == after_begin);
+    assert(report.End(passed, true) == ctr::Outcome::fail);
+    assert(Contents(journal).find("\"outcome\":\"fail\"") != std::string::npos);
+    fclose(journal);
+  }
+
+  // Output and Stdio after End write nothing further to the journal.
+  {
+    FILE* journal = tmpfile();
+    ctr::Report report;
+    assert(report.Begin(run, journal, build));
+    assert(report.End(passed, true) == ctr::Outcome::pass);
+    const long after_end = ftell(journal);
+    report.Output("late print");
+    report.Stdio(1, "late stdout\n", 12);
+    report.Stdio(2, "late stderr\n", 12);
+    assert(ftell(journal) == after_end);
+    fclose(journal);
+  }
+
+  // End(..., cleanup=false) never emits outcome:pass with cleanup:fail.
+  {
+    FILE* journal = tmpfile();
+    ctr::Report report;
+    assert(report.Begin(run, journal, build));
+    assert(report.End(passed, false) == ctr::Outcome::fail);
+    const std::string text = Contents(journal);
+    assert(text.find("\"name\":\"cleanup\",\"status\":\"fail\"") != std::string::npos);
+    assert(text.find("\"outcome\":\"fail\"") != std::string::npos);
+    assert(text.find("\"outcome\":\"pass\"") == std::string::npos);
+    fclose(journal);
+  }
+
+  // End({Outcome::incomplete}, true) emits cleanup:pass and outcome:incomplete.
+  {
+    FILE* journal = tmpfile();
+    ctr::Report report;
+    assert(report.Begin(run, journal, build));
+    assert(report.End({ctr::Outcome::incomplete, std::nullopt}, true) ==
+           ctr::Outcome::incomplete);
+    const std::string text = Contents(journal);
+    assert(text.find("\"name\":\"cleanup\",\"status\":\"pass\"") != std::string::npos);
+    assert(text.find("\"outcome\":\"incomplete\"") != std::string::npos);
+    assert(text.find("exit_code") == std::string::npos);
+    fclose(journal);
+  }
+
+  // End({Outcome::incomplete}, false) degrades to fail.
+  {
+    FILE* journal = tmpfile();
+    ctr::Report report;
+    assert(report.Begin(run, journal, build));
+    assert(report.End({ctr::Outcome::incomplete, std::nullopt}, false) ==
+           ctr::Outcome::fail);
+    const std::string text = Contents(journal);
+    assert(text.find("\"name\":\"cleanup\",\"status\":\"fail\"") != std::string::npos);
+    assert(text.find("\"outcome\":\"fail\"") != std::string::npos);
+    fclose(journal);
+  }
+}
+
+void LaunchEncodeEdgeCases() {
+  uint32_t block[ctr::kArgBytes / 4];
+
+  // Exact fit: 4-byte count + "sdmc:" (5) + path (1014) + NUL (1) == 1024.
+  ctr::Launch exact_path = {std::string(1014, 'p'), {}};
+  assert(exact_path.encode(block));
+  assert(block[0] == 1);
+
+  // One byte over kArgBytes via path is rejected.
+  ctr::Launch overflow_path = {std::string(1015, 'p'), {}};
+  assert(!overflow_path.encode(block));
+
+  // Exact fit via path + arg: 4 + (5 + 4 + 1) + (1009 + 1) == 1024.
+  ctr::Launch exact_arg = {"/a.x", {std::string(1009, 'q')}};
+  assert(exact_arg.encode(block));
+  assert(block[0] == 2);
+
+  // One byte over kArgBytes via arg is rejected.
+  ctr::Launch overflow_arg = {"/a.x", {std::string(1010, 'q')}};
+  assert(!overflow_arg.encode(block));
+
+  // Embedded NUL byte in path or arg is rejected.
+  std::string nul_path = "/app";
+  nul_path.push_back('\0');
+  nul_path.append(".3dsx");
+  assert(!(ctr::Launch{nul_path, {}}).encode(block));
+
+  std::string nul_arg = "ab";
+  nul_arg.push_back('\0');
+  nul_arg.append("cd");
+  assert(!(ctr::Launch{"/app.3dsx", {nul_arg}}).encode(block));
 }
 
 // A prompt written without a newline is shown before the program reads stdin.
@@ -755,6 +999,10 @@ int main(int argc, char** argv) {
   ConcurrentOutputFromIsolates();
   StandardStreams();
   InvalidUtf8Sanitized();
+  ReadLineEdgeCases();
+  Base64UrlAndJsonArgsEdgeCases();
+  ReportStateAndEndEdgeCases();
+  LaunchEncodeEdgeCases();
   PromptFlush();
   ExitCodes();
   SchemaOneBegin();

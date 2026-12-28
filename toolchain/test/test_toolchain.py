@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -251,6 +252,133 @@ class HostTest(unittest.TestCase):
             bootstrap.checked_gn_bytes(archive + b'changed', pin, 'gn')
         with self.assertRaisesRegex(RuntimeError, 'binary hash'):
             bootstrap.checked_gn_bytes(archive, {**pin, 'binary_sha256': '0' * 64}, 'gn')
+
+    def test_depot_tools_environment_chains_git_config_count(self):
+        depot = Path('/tmp/fake-depot')
+        with mock.patch.dict(os.environ, {'PATH': '/usr/bin'}, clear=True):
+            env = bootstrap.depot_tools_environment(depot)
+            self.assertEqual(env['PATH'].split(os.pathsep)[0], str(depot))
+            self.assertEqual(env['DEPOT_TOOLS_UPDATE'], '0')
+            self.assertEqual(env['DEPOT_TOOLS_METRICS'], '0')
+            self.assertEqual(env['DEPOT_TOOLS_WIN_TOOLCHAIN'], '0')
+            self.assertEqual(env['GIT_CONFIG_COUNT'], '1')
+            self.assertEqual(env['GIT_CONFIG_KEY_0'], 'core.autocrlf')
+            self.assertEqual(env['GIT_CONFIG_VALUE_0'], 'false')
+
+        existing = {
+            'PATH': '/usr/bin',
+            'GIT_CONFIG_COUNT': '2',
+            'GIT_CONFIG_KEY_0': 'safe.directory',
+            'GIT_CONFIG_VALUE_0': '/repo',
+            'GIT_CONFIG_KEY_1': 'http.sslVerify',
+            'GIT_CONFIG_VALUE_1': 'true',
+        }
+        with mock.patch.dict(os.environ, existing, clear=True):
+            env = bootstrap.depot_tools_environment(depot)
+            self.assertEqual(env['GIT_CONFIG_COUNT'], '3')
+            self.assertEqual(env['GIT_CONFIG_KEY_0'], 'safe.directory')
+            self.assertEqual(env['GIT_CONFIG_VALUE_0'], '/repo')
+            self.assertEqual(env['GIT_CONFIG_KEY_1'], 'http.sslVerify')
+            self.assertEqual(env['GIT_CONFIG_VALUE_1'], 'true')
+            self.assertEqual(env['GIT_CONFIG_KEY_2'], 'core.autocrlf')
+            self.assertEqual(env['GIT_CONFIG_VALUE_2'], 'false')
+
+    def test_sync_dependencies_guards_deps_and_dirty_subrepos_before_gclient(self):
+        with tempfile.TemporaryDirectory(prefix='sync-guard-') as temp:
+            base = Path(temp)
+            upstream = base / 'upstream'
+            upstream.mkdir()
+            for args in (
+                ('init',),
+                ('config', 'user.name', 'Fixture'),
+                ('config', 'user.email', 'fixture@example.invalid'),
+                ('config', 'core.autocrlf', 'false'),
+            ):
+                self.assertEqual(run('git', *args, cwd=upstream).returncode, 0)
+            (upstream / 'file.txt').write_text('orig\n')
+            self.assertEqual(run('git', 'add', 'file.txt', cwd=upstream).returncode, 0)
+            self.assertEqual(run('git', 'commit', '-m', 'init', cwd=upstream).returncode, 0)
+            rev = run('git', 'rev-parse', 'HEAD', cwd=upstream).stdout.strip()
+            (upstream / 'file.txt').write_text('patched\n')
+            patch_text = run('git', 'diff', '--binary', cwd=upstream).stdout
+            patch_file = base / 'dep.patch'
+            patch_file.write_text(patch_text)
+            self.assertEqual(run('git', 'restore', 'file.txt', cwd=upstream).returncode, 0)
+
+            source = base / 'sdk'
+            source.mkdir()
+            deps_file = source / 'DEPS'
+            deps_file.write_text('deps content\n')
+            deps_sha = hashlib.sha256(deps_file.read_bytes()).hexdigest()
+            manifest_path = base / 'versions.json'
+            dep_pin = {
+                'repository': str(upstream),
+                'revision': rev,
+                'patches': [{'path': patch_file.name,
+                             'sha256': hashlib.sha256(patch_file.read_bytes()).hexdigest()}],
+            }
+            manifest = {
+                'dart': {'repository': str(upstream), 'revision': rev},
+                'dependencies': {
+                    'dart_deps': {'path': 'DEPS', 'sha256': deps_sha},
+                    'depot_tools': {'repository': str(upstream), 'revision': rev},
+                    'icu': dep_pin,
+                    'boringssl': dep_pin,
+                    'gclient_variables': {},
+                },
+            }
+            host = bootstrap.Host('linux', 'x64')
+            depot = base / 'depot_tools'
+
+            # Mismatched DEPS hash refuses before invoking gclient.
+            bad_manifest = json.loads(json.dumps(manifest))
+            bad_manifest['dependencies']['dart_deps']['sha256'] = '0' * 64
+            with mock.patch.object(bootstrap, 'command') as mock_cmd:
+                with self.assertRaisesRegex(RuntimeError, 'DEPS hash mismatch'):
+                    bootstrap.sync_dependencies(source, bad_manifest, depot, manifest_path, host)
+                mock_cmd.assert_not_called()
+
+            # Dirty third_party/icu and third_party/boringssl/src refuse before gclient.
+            for name, rel in (('icu', Path('third_party/icu')),
+                              ('boringssl', Path('third_party/boringssl/src'))):
+                with self.subTest(dirty=name):
+                    dep_dir = source / rel
+                    dep_dir.parent.mkdir(parents=True, exist_ok=True)
+                    self.assertEqual(run('git', 'clone', str(upstream), str(dep_dir)).returncode, 0)
+                    dirty_file = dep_dir / 'file.txt'
+                    dirty_file.write_text('precious local edit\n')
+                    with mock.patch.object(bootstrap, 'command') as mock_cmd:
+                        with self.assertRaisesRegex(RuntimeError, 'dirty'):
+                            bootstrap.sync_dependencies(source, manifest, depot, manifest_path, host)
+                        mock_cmd.assert_not_called()
+                    self.assertEqual(dirty_file.read_text(), 'precious local edit\n')
+                    shutil.rmtree(source / 'third_party')
+
+    def test_fetch_gn_verifies_existing_local_binary_without_downloading(self):
+        manifest = read_json(DEFAULT_MANIFEST)
+        host = bootstrap.Host('linux', 'x64')
+        pin = bootstrap.gn_pin(manifest, host)
+        with tempfile.TemporaryDirectory(prefix='gn-local-') as temp:
+            directory = Path(temp)
+            destination = directory / host.gn
+            destination.write_bytes(b'stale or tampered gn')
+            with mock.patch.object(bootstrap.urllib.request, 'urlopen') as mock_open:
+                with self.assertRaisesRegex(RuntimeError, 'existing GN hash mismatch'):
+                    bootstrap.fetch_gn(directory, manifest, host)
+                mock_open.assert_not_called()
+
+            # Matching hash returns cleanly without hitting the network.
+            data = b'good local gn'
+            good_manifest = json.loads(json.dumps(manifest))
+            good_manifest['dependencies']['gn']['hosts']['linux-x64']['binary_sha256'] = (
+                hashlib.sha256(data).hexdigest()
+            )
+            destination.write_bytes(data)
+            with mock.patch.object(bootstrap.urllib.request, 'urlopen') as mock_open:
+                path, returned_pin = bootstrap.fetch_gn(directory, good_manifest, host)
+                mock_open.assert_not_called()
+            self.assertEqual(path, destination)
+            self.assertEqual(returned_pin['revision'], pin['revision'])
 
 
 class CtrCcWrapperTest(unittest.TestCase):
