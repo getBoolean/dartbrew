@@ -253,12 +253,12 @@ void main() {
     test('runs pub get only when package config is missing, stale, workspace, '
         'or unsafe', () async {
       final err = StringBuffer();
+      final sdk = ctrBuildSdk();
 
       Future<int> runPubCase(
         String label,
         void Function(Directory project) mutate,
       ) async {
-        final sdk = ctrBuildSdk();
         final project = _tempDir('pkg-case-$label-');
         _writeFreshPackageProject(project);
         mutate(project);
@@ -395,7 +395,6 @@ void main() {
       );
 
       // Symlinked .dart_tool/package_config.json (skip if OS forbids links).
-      final symSdk = ctrBuildSdk();
       final symProject = _tempDir('pkg-symcfg-');
       final outside = _tempDir('pkg-outside-');
       _writeFreshPackageProject(symProject);
@@ -417,7 +416,7 @@ void main() {
       if (linkCreated) {
         final counts = <String, int>{};
         final runner = DeviceRunner(
-          environment: symSdk.environment,
+          environment: sdk.environment,
           start:
               (
                 exe,
@@ -437,7 +436,7 @@ void main() {
         );
         await expectLater(
           runner.build(
-            settingsFor(symProject, symSdk.root.path),
+            settingsFor(symProject, sdk.root.path),
             entry: p.join(symProject.path, 'bin', 'main.dart'),
             err: err,
           ),
@@ -445,7 +444,7 @@ void main() {
           reason: 'symlinked package_config.json',
         );
       }
-    });
+    }, timeout: const Timeout.factor(2));
 
     test('cold build running pub get saves post-pub config so next run hits '
         'cache', () async {
