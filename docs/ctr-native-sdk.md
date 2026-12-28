@@ -1,6 +1,6 @@
 # Native CTR SDK
 
-The preview.6 SDK supplies the host Dart SDK, the CTR kernel compiler and
+The preview.7 SDK supplies the host Dart SDK, the CTR kernel compiler and
 `gen_snapshot`, the `dartbrew` executable and the patched runtime sources.
 Each host archive includes the same target compile plan and platform kernel.
 `sdk.json` identifies the host, compatible runtime modes, ordered link inputs,
@@ -217,6 +217,11 @@ The qualified `0.1.0-preview.6` packaged binaries measured `24.970 ms` worst
 jitter / `45.271 ms` slowest echo in AOT and `83.551 ms` worst jitter /
 `118.786 ms` slowest echo in JIT on New 3DS (recorded in
 [results.json](qualification/0.1.0-preview.6/results.json)).
+
+The qualified `0.1.0-preview.7` packaged binaries measured `25.352 ms` worst
+jitter / `51.756 ms` slowest echo in AOT and `90.863 ms` worst jitter /
+`110.852 ms` slowest echo in JIT on New 3DS (recorded in
+[results.json](qualification/0.1.0-preview.7/results.json)).
 
 The core 0 fallback missed the JIT jitter target. Plan for that delay
 if the application cannot obtain the extra core. A blocking native call

@@ -1,0 +1,181 @@
+{
+  "host": "macos-arm64",
+  "sdk_archive": "dartbrew-0.1.0-preview.7-macos-arm64.zip",
+  "sdk_sha256": "d4ddaef897345cf117a00214152b4fc4c9b48e5cb657642f3bce733473165e56",
+  "sdk_manifest_sha256": "681567af236902e4b9a4052269b168e3be55b9f4a0d2b87359a3cc2394cb2095",
+  "files": 2951,
+  "devkitpro": {
+    "devkitARM": "r68-1",
+    "libctru": "2.7.0-1"
+  },
+  "code_generation": {
+    "match": "dwarf-producer-host-only",
+    "sha256": "aad9ae1147eb795792b58f0fc0df3700f3abf402c4574704103747b586538a77",
+    "comparable_sha256": "603416f96e88134a4efddf2f5b7b5b96b0b579ba2bae3c270a24fc82b350eb4d"
+  },
+  "dependency_audit": {
+    "host-dart/bin/utils/wasm-opt": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib"
+      ],
+      "minimum_macos": "14.0"
+    },
+    "host-dart/bin/snapshots/dartdev_aot.dart.snapshot": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib"
+      ],
+      "minimum_macos": "10.15"
+    },
+    "host-dart/bin/snapshots/dart2js_aot.dart.snapshot": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib"
+      ],
+      "minimum_macos": "10.15"
+    },
+    "host-dart/bin/snapshots/dart2bytecode.dart.snapshot": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib"
+      ],
+      "minimum_macos": "10.15"
+    },
+    "host-dart/bin/snapshots/dart2wasm_product.snapshot": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib"
+      ],
+      "minimum_macos": "10.15"
+    },
+    "host-dart/bin/snapshots/dds_aot.dart.snapshot": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib"
+      ],
+      "minimum_macos": "10.15"
+    },
+    "host-dart/bin/snapshots/frontend_server_aot.dart.snapshot": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib"
+      ],
+      "minimum_macos": "10.15"
+    },
+    "host-dart/bin/snapshots/dart_runtime_service_vm_aot.dart.snapshot": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib"
+      ],
+      "minimum_macos": "10.15"
+    },
+    "host-dart/bin/snapshots/kernel_worker_aot.dart.snapshot": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib"
+      ],
+      "minimum_macos": "10.15"
+    },
+    "host-dart/bin/snapshots/dart_tooling_daemon_aot.dart.snapshot": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib"
+      ],
+      "minimum_macos": "10.15"
+    },
+    "host-dart/bin/snapshots/dartdevc_aot.dart.snapshot": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib"
+      ],
+      "minimum_macos": "10.15"
+    },
+    "host-dart/bin/snapshots/gen_kernel_aot.dart.snapshot": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib"
+      ],
+      "minimum_macos": "10.15"
+    },
+    "host-dart/bin/snapshots/analysis_server_aot.dart.snapshot": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib"
+      ],
+      "minimum_macos": "10.15"
+    },
+    "host-dart/bin/utils/gen_snapshot": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+        "/usr/lib/libobjc.A.dylib",
+        "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices",
+        "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation",
+        "/System/Library/Frameworks/Security.framework/Versions/A/Security"
+      ],
+      "minimum_macos": "14.0"
+    },
+    "host-dart/bin/dartvm": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+        "/usr/lib/libobjc.A.dylib",
+        "/System/Library/Frameworks/Security.framework/Versions/A/Security",
+        "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation",
+        "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices"
+      ],
+      "minimum_macos": "14.0"
+    },
+    "host-dart/bin/dartaotruntime": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "/System/Library/Frameworks/Security.framework/Versions/A/Security",
+        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+        "/usr/lib/libobjc.A.dylib",
+        "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation",
+        "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices"
+      ],
+      "minimum_macos": "14.0"
+    },
+    "host-dart/bin/dart": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "/System/Library/Frameworks/Security.framework/Versions/A/Security",
+        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+        "/usr/lib/libobjc.A.dylib",
+        "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation",
+        "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices"
+      ],
+      "minimum_macos": "14.0"
+    },
+    "bin/ctr-cc-wrapper": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib"
+      ],
+      "minimum_macos": "14.0"
+    },
+    "bin/ctr-kernel": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "/System/Library/Frameworks/Security.framework/Versions/A/Security",
+        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+        "/usr/lib/libobjc.A.dylib",
+        "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation",
+        "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices"
+      ],
+      "minimum_macos": "14.0"
+    },
+    "bin/gen_snapshot": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "/usr/lib/libobjc.A.dylib",
+        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+        "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices",
+        "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation",
+        "/System/Library/Frameworks/Security.framework/Versions/A/Security"
+      ],
+      "minimum_macos": "14.0"
+    },
+    "dartbrew": {
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib",
+        "/System/Library/Frameworks/Security.framework/Versions/A/Security",
+        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+        "/usr/lib/libobjc.A.dylib",
+        "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation",
+        "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices"
+      ],
+      "minimum_macos": "14.0"
+    }
+  },
+  "minimum_macos": "14.0",
+  "native_build_checks": "Extracted SDK passed doctor and the native SDK integration suite."
+}

@@ -1697,117 +1697,118 @@ void main() {
     });
   });
 
-  test(
-    'checked-in 0.1.0-preview.6 qualification record matches repo contracts',
-    () async {
-      const qualifiedVersion = '0.1.0-preview.6';
-      final repo = Directory(await repositoryRoot());
-      final qualificationDir = Directory(
-        p.join(repo.path, 'docs', 'qualification', qualifiedVersion),
-      );
-      final doc =
-          jsonDecode(
-                await readBoundedTextFile(
-                  File(p.join(qualificationDir.path, 'results.json')),
-                ),
-              )
-              as JsonObject;
-      final hosts = (doc['hosts']! as List<Object?>).cast<JsonObject>();
-      for (final host in hosts) {
-        final file = File(
-          p.join(qualificationDir.path, host['verification']! as String),
+  for (final qualifiedVersion in const ['0.1.0-preview.6', '0.1.0-preview.7']) {
+    test(
+      'checked-in $qualifiedVersion qualification record matches repo contracts',
+      () async {
+        final repo = Directory(await repositoryRoot());
+        final qualificationDir = Directory(
+          p.join(repo.path, 'docs', 'qualification', qualifiedVersion),
         );
-        expect(sha256RegularFileSync(file), host['verification_sha256']);
-      }
-      final runtime = doc['runtime_component']! as JsonObject;
-      final proof = File(
-        p.join(qualificationDir.path, runtime['proof']! as String),
-      );
-      final runtimeDigests = runtime['sha256']! as JsonObject;
-      expect(sha256RegularFileSync(proof), runtimeDigests['probe.json']);
+        final doc =
+            jsonDecode(
+                  await readBoundedTextFile(
+                    File(p.join(qualificationDir.path, 'results.json')),
+                  ),
+                )
+                as JsonObject;
+        final hosts = (doc['hosts']! as List<Object?>).cast<JsonObject>();
+        for (final host in hosts) {
+          final file = File(
+            p.join(qualificationDir.path, host['verification']! as String),
+          );
+          expect(sha256RegularFileSync(file), host['verification_sha256']);
+        }
+        final runtime = doc['runtime_component']! as JsonObject;
+        final proof = File(
+          p.join(qualificationDir.path, runtime['proof']! as String),
+        );
+        final runtimeDigests = runtime['sha256']! as JsonObject;
+        expect(sha256RegularFileSync(proof), runtimeDigests['probe.json']);
 
-      // Live contracts (ctr.status, public API inventory, toolchain pins, and
-      // pinned suite digests) only match the currently targeted preview version.
-      final preview =
-          jsonDecode(
-                await readBoundedTextFile(
-                  File(p.join(repo.path, 'release', 'preview.json')),
-                ),
-              )
-              as JsonObject;
-      if (preview['version'] != qualifiedVersion) return;
+        // Live contracts (ctr.status, public API inventory, toolchain pins, and
+        // pinned suite digests) only match the currently targeted preview version.
+        final preview =
+            jsonDecode(
+                  await readBoundedTextFile(
+                    File(p.join(repo.path, 'release', 'preview.json')),
+                  ),
+                )
+                as JsonObject;
+        if (preview['version'] != qualifiedVersion) return;
 
-      final inventory = await FeatureInventory.load(
-        qualifiedVersion,
-        repository: repo,
-      );
-      final pins = Pins.parse(
-        await readBoundedTextFile(await pinTable(repository: repo)),
-      );
-      final apiText = await readBoundedTextFile(
-        await publicApiInventoryFile(repository: repo),
-      );
-      final statusText = await readBoundedTextFile(
-        File(p.join(repo.path, 'test', 'conformance', 'ctr.status')),
-      );
-      expect(
-        releaseProblems(
-          doc,
-          version: qualifiedVersion,
-          inventory: inventory,
-          archives: [
-            for (final host in hosts)
-              (
-                name: host['sdk_archive']! as String,
-                sha256: host['sdk_sha256']! as String,
-              ),
-          ],
-          apiInventoryCheck: (
-            inventory: PublicApiInventory.parse(apiText),
-            pins: pins,
-          ),
-        ),
-        isEmpty,
-      );
-      expect(
-        await compatibilityProblems(
-          results: doc,
-          features: inventory.features,
+        final inventory = await FeatureInventory.load(
+          qualifiedVersion,
           repository: repo,
-          archives: const [],
-          pins: pins,
-          apiText: apiText,
-          statusText: statusText,
-        ),
-        isEmpty,
-      );
-      final compat = doc['compatibility']! as JsonObject;
-      final checks = compat['compiler_checks']! as JsonObject;
-      final il = checks['il_aot']! as JsonObject;
-      final negAot = checks['negative_aot']! as JsonObject;
-      final negJit = checks['negative_jit']! as JsonObject;
-      expect(
-        libraryProblems(
-          inventory: apiText,
-          report: compat['libraries']! as JsonObject,
-          kernelSha256: il['kernel_sha256']! as String,
-          platformSha256: il['platform_sha256']! as String,
-        ),
-        isEmpty,
-      );
-      expect(il['inventory_sha256'], pinnedSuiteDigests[ConformanceMode.aot]);
-      expect(il['passed'], pinnedIlCaseCount);
-      expect(il['total'], pinnedIlCaseCount);
-      expect(
-        negAot['inventory_sha256'],
-        pinnedSuiteDigests[ConformanceMode.aot],
-      );
-      expect(
-        negJit['inventory_sha256'],
-        pinnedSuiteDigests[ConformanceMode.jit],
-      );
-    },
-  );
+        );
+        final pins = Pins.parse(
+          await readBoundedTextFile(await pinTable(repository: repo)),
+        );
+        final apiText = await readBoundedTextFile(
+          await publicApiInventoryFile(repository: repo),
+        );
+        final statusText = await readBoundedTextFile(
+          File(p.join(repo.path, 'test', 'conformance', 'ctr.status')),
+        );
+        expect(
+          releaseProblems(
+            doc,
+            version: qualifiedVersion,
+            inventory: inventory,
+            archives: [
+              for (final host in hosts)
+                (
+                  name: host['sdk_archive']! as String,
+                  sha256: host['sdk_sha256']! as String,
+                ),
+            ],
+            apiInventoryCheck: (
+              inventory: PublicApiInventory.parse(apiText),
+              pins: pins,
+            ),
+          ),
+          isEmpty,
+        );
+        expect(
+          await compatibilityProblems(
+            results: doc,
+            features: inventory.features,
+            repository: repo,
+            archives: const [],
+            pins: pins,
+            apiText: apiText,
+            statusText: statusText,
+          ),
+          isEmpty,
+        );
+        final compat = doc['compatibility']! as JsonObject;
+        final checks = compat['compiler_checks']! as JsonObject;
+        final il = checks['il_aot']! as JsonObject;
+        final negAot = checks['negative_aot']! as JsonObject;
+        final negJit = checks['negative_jit']! as JsonObject;
+        expect(
+          libraryProblems(
+            inventory: apiText,
+            report: compat['libraries']! as JsonObject,
+            kernelSha256: il['kernel_sha256']! as String,
+            platformSha256: il['platform_sha256']! as String,
+          ),
+          isEmpty,
+        );
+        expect(il['inventory_sha256'], pinnedSuiteDigests[ConformanceMode.aot]);
+        expect(il['passed'], pinnedIlCaseCount);
+        expect(il['total'], pinnedIlCaseCount);
+        expect(
+          negAot['inventory_sha256'],
+          pinnedSuiteDigests[ConformanceMode.aot],
+        );
+        expect(
+          negJit['inventory_sha256'],
+          pinnedSuiteDigests[ConformanceMode.jit],
+        );
+      },
+    );
+  }
 }
 
 final class _StrictReleaseFixture {

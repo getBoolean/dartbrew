@@ -1,0 +1,147 @@
+{
+  "host": "windows-x64",
+  "sdk_archive": "dartbrew-0.1.0-preview.7-windows-x64.zip",
+  "sdk_sha256": "92d90158603c6ee3bca429201cda0106b0f6ecc8c431b416c17454a0faeee291",
+  "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+  "files": 2951,
+  "devkitpro": {
+    "devkitARM": "r68-1",
+    "libctru": "2.7.0-1"
+  },
+  "code_generation": {
+    "match": "dwarf-producer-host-only",
+    "sha256": "5fe151a6508c70bd7cc944ddb32269b47419e9a6852e45065a46ed55ec0b938f",
+    "comparable_sha256": "603416f96e88134a4efddf2f5b7b5b96b0b579ba2bae3c270a24fc82b350eb4d"
+  },
+  "dependency_audit": {
+    "host-dart/bin/utils/wasm-opt.exe": {
+      "dependencies": [
+        "kernel32.dll",
+        "shell32.dll"
+      ]
+    },
+    "host-dart/bin/utils/gen_snapshot.exe": {
+      "dependencies": [
+        "api-ms-win-core-path-l1-1-0.dll",
+        "bcrypt.dll",
+        "dbghelp.dll",
+        "kernel32.dll",
+        "ntdll.dll",
+        "psapi.dll",
+        "ws2_32.dll"
+      ]
+    },
+    "host-dart/bin/dartvm.exe": {
+      "dependencies": [
+        "advapi32.dll",
+        "api-ms-win-core-path-l1-1-0.dll",
+        "bcrypt.dll",
+        "crypt32.dll",
+        "dbghelp.dll",
+        "iphlpapi.dll",
+        "kernel32.dll",
+        "ntdll.dll",
+        "ole32.dll",
+        "oleaut32.dll",
+        "psapi.dll",
+        "rpcrt4.dll",
+        "shell32.dll",
+        "shlwapi.dll",
+        "ws2_32.dll"
+      ]
+    },
+    "host-dart/bin/dartaotruntime.exe": {
+      "dependencies": [
+        "advapi32.dll",
+        "api-ms-win-core-path-l1-1-0.dll",
+        "bcrypt.dll",
+        "crypt32.dll",
+        "dbghelp.dll",
+        "iphlpapi.dll",
+        "kernel32.dll",
+        "ntdll.dll",
+        "ole32.dll",
+        "oleaut32.dll",
+        "psapi.dll",
+        "rpcrt4.dll",
+        "shell32.dll",
+        "shlwapi.dll",
+        "ws2_32.dll"
+      ]
+    },
+    "host-dart/bin/dart.exe": {
+      "dependencies": [
+        "advapi32.dll",
+        "api-ms-win-core-path-l1-1-0.dll",
+        "bcrypt.dll",
+        "crypt32.dll",
+        "dbghelp.dll",
+        "iphlpapi.dll",
+        "kernel32.dll",
+        "ntdll.dll",
+        "ole32.dll",
+        "oleaut32.dll",
+        "psapi.dll",
+        "rpcrt4.dll",
+        "shell32.dll",
+        "shlwapi.dll",
+        "ws2_32.dll"
+      ]
+    },
+    "bin/ctr-cc-wrapper.exe": {
+      "dependencies": [
+        "kernel32.dll"
+      ]
+    },
+    "bin/ctr-kernel.exe": {
+      "dependencies": [
+        "advapi32.dll",
+        "api-ms-win-core-path-l1-1-0.dll",
+        "bcrypt.dll",
+        "crypt32.dll",
+        "dbghelp.dll",
+        "iphlpapi.dll",
+        "kernel32.dll",
+        "ntdll.dll",
+        "ole32.dll",
+        "oleaut32.dll",
+        "psapi.dll",
+        "rpcrt4.dll",
+        "shell32.dll",
+        "shlwapi.dll",
+        "ws2_32.dll"
+      ]
+    },
+    "bin/gen_snapshot.exe": {
+      "dependencies": [
+        "api-ms-win-core-path-l1-1-0.dll",
+        "bcrypt.dll",
+        "dbghelp.dll",
+        "kernel32.dll",
+        "ntdll.dll",
+        "psapi.dll",
+        "ws2_32.dll"
+      ]
+    },
+    "dartbrew.exe": {
+      "dependencies": [
+        "advapi32.dll",
+        "api-ms-win-core-path-l1-1-0.dll",
+        "bcrypt.dll",
+        "crypt32.dll",
+        "dbghelp.dll",
+        "iphlpapi.dll",
+        "kernel32.dll",
+        "ntdll.dll",
+        "ole32.dll",
+        "oleaut32.dll",
+        "psapi.dll",
+        "rpcrt4.dll",
+        "shell32.dll",
+        "shlwapi.dll",
+        "ws2_32.dll"
+      ]
+    }
+  },
+  "native_build_checks": "Extracted SDK passed doctor and the native SDK integration suite."
+}

@@ -1,0 +1,3101 @@
+{
+  "version": "0.1.0-preview.7",
+  "status": "qualified",
+  "source_commit": "7a1ead5efecdaae203947d2057403269a2993044",
+  "sdk_head": "dbd5f0c14402d56b3243676de2f10641591ff7a3",
+  "sdk_tree": "88b2cafb3e460743f86bb724c81326b514626d1a",
+  "snapshot_hash": "2b55d1ba7fa150403d7be63d02430efa",
+  "devkitpro": {
+    "devkitARM": "r68-1",
+    "libctru": "2.7.0-1"
+  },
+  "runtime_component": {
+    "producer_host": "linux-x64",
+    "sha256": {
+      "runtime.json": "c999d29b3ca9b8ee1da246cbc7d8f7d4b6ddb218cc7e03638996e6583d4e7334",
+      "probe.json": "c42859d52d065b8b2e8111a94957c586c6ac6055dfdba01bbebf569095f1f170",
+      "platform.dill": "0148856112b2eb223d11b35b576b6ea9db1ccc708721db18fd204c0eef20783a",
+      "compile-plan.json": "52d6206aa8ef3504af461b8a5b3dc8c29f0402d069711d33d6175ba1357659aa"
+    },
+    "proof": "runtime-probe.json"
+  },
+  "hosts": [
+    {
+      "host": "windows-x64",
+      "sdk_archive": "dartbrew-0.1.0-preview.7-windows-x64.zip",
+      "result": "pass",
+      "sdk_sha256": "92d90158603c6ee3bca429201cda0106b0f6ecc8c431b416c17454a0faeee291",
+      "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+      "files": 2951,
+      "verification": "verification-windows-x64.json",
+      "verification_sha256": "a6621e1ad01a80837abc991d4a3127e8956e0b568a201bd63e9aae89e8f70708",
+      "integration_tests_passed": 8,
+      "toolchain": "Installed devkitARM r68-1 and libctru 2.7.1-1. Qualified: devkitARM r68-1, libctru 2.7.0-1.",
+      "cold_hello_seconds": 239.007,
+      "warm_hello_seconds": 11.519,
+      "hello_sha256": "301e5a08f9c4af7057348e88b3567a7d3a4ec201abc52156529dc9b1aa8dc532"
+    },
+    {
+      "host": "linux-x64",
+      "sdk_archive": "dartbrew-0.1.0-preview.7-linux-x64.zip",
+      "result": "pass",
+      "sdk_sha256": "12ee3983f2e061cad5985ce1151e9609d91cd087a3f2dd4a6593b8275b12beea",
+      "sdk_manifest_sha256": "5585c297e805a18e0c4b8ef2c965d9726a7d16e6f82cafd5d8a35b0dfdea1ab4",
+      "files": 2952,
+      "verification": "verification-linux-x64.json",
+      "verification_sha256": "42b0c38b350ac4ff7f2ada530018fee96a31fc2640069b735c4578162571ced2",
+      "integration_tests_passed": 8,
+      "toolchain": "Installed devkitARM r68-1 and libctru 2.7.0-1. Qualified: devkitARM r68-1, libctru 2.7.0-1.",
+      "cold_hello_seconds": 180.26,
+      "warm_hello_seconds": 9.45,
+      "hello_sha256": "ef9dd83586407f3e1526625ccfa34e7589ec45ea1385fe49dbb47f52ede5f0a0"
+    },
+    {
+      "host": "macos-arm64",
+      "sdk_archive": "dartbrew-0.1.0-preview.7-macos-arm64.zip",
+      "result": "pass",
+      "sdk_sha256": "d4ddaef897345cf117a00214152b4fc4c9b48e5cb657642f3bce733473165e56",
+      "sdk_manifest_sha256": "681567af236902e4b9a4052269b168e3be55b9f4a0d2b87359a3cc2394cb2095",
+      "files": 2951,
+      "verification": "verification-macos-arm64.json",
+      "verification_sha256": "45bd9875aa6b6ec2590120cb0184d3c10e832c768f8b2378fca96c6f216fc049",
+      "integration_tests_passed": 8,
+      "toolchain": "Qualified devkitARM r68-1 (GCC 16.1.0) and libctru 2.7.0-1 in isolated prefix. Doctor reported unknown for installed package versions.",
+      "minimum_macos": "14.0",
+      "tested_macos": "27.0 (26A428)",
+      "gatekeeper": {
+        "method": "Inspected extended attributes, codesign metadata, and spctl -a -t exec -vv on extracted dartbrew, bin/ctr-cc-wrapper, bin/gen_snapshot, bin/ctr-kernel, and host-dart/bin/dart.",
+        "result": "Files carried com.apple.provenance only (no com.apple.quarantine). dartbrew, ctr-cc-wrapper, gen_snapshot, and ctr-kernel are ad-hoc linker-signed and rejected by spctl; host-dart/bin/dart is signed Developer ID Application: FLUTTER.IO LLC (S8QB4VV633) and rejected by spctl as a non-app executable."
+      },
+      "cold_hello_seconds": 292.625,
+      "warm_hello_seconds": 19.765,
+      "hello_sha256": "1ad6e2e8a7c9edb932ecc93937e2c54f8fec0362c04d7e12fea18f53de52a3aa"
+    }
+  ],
+  "azahar": {
+    "environment": "Ubuntu Linux container (Azahar relayed from Windows x64)",
+    "sdk_host": "windows-x64",
+    "sdk_archive_sha256": "92d90158603c6ee3bca429201cda0106b0f6ecc8c431b416c17454a0faeee291",
+    "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560"
+  },
+  "console": {
+    "environment": "Physical New 3DS-family console, Luma3DS + dartbrew-link",
+    "sdk_host": "windows-x64",
+    "sdk_archive_sha256": "92d90158603c6ee3bca429201cda0106b0f6ecc8c431b416c17454a0faeee291",
+    "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560"
+  },
+  "features": [
+    {
+      "name": "async",
+      "covers": "Timers, futures, streams, zones, and asynchronous event delivery",
+      "results": {
+        "console_aot": "pass",
+        "console_jit": "pass",
+        "azahar_aot": "pass"
+      }
+    },
+    {
+      "name": "created_project_test",
+      "covers": "Scaffolded project test execution and missing-file error reporting",
+      "results": {
+        "console_aot": "pass",
+        "console_jit": "pass",
+        "azahar_aot": "pass"
+      }
+    },
+    {
+      "name": "dartbrew_test",
+      "covers": "Package test runner and reporter event stream",
+      "results": {
+        "console_aot": "pass",
+        "console_jit": "pass",
+        "azahar_aot": "pass"
+      }
+    },
+    {
+      "name": "dispatch",
+      "covers": "ARMv6K checked-to-unchecked entry dispatch",
+      "results": {
+        "console_aot": "pass",
+        "console_jit": "pass",
+        "azahar_aot": "pass"
+      }
+    },
+    {
+      "name": "exceptions",
+      "covers": "Dart exceptions and stack traces",
+      "results": {
+        "console_aot": "pass",
+        "console_jit": "pass",
+        "azahar_aot": "pass"
+      }
+    },
+    {
+      "name": "exit_code",
+      "covers": "Explicit process exit code and output flush",
+      "results": {
+        "console_aot": "pass",
+        "console_jit": "pass",
+        "azahar_aot": "pass"
+      }
+    },
+    {
+      "name": "ffi_interop",
+      "covers": "Static FFI, Dart API DL, callbacks, and runtime library loading",
+      "results": {
+        "console_aot": "pass",
+        "console_jit": "pass",
+        "azahar_aot": "pass"
+      }
+    },
+    {
+      "name": "ffigen_libctru",
+      "covers": "FFIgen binding generation against libctru headers",
+      "results": {
+        "console_aot": "pass",
+        "console_jit": "pass",
+        "azahar_aot": "pass"
+      }
+    },
+    {
+      "name": "files",
+      "covers": "Synchronous and asynchronous SD filesystem operations",
+      "results": {
+        "console_aot": "pass",
+        "console_jit": "pass",
+        "azahar_aot": "pass"
+      }
+    },
+    {
+      "name": "gc_stress",
+      "covers": "Allocation and garbage collection under load",
+      "results": {
+        "console_aot": "pass",
+        "console_jit": "pass",
+        "azahar_aot": "pass"
+      }
+    },
+    {
+      "name": "hello",
+      "covers": "Application launch, stdout, and orderly shutdown",
+      "results": {
+        "console_aot": "pass",
+        "console_jit": "pass",
+        "azahar_aot": "pass"
+      }
+    },
+    {
+      "name": "hooks_sqlite",
+      "covers": "Build hooks compiling SQLite and runtime shared library loading",
+      "results": {
+        "console_aot": "pass",
+        "console_jit": "pass",
+        "azahar_aot": {
+          "result": "not_applicable",
+          "reason": "Azahar lacks the Luma3DS SVC for the runtime library loader."
+        }
+      }
+    },
+    {
+      "name": "isolates",
+      "covers": "Isolate spawn, ports, exit, kill, and cross-isolate messaging",
+      "results": {
+        "console_aot": "pass",
+        "console_jit": "pass",
+        "azahar_aot": "pass"
+      }
+    },
+    {
+      "name": "libraries",
+      "covers": "Core Dart library behavior, Unicode, and stack overflow handling",
+      "results": {
+        "console_aot": "pass",
+        "console_jit": "pass",
+        "azahar_aot": "pass"
+      }
+    },
+    {
+      "name": "limits",
+      "covers": "Deterministic heap limit enforcement and OOM recovery",
+      "results": {
+        "console_aot": "pass",
+        "console_jit": "pass",
+        "azahar_aot": "pass"
+      }
+    },
+    {
+      "name": "net_http",
+      "covers": "HTTP client/server, HTTPS, TLS recovery, and malformed certificate rejection",
+      "results": {
+        "console_aot": "pass",
+        "console_jit": "pass",
+        "azahar_aot": "pass"
+      }
+    },
+    {
+      "name": "network_stack",
+      "covers": "HTTPS client, worker isolates, and shelf server contacted from host",
+      "results": {
+        "console_aot": "pass",
+        "console_jit": "pass",
+        "azahar_aot": "pass"
+      }
+    },
+    {
+      "name": "numeric",
+      "covers": "ARMv6K numeric operations and software math",
+      "results": {
+        "console_aot": "pass",
+        "console_jit": "pass",
+        "azahar_aot": "pass"
+      }
+    },
+    {
+      "name": "package_entry",
+      "covers": "Consistent defines, RomFS assets, and CLI args across compile, run, and test",
+      "results": {
+        "console_aot": "pass",
+        "console_jit": "pass",
+        "azahar_aot": "pass"
+      }
+    },
+    {
+      "name": "platform",
+      "covers": "Platform properties, standard streams, stderr, and exit status",
+      "results": {
+        "console_aot": "pass",
+        "console_jit": "pass",
+        "azahar_aot": "pass"
+      }
+    },
+    {
+      "name": "romfs",
+      "covers": "Read-only RomFS asset access and case sensitivity",
+      "results": {
+        "console_aot": "pass",
+        "console_jit": "pass",
+        "azahar_aot": "pass"
+      }
+    },
+    {
+      "name": "snake",
+      "covers": "Project test/io_test.dart fixture verification",
+      "results": {
+        "console_aot": "pass",
+        "console_jit": "pass",
+        "azahar_aot": "pass"
+      }
+    },
+    {
+      "name": "sockets",
+      "covers": "IPv4 TCP/UDP sockets, loopback, half-close, and error propagation",
+      "results": {
+        "console_aot": "pass",
+        "console_jit": "pass",
+        "azahar_aot": "pass"
+      }
+    },
+    {
+      "name": "standard_input",
+      "covers": "Host stdin streaming, UTF-8 decoding, EOF, and test stdin",
+      "results": {
+        "console_aot": "pass",
+        "console_jit": "pass",
+        "azahar_aot": "pass"
+      }
+    },
+    {
+      "name": "subnormal",
+      "covers": "Subnormal floating-point folding, equality, hashing, and Float32 paths",
+      "results": {
+        "console_aot": "pass",
+        "console_jit": "pass",
+        "azahar_aot": "pass"
+      }
+    },
+    {
+      "name": "unsupported_apis",
+      "covers": "Catchable errors for unsupported Horizon OS APIs",
+      "results": {
+        "console_aot": "pass",
+        "console_jit": "pass",
+        "azahar_aot": "pass"
+      }
+    }
+  ],
+  "compatibility": {
+    "schema": 1,
+    "sdk_head": "dbd5f0c14402d56b3243676de2f10641591ff7a3",
+    "api_sha256": "96cf1ffa8659489cb934cf4523d6cace14b67916921b4bb11b2594e49b65337e",
+    "status_sha256": "732f2981a8ef7fcd08ed8eac2efdabf8c2f26f55952ffe0b6a4e22fb19900466",
+    "azahar_aot": {
+      "environment": "azahar_aot",
+      "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+      "fixtures": {
+        "async": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "67a1ff7f461b09c591fad5a0b93d024b",
+              "fixture": "async",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "e37cfddff951ade3b5c850f0ffcdd4a5aaa8ec046d6a622df021b383ed0eb51f",
+              "build_id": "f32856d8230cad9da4feec40e94b5bb7b0feac81eb20f265f6dd05a7e995cc10",
+              "environment": "azahar",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "async:pass"
+              ]
+            }
+          }
+        },
+        "created_project_test": {
+          "result": "pass",
+          "runs": {
+            "template": {
+              "schema": 2,
+              "run_id": "3db1bdd236573b679fa9f7fcde360fed",
+              "fixture": "created_project_test-test",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "2bfdbcc1025d672a223c49d95a7e3ce7cf7a9e3d1f55a0c35ac369bb485a0bb8",
+              "build_id": "4e29fd3a575b407752707c6f09101d31c404c9be46ffda1407534d9348393085",
+              "environment": "azahar",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "test_exit_code": 0,
+              "cleanup": "pass",
+              "command_exit": 0,
+              "tests_passed": 3,
+              "tests_failed": 0,
+              "tests_skipped": 0
+            },
+            "missing_file": {
+              "schema": 2,
+              "run_id": "9e7f492d806bd883cfa5a460265737cb",
+              "fixture": "created_project_test-test",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "50c8c46c618ed48a76bddc5578c1964b245b9106c515f3654914ee0d13080137",
+              "build_id": "3dab08eac07791d655129500dd0221f9e5488f259d33870a0972f88af772a2f0",
+              "environment": "azahar",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "test_exit_code": 1,
+              "cleanup": "pass",
+              "command_exit": 1,
+              "tests_passed": 0,
+              "tests_failed": 1,
+              "tests_skipped": 0,
+              "errors": [
+                "PathNotFoundException: Cannot open file, path = 'missing-qualification-file.txt' (OS Error: No such file or directory, errno = 2)"
+              ]
+            }
+          }
+        },
+        "dartbrew_test": {
+          "result": "pass",
+          "runs": {
+            "test": {
+              "schema": 2,
+              "run_id": "2ccdd4f8c579ad28b202f5722fdead1e",
+              "fixture": "dartbrew_test-test",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "c897758eeef82ddda912f99e745d9c83ed70276decfb9271068456a45d7a9a59",
+              "build_id": "d6b68a2fc3ad5b07638ad3d51d9788aad649d52bd80838c3dbe2d25ca1255544",
+              "environment": "azahar",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "test_exit_code": 0,
+              "cleanup": "pass",
+              "command_exit": 0,
+              "tests_passed": 2,
+              "tests_failed": 0,
+              "tests_skipped": 0
+            }
+          }
+        },
+        "dispatch": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "332ee782671bc3d3531bfd69b6c925c8",
+              "fixture": "dispatch",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "9b76fd07b0e627dc1a06d42933d2d8b329cdada755f47355248800ef786aa98e",
+              "build_id": "183d234cabfcf3ad6ec2d1d0fe514d60060bb49f20382cdfad74588207727c5f",
+              "environment": "azahar",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "dispatch:128"
+              ]
+            }
+          }
+        },
+        "exceptions": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "bd1fa4fd45d0ab6c1383193c589e0afe",
+              "fixture": "exceptions",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "3b5db5b5e10b48cc0cd1aa343870eee02a6b8149d1f7ba69410b4400979d141b",
+              "build_id": "9ade8111ba449a2e8f14d4632ec48d86b0159ae74cde045dbdbd6801c70c40e4",
+              "environment": "azahar",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "exception:pass"
+              ]
+            }
+          }
+        },
+        "exit_code": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "19f20e71513b23bb3f169002cd52b381",
+              "fixture": "exit_code",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "814a27e1dc6c045b6504a31535c8e85d0786d7ff38846e56b626716dfd9d2573",
+              "build_id": "3bebd6d2f4388f652a2ef059ecd3c02fb93df178f94ce5c1a13e679760a84a7c",
+              "environment": "azahar",
+              "outcome": "fail",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "exit_code": 3,
+              "cleanup": "pass",
+              "command_exit": 3,
+              "stdout": [
+                "exit:3",
+                "partial line"
+              ]
+            }
+          }
+        },
+        "ffi_interop": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "b89389d94b0d66f4421849ee0b79acbd",
+              "fixture": "ffi_interop",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "8394a29a8e55203eefd3d8f6890e6c1795072ea3b67e14d0327de8191338b7f2",
+              "build_id": "1beb2cacd413f0f505d7bb1d0b7d67f5216ea1504860c784c6e34505d5c6d70b",
+              "environment": "azahar",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "static-ffi:5:42:15:true",
+                "abi-oracle:true:true:true:true",
+                "abi-layout:true:true:true",
+                "dart-api-dl:true",
+                "flutter-wire:ctr/math:BwNhZGQMAgMCAAAAAwMAAAA=:AAMFAAAA",
+                "flutter-wire:ctr/math:BwRmYWlsAA==:AQcGRV9ERU1PBwNiYWQA",
+                "channels:true:5:true:true:ping-from-c:reply-ok",
+                "channel-lifetime:true:true:true:true:true",
+                "channel-reordering:1:3",
+                "exec-features:luma-required:luma-required"
+              ]
+            }
+          }
+        },
+        "ffigen_libctru": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "b14932cdcb93305d71d7e84933c95e3f",
+              "fixture": "ffigen_libctru",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "ac98fb7bd39cad63722e2d9d70236b1b199404899a42444a8ccda68c7502aa1d",
+              "build_id": "f091017aa97a21b12b4bf43974408863d8c2fffc97da729fda38732f80ab3503",
+              "environment": "azahar",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "hid:sampled layout:16"
+              ]
+            }
+          }
+        },
+        "files": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "2b8391782abf865283bd4a1bfbf583cc",
+              "fixture": "files",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "a9cbe6277b49093acb22771971c01ee2a90dc152498ad088668139ed6d5140b9",
+              "build_id": "718587ead301f40fe7499d06edd2103fc3010a04d7fc86a620966215d091f05d",
+              "environment": "azahar",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "temp:/dartbrew/tmp:true:true",
+                "cwd:true",
+                "write:hello:5",
+                "append:hello world:11",
+                "truncate:hello:5",
+                "short-reads:llo:0:ello:2:lo:5",
+                "after-append: world",
+                "list:dir:files_fixture/tree/a",
+                "list:dir:files_fixture/tree/a/b",
+                "list:file:files_fixture/tree/a/b/two.txt",
+                "list:file:files_fixture/tree/a/one.txt",
+                "rename:1:false",
+                "delete:false",
+                "stat:notFound",
+                "missing:PathNotFoundException",
+                "access:read-only:write-only:unchanged",
+                "paths:empty-not-found:deleted-cwd:restored",
+                "pipe:sync:async:bytes:eof:pause:cancel",
+                "link:Link is not supported on CTR (dart:io)",
+                "watch:File system watching is not supported on this platform",
+                "random:AMZ:11",
+                "wide-offset:2147483649:4294967295",
+                "large-offset:2:1:11",
+                "random:A1234M6789Z",
+                "case-alias:true:A1234M6789Z",
+                "replace:false:A1234M6789Z",
+                "timestamp:true:true",
+                "sdmc:same:true:/3ds/dartbrew_files_fixture.txt",
+                "uri-base:true",
+                "concurrent:40:true",
+                "create-temp:true",
+                "compression:true:true",
+                "cleanup:false"
+              ]
+            }
+          }
+        },
+        "gc_stress": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "9b0d8948355edc955fab6046e206adfb",
+              "fixture": "gc_stress",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "4eb88598740b4a2cae4e861d81540781c8d6c80c724d4ecdacaa297845570b82",
+              "build_id": "76009fc54b9ef5fd0bc25f146136ef8a0ecaf530ba0001976964ec6d911d3b5f",
+              "environment": "azahar",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "gc:pass"
+              ]
+            }
+          }
+        },
+        "hello": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "3ac06a2c6e40902aac64da5093b3a0d9",
+              "fixture": "hello",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "6da3bfe001c537ada06833cbe1b7c6a7919c4f9ff92754719c132b866af1ec24",
+              "build_id": "8956d55919e3928a17f6fdc6ee2213764cd41cfd54abfae52b9fc06dbac52e97",
+              "environment": "azahar",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "hello:42"
+              ]
+            }
+          }
+        },
+        "hooks_sqlite": {
+          "result": "not_applicable",
+          "reason": "Azahar lacks the Luma3DS SVC for the runtime library loader."
+        },
+        "isolates": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "60ffee01b73b4ee666c6e1eb0e409bf1",
+              "fixture": "isolates",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "3fb1ed140f4ac51dee7512fd15386ed3c7553deb87a5571ed60cb09f316ddba4",
+              "build_id": "ee7f3486b36cfa1476ea2378951f9b4428386566dccfc17c87065386c4054401",
+              "environment": "azahar",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "spawn:echo:ping",
+                "run:42:bad-input",
+                "exit:42",
+                "transfer:55",
+                "pause-resume:resumed",
+                "kill:ok",
+                "kill-busy:ok",
+                "on-error:true",
+                "fan-out:0,1,4,9,16,25",
+                "spawn-uri:unsupported"
+              ]
+            }
+          }
+        },
+        "libraries": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "96c3f4e925ad2d175fcfab18955d6e4e",
+              "fixture": "libraries",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "385696662f60e01fda3c707ba5d175e91cc997d1ecc5f7b4c172162681ca4a93",
+              "build_id": "96ad923acc642d7257a360fcdc7b444d3b75ceea51420ee9c09c8c0440e3497b",
+              "environment": "azahar",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "core-int:true",
+                "core-unicode:true",
+                "core-time:true",
+                "core-gc:true",
+                "core-stack:true",
+                "convert:true",
+                "typed-data:true",
+                "math:true",
+                "async:true",
+                "developer:true",
+                "developer-heap:true",
+                "io-fat32:true"
+              ]
+            }
+          }
+        },
+        "limits": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "fe584ea6e789f70d18c9ff18f39c58d0",
+              "fixture": "limits",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "4fd9ea128c2d49fbe657323752c28d10ef53af9b6249e0c51822aa18392c35dd",
+              "build_id": "c6c9d3931bd3788e4bfeab8b171bb87e4629600c6c5302651108ea9bd50732c9",
+              "environment": "azahar",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "oom:true:true",
+                "isolates:true:true:true"
+              ]
+            }
+          }
+        },
+        "net_http": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "5f41467f06969891dc65d9fb29c6a477",
+              "fixture": "net_http",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "2f4a5448e7102fc37f03d0a3d33f3f4f45002876013ce0be6270e7f09a426967",
+              "build_id": "da112163367a96ba494834b9422a50cf5802da2e71a0b4e0d9b93622162fb245",
+              "environment": "azahar",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "http-get:http-ok",
+                "ws-echo:ws:hello",
+                "https-valid:true",
+                "wss-echo:echo:ctr-ws",
+                "tls-untrusted-rejected:true",
+                "tls-wrong-host-rejected:true",
+                "tls-expired-rejected:true",
+                "tls-recovery:recovered",
+                "tls-malformed-rejected:true"
+              ]
+            }
+          }
+        },
+        "network_stack": {
+          "result": "pass",
+          "runs": {
+            "network": {
+              "schema": 2,
+              "run_id": "bc0e485d4bf4b83847ae8920bb394381",
+              "fixture": "network_stack",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "d6b7894c71c0d3df43f6263ceafc67208188655990dddaec13b3840d0b0c615d",
+              "build_id": "5ae4959b949fc98ea47d797ca76d2d848e9aabb09addd5bc0a0eee5918bdbe5d",
+              "environment": "azahar",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "https:verified workers:2 sum:30",
+                "shelf:ready:17527",
+                "shelf:received"
+              ]
+            }
+          }
+        },
+        "numeric": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "2f3d90dc14bc318a7987e22330c07898",
+              "fixture": "numeric",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "0fbca231fc283f7a2b560caf50572dbafb1d9a8bb68abeb84ddf324b28a01275",
+              "build_id": "58a23a1731d0edc9ce13866bec9c630ccf71a083c731a2f7854dd8ddce8870ea",
+              "environment": "azahar",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "focused numeric checks passed"
+              ]
+            }
+          }
+        },
+        "package_entry": {
+          "result": "pass",
+          "runs": {
+            "compile_sha256": "db665687cbd539a4ee55076616a967d778506f57a23291202fe908972fb812bc",
+            "run": {
+              "schema": 2,
+              "run_id": "d4e6b29f09ea56d3f7ffd77b303d9eb8",
+              "fixture": "package_entry",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "db665687cbd539a4ee55076616a967d778506f57a23291202fe908972fb812bc",
+              "build_id": "07e9227a06e4d7ee1778fdea259592b22e85cd2521d6b591fe56db1b37e0cdc6",
+              "environment": "azahar",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "branch:io",
+                "define:ctr||x=y",
+                "asset:romfs-ok",
+                "args:[\"one two\",\"--flag\",\"\"]"
+              ]
+            },
+            "unicode": {
+              "schema": 2,
+              "run_id": "72cedb600167b13620005efa7803ef49",
+              "fixture": "package_entry",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "db665687cbd539a4ee55076616a967d778506f57a23291202fe908972fb812bc",
+              "build_id": "07e9227a06e4d7ee1778fdea259592b22e85cd2521d6b591fe56db1b37e0cdc6",
+              "environment": "azahar",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "branch:io",
+                "define:ctr||x=y",
+                "asset:romfs-ok",
+                "args:[\"two words\",\"caf\u00e9 \u96ea\",\"\",\"--ctr-run=x\"]"
+              ]
+            },
+            "empty": {
+              "schema": 2,
+              "run_id": "8dccf08df70c8e952bdccc2293117391",
+              "fixture": "package_entry",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "db665687cbd539a4ee55076616a967d778506f57a23291202fe908972fb812bc",
+              "build_id": "07e9227a06e4d7ee1778fdea259592b22e85cd2521d6b591fe56db1b37e0cdc6",
+              "environment": "azahar",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "branch:io",
+                "define:ctr||x=y",
+                "asset:romfs-ok",
+                "args:[]"
+              ]
+            },
+            "test": {
+              "schema": 2,
+              "run_id": "c19cad0feb8f3ff6b976aa5e2dba9ae3",
+              "fixture": "package_entry-test",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "840451cd9aff190617e6d4b6e61ae40a76ab67b9753a9eadac17e2f9154d3139",
+              "build_id": "80082e044e946b332edb1a38fa41bce5c222b13aa532d37d7fb7151e66de1cd2",
+              "environment": "azahar",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "test_exit_code": 0,
+              "cleanup": "pass",
+              "command_exit": 0,
+              "tests_passed": 2,
+              "tests_failed": 0,
+              "tests_skipped": 0
+            }
+          }
+        },
+        "platform": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "66ada5d086d80d505baedb1eb47a8ff5",
+              "fixture": "platform",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "63a848f211133961ff15a6b5460e74b6c5d3c238ad8c572fdd00266895dc510f",
+              "build_id": "4561d48a86eadb5964b84b0ad2b1e7192007d88b134a4346103d25df74a7f6fd",
+              "environment": "azahar",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "os:ctr",
+                "environment:0",
+                "processors:true",
+                "locale:true",
+                "hostname:ctr",
+                "os-version:true",
+                "version:true",
+                "executable:true",
+                "script:true",
+                "pid:true",
+                "rss:true:true",
+                "separator:/",
+                "stdout line",
+                "print line",
+                "partial",
+                " then print",
+                "stdin:0",
+                "sleep:true",
+                "process:Process is not supported on CTR (dart:io)",
+                "exit-code:0"
+              ],
+              "stderr": [
+                "stderr line"
+              ]
+            }
+          }
+        },
+        "romfs": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "2f9abeb2fece18186d9181dfd565d2ad",
+              "fixture": "romfs",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "1b132de05094fa8b46223e673b2d60cf2a9ecee4e088fc51b9939eba31a89559",
+              "build_id": "3f967d74155ecb99b77730adf809086a50d8b6a83e17408254577677b960f498",
+              "environment": "azahar",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "hello:hello from romfs",
+                "absolute:romfs:/data/hello.txt:hello from romfs",
+                "zero:true:0",
+                "binary:6:00 01 02 7f 80 ff",
+                "list:dir:romfs:/data/nested",
+                "list:file:romfs:/data/hello.txt",
+                "list:file:romfs:/data/nested/binary.bin",
+                "list:file:romfs:/data/zero.bin",
+                "missing:false",
+                "write:error:30",
+                "cross-device:original:true"
+              ]
+            }
+          }
+        },
+        "snake": {
+          "result": "pass",
+          "runs": {
+            "test": {
+              "schema": 2,
+              "run_id": "db46956c0a5a803c04d686748d5de620",
+              "fixture": "snake-test",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "32be23960868dfef01c2bc45d64423f9a871aee61b8c1058afebdf35bcc083df",
+              "build_id": "579c4ac9de4fced68a745db7f1b663ee434919cd7748a43c27c33ac7aaf8e43a",
+              "environment": "azahar",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "test_exit_code": 0,
+              "cleanup": "pass",
+              "command_exit": 0,
+              "tests_passed": 2,
+              "tests_failed": 0,
+              "tests_skipped": 0,
+              "test_path": "test/io_test.dart",
+              "entry_point": "test/io_test.dart",
+              "test_source_sha256": "583f2bf6a7d4db71da660c77907bc6e1a88f8fe892bc373556e2573f51817ef0"
+            }
+          }
+        },
+        "sockets": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "098ecc2ea44dc79fdfac810df270b581",
+              "fixture": "sockets",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "0c40f99ab0b331bd92ec03582e4763922379ea53a170cd360a8cf6ac6d8d52eb",
+              "build_id": "0f9e3ee325a21cbfd04c8305941a9c4e3c1c890b7b62d8cd9c057d628f28b347",
+              "environment": "azahar",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "tcp-echo:65536:true",
+                "half-close:hello:world",
+                "peer-close:writer-settled",
+                "udp:ack:udp-ping-1,ack:udp-ping-2",
+                "exact-read:ABCDEFGH",
+                "sync:sync-ok",
+                "lookup-numeric:127.0.0.1",
+                "lookup-local:127.0.0.1:::1",
+                "lookup-wrong-family:true",
+                "lookup-unknown:true",
+                "connect-refused:true",
+                "ipv6-parse:true:::ffff:127.0.0.1",
+                "interfaces-loopback:true"
+              ]
+            }
+          }
+        },
+        "standard_input": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "8b25c827376055a6747904eb95a75e1f",
+              "fixture": "standard_input",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "3a8d38bddae60cd401e19183cb16fb584ef8f94655a1190b20ae85caa5a6d255",
+              "build_id": "59ff8e0704ab9fa72620c0fe2a420cce2bb9fc29a320fbc52ade8a94f9027f1a",
+              "environment": "azahar",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "1:caf\u00e9",
+                "2:\u96ea",
+                "eof:2"
+              ]
+            },
+            "test": {
+              "schema": 2,
+              "run_id": "2ff66f59440dfb2fff117362b2dcc261",
+              "fixture": "standard_input-test",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "5370260b0ea852ebf1af01cf81e0cbf0bd254a60862574b9a84c2359bf1ff5ce",
+              "build_id": "1c04d240d3077775796cd293d23b76a8cc169049fe8c731fe5d8a847cd46ae00",
+              "environment": "azahar",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "test_exit_code": 0,
+              "cleanup": "pass",
+              "command_exit": 0,
+              "tests_passed": 1,
+              "tests_failed": 0,
+              "tests_skipped": 0
+            }
+          }
+        },
+        "subnormal": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "b2b82247b065ba7215d1c42b4b29982e",
+              "fixture": "subnormal",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "4dfd4b4528814b97bbd6f8cd30d59515d4074cf9425f21ef6d89e9203c6dee96",
+              "build_id": "b7ac67428e2977bcb4487ba382c9fc64dda25d200e25bef5b44bb9e21ebf7caf",
+              "environment": "azahar",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "add:2",
+                "subtract:1",
+                "multiply:2",
+                "divide:1",
+                "simd:ok",
+                "rounded:ok"
+              ]
+            }
+          }
+        },
+        "unsupported_apis": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "4c1d94ffa818ca3b850be0a5dbbd543c",
+              "fixture": "unsupported_apis",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "b4f501b8e17513b76de580af188cc5c9f9446d255277b223f5a54f5950a2e0fc",
+              "build_id": "d79625fd4ae3d0e9a3e1572d849dbe0cf38958c49f6c5881f6b29934c7585059",
+              "environment": "azahar",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "process_run:ok",
+                "process_start:ok",
+                "process_kill_pid:ok",
+                "process_signal:ok",
+                "link_create:ok",
+                "dir_watch:ok",
+                "file_set_mtime:ok",
+                "isolate_spawn_uri:ok",
+                "isolate_resolve_pkg:ok",
+                "socket_ipv6:ok",
+                "socket_unix:ok",
+                "socket_ipv6_multicast:ok",
+                "ffi_open_missing:ok"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "console_aot": {
+      "environment": "console_aot",
+      "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+      "fixtures": {
+        "async": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "d53dabc9005bdae54774d4463a6d3d09",
+              "fixture": "async",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "85e25694c6d252d24e12d74dd28187bea51eb12538af467344114a70cb272994",
+              "build_id": "0f685b3316328077c12e5d82c24098ecd323babe44ff42ad626b9f887e5c4946",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "async:pass"
+              ]
+            }
+          }
+        },
+        "created_project_test": {
+          "result": "pass",
+          "runs": {
+            "template": {
+              "schema": 2,
+              "run_id": "42f9509f39b07f867db1846f8f414a61",
+              "fixture": "created_project_test-test",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "8c2426efc4eaa251b3dcef381c0555a52ee54d85cd8780d404bda76bec67bc87",
+              "build_id": "e9114ceccb5d938dc8f018469340db66cccffdee9ebaf9cc7c3a324929a722fc",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "test_exit_code": 0,
+              "cleanup": "pass",
+              "command_exit": 0,
+              "tests_passed": 3,
+              "tests_failed": 0,
+              "tests_skipped": 0
+            },
+            "missing_file": {
+              "schema": 2,
+              "run_id": "164123414cbec06de257a47d4ab3dc74",
+              "fixture": "created_project_test-test",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "ee2d4e38aea0797e0bcfd5b9dd0ab5d233d38b38229b71d7281c9a5c13ab0232",
+              "build_id": "6aad0338fa8a2e687e80b5a1d83d27c9f2fc6b2f5d8a050e043096f4eac46957",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "test_exit_code": 1,
+              "cleanup": "pass",
+              "command_exit": 1,
+              "tests_passed": 0,
+              "tests_failed": 1,
+              "tests_skipped": 0,
+              "errors": [
+                "PathNotFoundException: Cannot open file, path = 'missing-qualification-file.txt' (OS Error: No such file or directory, errno = 2)"
+              ]
+            }
+          }
+        },
+        "dartbrew_test": {
+          "result": "pass",
+          "runs": {
+            "test": {
+              "schema": 2,
+              "run_id": "93dacf6748953d235acc91cb2282ea39",
+              "fixture": "dartbrew_test-test",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "41487ae8ada891c78cf796d1dca49a00962303c4f22745829e70a797c9aa46e6",
+              "build_id": "31186c22a3735015caeb447e1c508a99fcec92289c429e49c6a5e82f67c219af",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "test_exit_code": 0,
+              "cleanup": "pass",
+              "command_exit": 0,
+              "tests_passed": 2,
+              "tests_failed": 0,
+              "tests_skipped": 0
+            }
+          }
+        },
+        "dispatch": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "80bc28268a7ee943124c8caa6ccf7cbd",
+              "fixture": "dispatch",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "529985fb0e5a74e94df5ee6547cece0648d0667f0c87d42172dcb3027b3f6c8b",
+              "build_id": "e43ba02523218612e194051249d87c3ca2d0ac6e4976abc890755324dbbc9939",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "dispatch:128"
+              ]
+            }
+          }
+        },
+        "exceptions": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "0635e1117f088829172a3c1eb03ec258",
+              "fixture": "exceptions",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "b7332ff07c38f0a1dcc064a5ebdd90e32f880d126baf1c87a4a3ba1839a5f1dc",
+              "build_id": "f44f9df3cc5605ef9d7d379af18eeb36f7ea4836121021c06d0333720f885371",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "exception:pass"
+              ]
+            }
+          }
+        },
+        "exit_code": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "a98d7cfbd736346512f2adcdc9f52d1b",
+              "fixture": "exit_code",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "96dfb776bab363ff5b5112d01e9a5acfda6b69785b7c6e33af42334be87c0c17",
+              "build_id": "0158221721a168f5b9a32413737f0b7c2e58d8f6648edc2c4473c3e8ffea82e8",
+              "environment": "hardware",
+              "outcome": "fail",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "exit_code": 3,
+              "cleanup": "pass",
+              "command_exit": 3,
+              "stdout": [
+                "exit:3",
+                "partial line"
+              ]
+            }
+          }
+        },
+        "ffi_interop": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "8445d87028fc185b497aaa5b6f17b3d3",
+              "fixture": "ffi_interop",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "7b9daeaadfb98106eac215eb62cb1180979abfab23f8a684e7c57a01f103dcfb",
+              "build_id": "36d4599f27380be0e3add0d35dcd930ac22d48605f12a071060e922207a1e5cb",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "static-ffi:5:42:15:true",
+                "abi-oracle:true:true:true:true",
+                "abi-layout:true:true:true",
+                "dart-api-dl:true",
+                "flutter-wire:ctr/math:BwNhZGQMAgMCAAAAAwMAAAA=:AAMFAAAA",
+                "flutter-wire:ctr/math:BwRmYWlsAA==:AQcGRV9ERU1PBwNiYWQA",
+                "channels:true:5:true:true:ping-from-c:reply-ok",
+                "channel-lifetime:true:true:true:true:true",
+                "channel-reordering:1:3",
+                "exec-features:supported:supported"
+              ]
+            }
+          }
+        },
+        "ffigen_libctru": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "284d21dbe3a26fbb771bf2f6371a6a64",
+              "fixture": "ffigen_libctru",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "54a61c34df58596f5d9b9506a01e3069bf95768994547f5f9c0bb976ce52ccf9",
+              "build_id": "014ab11294c95cedd66da2bedc79ed7dee1cc248fa9d998118689070aefbbed8",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "hid:sampled layout:16"
+              ]
+            }
+          }
+        },
+        "files": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "fb6c1f6aeb02d8503c320a3d50b44e4d",
+              "fixture": "files",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "ae138ab1d65012453bb7432041442f43d2917c3c75ee43989e3746257cd8573a",
+              "build_id": "3d0e5961f6f2e3be0b14e8fc038202c44d5cc783d0abeefa057f7c84f146e482",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "temp:/dartbrew/tmp:true:true",
+                "cwd:true",
+                "write:hello:5",
+                "append:hello world:11",
+                "truncate:hello:5",
+                "short-reads:llo:0:ello:2:lo:5",
+                "after-append: world",
+                "list:dir:files_fixture/tree/a",
+                "list:dir:files_fixture/tree/a/b",
+                "list:file:files_fixture/tree/a/b/two.txt",
+                "list:file:files_fixture/tree/a/one.txt",
+                "rename:1:false",
+                "delete:false",
+                "stat:notFound",
+                "missing:PathNotFoundException",
+                "access:read-only:write-only:unchanged",
+                "paths:empty-not-found:deleted-cwd:restored",
+                "pipe:sync:async:bytes:eof:pause:cancel",
+                "link:Link is not supported on CTR (dart:io)",
+                "watch:File system watching is not supported on this platform",
+                "random:AMZ:11",
+                "wide-offset:2147483649:4294967295",
+                "large-offset:2:1:11",
+                "random:A1234M6789Z",
+                "case-alias:true:A1234M6789Z",
+                "replace:false:A1234M6789Z",
+                "timestamp:true:true",
+                "sdmc:same:true:/3ds/dartbrew_files_fixture.txt",
+                "uri-base:true",
+                "concurrent:40:true",
+                "create-temp:true",
+                "compression:true:true",
+                "cleanup:false"
+              ]
+            }
+          }
+        },
+        "gc_stress": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "805a7eea72b4f0227ab2bd54c23de382",
+              "fixture": "gc_stress",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "4e9942408a0e6f1932ea779563b68e01f47e2baa8479b204a17d05180fca0e2f",
+              "build_id": "be698ea4529c89a4e51fb427773e4a1f6f3dbe371f967ccae1cf6b4e9feadae9",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "gc:pass"
+              ]
+            }
+          }
+        },
+        "hello": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "9e5f0bf4f6dd9151ce105953c29c93b4",
+              "fixture": "hello",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "284d59f2338a3d807e1114a9f3bfdec0847107f8bd335c56f65f92fd3fc40e43",
+              "build_id": "e46ed45a7904b1ba99cdf1a95820e7e55b8ff80b592df23e28336d1320d4647e",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "hello:42"
+              ]
+            }
+          }
+        },
+        "hooks_sqlite": {
+          "result": "pass",
+          "runs": {
+            "sqlite": {
+              "schema": 2,
+              "run_id": "19e221d22e98b9bc115b94d06797c82d",
+              "fixture": "hooks_sqlite",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "be4846b581fd4ada10fd6dcff3321ae72602a5a6910dd97b234f6cf63199f273",
+              "build_id": "4ec62c0ffa29a6d903021bba2ff95b537c12ba66051c47991087ba2a340b2e0e",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "sqlite:version=3055000",
+                "sqlite:sum=42"
+              ]
+            }
+          }
+        },
+        "isolates": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "0414f2352e29edfbda30049ba8c7ca23",
+              "fixture": "isolates",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "3ad92ffe830bfdbb6dc27ceb4b008f09abc9ce106613bc67e2d774c970012edf",
+              "build_id": "940bc9a94bb0311c079443512c1ffa6c88e1521e730fa51a7faef8d5adb7ad14",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "spawn:echo:ping",
+                "run:42:bad-input",
+                "exit:42",
+                "transfer:55",
+                "pause-resume:resumed",
+                "kill:ok",
+                "kill-busy:ok",
+                "on-error:true",
+                "fan-out:0,1,4,9,16,25",
+                "spawn-uri:unsupported"
+              ]
+            }
+          }
+        },
+        "libraries": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "a9b00f9c87d126fc28481ac033cbf60a",
+              "fixture": "libraries",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "f3b01fae80d7ef8a43968aa9bcb6629f1362298bb9b8e850242484335b524672",
+              "build_id": "88e5bce9105109d5af0c312a7f9003f5b24ea5d05febcbc9a44db31cac738050",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "core-int:true",
+                "core-unicode:true",
+                "core-time:true",
+                "core-gc:true",
+                "core-stack:true",
+                "convert:true",
+                "typed-data:true",
+                "math:true",
+                "async:true",
+                "developer:true",
+                "developer-heap:true",
+                "io-fat32:true"
+              ]
+            }
+          }
+        },
+        "limits": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "3c5552ebaba6f44ffccae9aab537c698",
+              "fixture": "limits",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "1af90614b64f15ba487c4654277675a8145e3db1187e5ae7dc432ada7c91c5ce",
+              "build_id": "8bd69bcbe230de6e92baf5348492521083bbb78c9ed13bc592217ea0a1db622f",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "oom:true:true",
+                "isolates:true:true:true"
+              ]
+            }
+          }
+        },
+        "net_http": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "58321c250affd098a312a50d597853af",
+              "fixture": "net_http",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "8e6d6dbdbcd5fd5bb3b985c7bce7da964e8f0a663d7ba099efdd7b90752bc8fc",
+              "build_id": "4cdd915033b18ef1ff5c372797ef1d7f198b6258c8bb463f04df79202f293a94",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "http-get:http-ok",
+                "ws-echo:ws:hello",
+                "https-valid:true",
+                "wss-echo:echo:ctr-ws",
+                "tls-untrusted-rejected:true",
+                "tls-wrong-host-rejected:true",
+                "tls-expired-rejected:true",
+                "tls-recovery:recovered",
+                "tls-malformed-rejected:true"
+              ]
+            }
+          }
+        },
+        "network_stack": {
+          "result": "pass",
+          "runs": {
+            "network": {
+              "schema": 2,
+              "run_id": "18a0c6159342f8b446e7c78c35a5b9c1",
+              "fixture": "network_stack",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "3983137c224ecd7426746fc4ad8ed3f58f41c82d1a1663949b0e9f5a2ecd2395",
+              "build_id": "a629788199a618e5e1917bca69a3306127e7352eb58f4628aa2c22e4065dc17f",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "https:verified workers:2 sum:30",
+                "shelf:ready:17527",
+                "shelf:received"
+              ]
+            }
+          }
+        },
+        "numeric": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "715709417a0798eec88c92782401203a",
+              "fixture": "numeric",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "42cffe41f93cbf06dd1d3fddb3edfb675f4418c562f7c82b1e17817ffc5a97ae",
+              "build_id": "32b99366ff5346d74f80455a161f238b2acfcb938893c0caf3b18f7bfe2642eb",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "focused numeric checks passed"
+              ]
+            }
+          }
+        },
+        "package_entry": {
+          "result": "pass",
+          "runs": {
+            "compile_sha256": "c533913cffad99f9f1c42fad2734ebc5838b288a0da733f249aa6f67efe5ede6",
+            "run": {
+              "schema": 2,
+              "run_id": "5e447ea94b07671c9fab08f6655f4c1d",
+              "fixture": "package_entry",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "c533913cffad99f9f1c42fad2734ebc5838b288a0da733f249aa6f67efe5ede6",
+              "build_id": "a1bdeda3a2fb2ddaabc750c931f378c35858add895883784e6792cce1156f6fc",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "branch:io",
+                "define:ctr||x=y",
+                "asset:romfs-ok",
+                "args:[\"one two\",\"--flag\",\"\"]"
+              ]
+            },
+            "unicode": {
+              "schema": 2,
+              "run_id": "692fd7e39953878234e209a3073923ae",
+              "fixture": "package_entry",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "c533913cffad99f9f1c42fad2734ebc5838b288a0da733f249aa6f67efe5ede6",
+              "build_id": "a1bdeda3a2fb2ddaabc750c931f378c35858add895883784e6792cce1156f6fc",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "branch:io",
+                "define:ctr||x=y",
+                "asset:romfs-ok",
+                "args:[\"two words\",\"caf\u00e9 \u96ea\",\"\",\"--ctr-run=x\"]"
+              ]
+            },
+            "empty": {
+              "schema": 2,
+              "run_id": "2645be12f228aa8bb3a844cdc8f89743",
+              "fixture": "package_entry",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "c533913cffad99f9f1c42fad2734ebc5838b288a0da733f249aa6f67efe5ede6",
+              "build_id": "a1bdeda3a2fb2ddaabc750c931f378c35858add895883784e6792cce1156f6fc",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "branch:io",
+                "define:ctr||x=y",
+                "asset:romfs-ok",
+                "args:[]"
+              ]
+            },
+            "test": {
+              "schema": 2,
+              "run_id": "5da5fc409f90d7bbaa4b5af3641e6baa",
+              "fixture": "package_entry-test",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "f8e8e95fc1616246de9d1066bf755ef296db2c2511723758b83753bb7b2fdc39",
+              "build_id": "b37ad1218ea39fc8a120d176f622c50ec0e755c0eb1814e2c656eb66c2ddb75c",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "test_exit_code": 0,
+              "cleanup": "pass",
+              "command_exit": 0,
+              "tests_passed": 2,
+              "tests_failed": 0,
+              "tests_skipped": 0
+            }
+          }
+        },
+        "platform": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "7083fc5205a81f963acabcdccefbe7f3",
+              "fixture": "platform",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "a054007001b72cda9a078948e5d602cc50185d0dbd546a90550aad18e2e5ee9d",
+              "build_id": "d94d57bcc5f1238a9430f9611d2049d176bf40f6acf7244cfdd2ac06b5363305",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "os:ctr",
+                "environment:0",
+                "processors:true",
+                "locale:true",
+                "hostname:ctr",
+                "os-version:true",
+                "version:true",
+                "executable:true",
+                "script:true",
+                "pid:true",
+                "rss:true:true",
+                "separator:/",
+                "stdout line",
+                "print line",
+                "partial",
+                " then print",
+                "stdin:0",
+                "sleep:true",
+                "process:Process is not supported on CTR (dart:io)",
+                "exit-code:0"
+              ],
+              "stderr": [
+                "stderr line"
+              ]
+            }
+          }
+        },
+        "romfs": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "0a93d81477478aaa4682f1d3fdf33c4a",
+              "fixture": "romfs",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "a297cfd7c04f4921984b5c8b222ec4657b01eb43a8899e872699bafba9aef61b",
+              "build_id": "4269f5af468e4dbc249d8e0bb37b0f93f79b082fddfd85820bfd2febb8649988",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "hello:hello from romfs",
+                "absolute:romfs:/data/hello.txt:hello from romfs",
+                "zero:true:0",
+                "binary:6:00 01 02 7f 80 ff",
+                "list:dir:romfs:/data/nested",
+                "list:file:romfs:/data/hello.txt",
+                "list:file:romfs:/data/nested/binary.bin",
+                "list:file:romfs:/data/zero.bin",
+                "missing:false",
+                "write:error:30",
+                "cross-device:original:true"
+              ]
+            }
+          }
+        },
+        "snake": {
+          "result": "pass",
+          "runs": {
+            "test": {
+              "schema": 2,
+              "run_id": "334826cffea2699a2a903a031b8bfcf5",
+              "fixture": "snake-test",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "e5542ce4d635d89df3b0c60df620acfc0128d0c90291b4fbd40b2c3a803712e8",
+              "build_id": "5d493f937080b63bdac593ed4ce4b769200800d39c8691e1110381adf127d9a3",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "test_exit_code": 0,
+              "cleanup": "pass",
+              "command_exit": 0,
+              "tests_passed": 2,
+              "tests_failed": 0,
+              "tests_skipped": 0,
+              "test_path": "test/io_test.dart",
+              "entry_point": "test/paired_io.dart",
+              "test_source_sha256": "583f2bf6a7d4db71da660c77907bc6e1a88f8fe892bc373556e2573f51817ef0"
+            }
+          }
+        },
+        "sockets": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "b557412851ae729f1772169aa65e201d",
+              "fixture": "sockets",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "4a3f076e7f89673151dbdb0c572b4e4b1291e5ce8cadd4038d7f28e19b1dc83b",
+              "build_id": "0e3e3f76769d87c5f6ffa0979ae8dda835c3922e5b6c586085858c0c8c9c81a1",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "tcp-echo:65536:true",
+                "half-close:hello:world",
+                "peer-close:writer-settled",
+                "udp:ack:udp-ping-1,ack:udp-ping-2",
+                "exact-read:ABCDEFGH",
+                "sync:sync-ok",
+                "lookup-numeric:127.0.0.1",
+                "lookup-local:127.0.0.1:::1",
+                "lookup-wrong-family:true",
+                "lookup-unknown:true",
+                "connect-refused:true",
+                "ipv6-parse:true:::ffff:127.0.0.1",
+                "interfaces-loopback:true"
+              ]
+            }
+          }
+        },
+        "standard_input": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "26da37152ece3ccc9180deadfd301e47",
+              "fixture": "standard_input",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "3948f9939ebaa587abd4e98ffffb03df61bdc116ca2643575ddbe790a36ad0bb",
+              "build_id": "a163bc33dc6e06d17d4fd3f234ca165d1cda1228bcb5ab68f51c186a2d36ea2c",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "1:caf\u00e9",
+                "2:\u96ea",
+                "eof:2"
+              ]
+            },
+            "test": {
+              "schema": 2,
+              "run_id": "74fdcb21fc43a8cf8605e8a831ace471",
+              "fixture": "standard_input-test",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "62a4cff35923aa0fb1bba6290d1576f407d0ad87c86a020dc097db5f1a0dee74",
+              "build_id": "8fe814a102a79570aea1712c2548f7376cd229cfda030cf2e5835ec118ad5b04",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "test_exit_code": 0,
+              "cleanup": "pass",
+              "command_exit": 0,
+              "tests_passed": 1,
+              "tests_failed": 0,
+              "tests_skipped": 0
+            }
+          }
+        },
+        "subnormal": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "7122aff55552e3b7947bf2bd3a150424",
+              "fixture": "subnormal",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "d0ba1cd667a11bb63395e68a4576f8568998a2e3349b622c9ccecc0fcf446c9a",
+              "build_id": "9564f877cf69286a91001c581beeed8465accf123ecd5cac7ed59b9d067fa783",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "add:2",
+                "subtract:1",
+                "multiply:2",
+                "divide:1",
+                "simd:ok",
+                "rounded:ok"
+              ]
+            }
+          }
+        },
+        "unsupported_apis": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "e8727b02bd3e77070b3baafe33e5ff92",
+              "fixture": "unsupported_apis",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "86866b93e2efde2bdaeafcddf46956ea7df20cbf5275b8fa8b193480d208b3a9",
+              "build_id": "50ce5f8828e2c674590428bca030ce2f4a38771cf7bdb32aa9523a12f09e01fd",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "process_run:ok",
+                "process_start:ok",
+                "process_kill_pid:ok",
+                "process_signal:ok",
+                "link_create:ok",
+                "dir_watch:ok",
+                "file_set_mtime:ok",
+                "isolate_spawn_uri:ok",
+                "isolate_resolve_pkg:ok",
+                "socket_ipv6:ok",
+                "socket_unix:ok",
+                "socket_ipv6_multicast:ok",
+                "ffi_open_missing:ok"
+              ]
+            }
+          }
+        },
+        "resource_probe": {
+          "result": "pass",
+          "runs": {
+            "probe": {
+              "schema": 2,
+              "run_id": "2777ed5c4496daf76feab6bb21e137c6",
+              "fixture": "resource_probe",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "caea21204e397a4e036293cc4b076414d5b8bdd7c71f599150fa7dd3ff6bbe7b",
+              "build_id": "f5e37a2062e3a7bb87b2385fad2de4fea5736963f3c2305955a34324bbc43679",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "oom:true:true",
+                "memory:baseline=130093056 peak=130097152 retained=23592960",
+                "isolates:true:true:true",
+                "children:live=32 peak=130117632",
+                "threads:initial=9 peak=15 quota=32"
+              ]
+            }
+          }
+        },
+        "scheduling_probe": {
+          "result": "pass",
+          "runs": {
+            "probe": {
+              "schema": 2,
+              "run_id": "03edcc19309547f46c6aa63ed947c089",
+              "fixture": "scheduling_probe",
+              "mode": "aot",
+              "compatibility": "0a334cc05ba504e540d17eada1931f42cdc87ec5d90e34a55a06f9707be93a4e",
+              "artifact_sha256": "9bbcbe258cd37b48e8acfccb65d84071a1712420333af184e8482a9fc3818be9",
+              "build_id": "124fb16fedd04ad241155c5ba52c440a60cbd6fac87ccf1ccd01fe814d7cb4ed",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "schedule:workers=2 progress=23 pulses=54 jitter_us=25352 echoes=20 slowest_us=51756"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "console_jit": {
+      "environment": "console_jit",
+      "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+      "fixtures": {
+        "async": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "9f51829feca479b3f029aab7c5c8e8d8",
+              "fixture": "async",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "3012c54a06232e72bf784d3727361ac816c13a69dc87f8b35532aa17911411e0",
+              "build_id": "70d31e0c75426da1b9e6767c3ca7dde10b33d4a505eabf7749931f71c7e663f6",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "async:pass"
+              ]
+            }
+          }
+        },
+        "created_project_test": {
+          "result": "pass",
+          "runs": {
+            "template": {
+              "schema": 2,
+              "run_id": "058bedd31857fc96c7da1c4e554ac951",
+              "fixture": "created_project_test-test",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "e52839b49ab50c78b311058550215ba7c9d6062198f1fb3892abcf76ac943ad9",
+              "build_id": "41cd9adebf87f68abe3816ad2c3a975580a60287a8345d30dc0c8576493a512d",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "test_exit_code": 0,
+              "cleanup": "pass",
+              "command_exit": 0,
+              "tests_passed": 3,
+              "tests_failed": 0,
+              "tests_skipped": 0
+            },
+            "missing_file": {
+              "schema": 2,
+              "run_id": "99373362012560f445ebfb9e425202ee",
+              "fixture": "created_project_test-test",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "8ce09281ac34f4f0da2e98a938f6f6695a6b3ee440885a91894459d48821aab5",
+              "build_id": "4d7932dc6a1177769a46067892ec95a914120a20cb37eaade72f262aa697d359",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "test_exit_code": 1,
+              "cleanup": "pass",
+              "command_exit": 1,
+              "tests_passed": 0,
+              "tests_failed": 1,
+              "tests_skipped": 0,
+              "errors": [
+                "PathNotFoundException: Cannot open file, path = 'missing-qualification-file.txt' (OS Error: No such file or directory, errno = 2)"
+              ]
+            }
+          }
+        },
+        "dartbrew_test": {
+          "result": "pass",
+          "runs": {
+            "test": {
+              "schema": 2,
+              "run_id": "2ef5d854047caebce1cd1230c0978567",
+              "fixture": "dartbrew_test-test",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "b1653bc197cc551f74811218454b60aa2a43d46cc83ef55b7988eb3a60ab2f55",
+              "build_id": "d8b160f712a6e9e8f82a6af4e2b32eaf2ecdc06f1a315ebfd2d60454083fe8e7",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "test_exit_code": 0,
+              "cleanup": "pass",
+              "command_exit": 0,
+              "tests_passed": 2,
+              "tests_failed": 0,
+              "tests_skipped": 0
+            }
+          }
+        },
+        "dispatch": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "f885a1dd8d3ad3d02ea8adc543302c56",
+              "fixture": "dispatch",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "a9b71f33ddb780be35e56f697a5bbffd343b44284615c7b08545cbce50f1f384",
+              "build_id": "87763ed49b95f5bbee797c593d23e2ee79c8b81b1381797afa45a0a0c7270142",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "dispatch:128"
+              ]
+            }
+          }
+        },
+        "exceptions": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "b3fceeade7244813aac8a36d0e41f1c5",
+              "fixture": "exceptions",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "949795e0a8538c904719b282a6a0e2e2b4c75bca630bb2fb14f4c8634ca2f1ea",
+              "build_id": "a9b76d132b2c9d830af6dc32b465974f62fb62529ba333f473e17b5ffc573a3b",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "exception:pass"
+              ]
+            }
+          }
+        },
+        "exit_code": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "723476f6a93ce8c2244762f464612cfb",
+              "fixture": "exit_code",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "4571b224e74271ce24a3c3214fe985a33fa6c61b0315647c34d966762a5ff174",
+              "build_id": "170a11b02c743b87fb72bb811e09c06d76b35b4ad78f57f24993dfeaaa27301c",
+              "environment": "hardware",
+              "outcome": "fail",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "exit_code": 3,
+              "cleanup": "pass",
+              "command_exit": 3,
+              "stdout": [
+                "exit:3",
+                "partial line"
+              ]
+            }
+          }
+        },
+        "ffi_interop": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "c3bfc4245c5b8f3616df7418ea1eb69f",
+              "fixture": "ffi_interop",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "fe0ebcbc572acefd3e2f4c8aa9ce5614d94713e817358d43b9bce149ab2f7067",
+              "build_id": "22d2d862b12ed6688b7c111eccdd91d3e0d72e593b1ad170629bffcf2bab4a91",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "static-ffi:5:42:15:true",
+                "abi-oracle:true:true:true:true",
+                "abi-layout:true:true:true",
+                "dart-api-dl:true",
+                "flutter-wire:ctr/math:BwNhZGQMAgMCAAAAAwMAAAA=:AAMFAAAA",
+                "flutter-wire:ctr/math:BwRmYWlsAA==:AQcGRV9ERU1PBwNiYWQA",
+                "channels:true:5:true:true:ping-from-c:reply-ok",
+                "channel-lifetime:true:true:true:true:true",
+                "channel-reordering:1:3",
+                "exec-features:supported:supported"
+              ]
+            }
+          }
+        },
+        "ffigen_libctru": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "54a2c24dc9945bad56a1db4ae06f1800",
+              "fixture": "ffigen_libctru",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "0a15e6b335119412d81144956b5fd3ea688ec69a4f4ca093ca7ab2f741e270d2",
+              "build_id": "c5642706b9e0538d109ca1663461ef93f9c7d56fc3a302d771e6b7bdc392b693",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "hid:sampled layout:16"
+              ]
+            }
+          }
+        },
+        "files": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "c1691b680c30e74ba90b7632e00e13d4",
+              "fixture": "files",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "9cff1434a09c05e8357d6c494fe58e57334c4466a0b4099ee15e1e68e5c0cb93",
+              "build_id": "5d3331630df0f4afba3f10274c040d4b1b805f2caca06bdc1534411133671d6f",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "temp:/dartbrew/tmp:true:true",
+                "cwd:true",
+                "write:hello:5",
+                "append:hello world:11",
+                "truncate:hello:5",
+                "short-reads:llo:0:ello:2:lo:5",
+                "after-append: world",
+                "list:dir:files_fixture/tree/a",
+                "list:dir:files_fixture/tree/a/b",
+                "list:file:files_fixture/tree/a/b/two.txt",
+                "list:file:files_fixture/tree/a/one.txt",
+                "rename:1:false",
+                "delete:false",
+                "stat:notFound",
+                "missing:PathNotFoundException",
+                "access:read-only:write-only:unchanged",
+                "paths:empty-not-found:deleted-cwd:restored",
+                "pipe:sync:async:bytes:eof:pause:cancel",
+                "link:Link is not supported on CTR (dart:io)",
+                "watch:File system watching is not supported on this platform",
+                "random:AMZ:11",
+                "wide-offset:2147483649:4294967295",
+                "large-offset:2:1:11",
+                "random:A1234M6789Z",
+                "case-alias:true:A1234M6789Z",
+                "replace:false:A1234M6789Z",
+                "timestamp:true:true",
+                "sdmc:same:true:/3ds/dartbrew_files_fixture.txt",
+                "uri-base:true",
+                "concurrent:40:true",
+                "create-temp:true",
+                "compression:true:true",
+                "cleanup:false"
+              ]
+            }
+          }
+        },
+        "gc_stress": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "3aa5894ba65d3db6f1f6b39c73cfb19a",
+              "fixture": "gc_stress",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "b3b7c2c574a22eceaaf4c846b00618c6cbb886939acc26f6bf3c8da9288a2a49",
+              "build_id": "a49cfd59421936a3936f4a9271b840eaa13047150e05c8f0c7c0ee5ad059bc09",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "gc:pass"
+              ]
+            }
+          }
+        },
+        "hello": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "a88630e0a2f1a55559f3c4da872711c2",
+              "fixture": "hello",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "65ed3559c7e5e38b18f07c7c95452a30c62787523a7198f7e5a11d1e0c43c820",
+              "build_id": "75f32b786c01755f7ae4ddb0ab035e8ddf92fccad767d637b20a32cb8c61f1f3",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "hello:42"
+              ]
+            }
+          }
+        },
+        "hooks_sqlite": {
+          "result": "pass",
+          "runs": {
+            "sqlite": {
+              "schema": 2,
+              "run_id": "c7f12dec71e53d0eb8372455472fd66e",
+              "fixture": "hooks_sqlite",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "b71b3b7053bfd980d126856ae050c011181350f87568c3c32b31b76112cf49ac",
+              "build_id": "628d2b52e5289853e040473430d742e7de6dfb3093645df9ea68bb36d773b591",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "sqlite:version=3055000",
+                "sqlite:sum=42"
+              ]
+            }
+          }
+        },
+        "isolates": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "05b7b5f37f3cb2883b6be42d76d61b00",
+              "fixture": "isolates",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "bbfdb0cb7fef44a7eb535224ddaf5f9a6a3bc57be83291f3e33ff0a6ce82a34e",
+              "build_id": "5aa024717a4d5ff9a7ce96c6f7ef05227c445e4aa52949460b47573dd440ee88",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "spawn:echo:ping",
+                "run:42:bad-input",
+                "exit:42",
+                "transfer:55",
+                "pause-resume:resumed",
+                "kill:ok",
+                "kill-busy:ok",
+                "on-error:true",
+                "fan-out:0,1,4,9,16,25",
+                "spawn-uri:unsupported"
+              ]
+            }
+          }
+        },
+        "libraries": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "696eb30fdc802b00f69869693b44601a",
+              "fixture": "libraries",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "c444c9df3c0ee25609c97ac09c1a8e2f32ef58c394b6740fa45292a83e8bd80f",
+              "build_id": "7973fd0868838705fb577b4789416881c9615bdeb25416e402b100e48ffbf8ba",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "core-int:true",
+                "core-unicode:true",
+                "core-time:true",
+                "core-gc:true",
+                "core-stack:true",
+                "convert:true",
+                "typed-data:true",
+                "math:true",
+                "async:true",
+                "developer:true",
+                "developer-heap:true",
+                "io-fat32:true"
+              ]
+            }
+          }
+        },
+        "limits": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "b8e646b23a9c0cab5cd0bfee02b9ce7f",
+              "fixture": "limits",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "11da3072fdf72f7f0c5ab4d69067a6cbbc26d6739b14754f8d6dedf55583e02e",
+              "build_id": "46e39a33065b0b8e4ec2de871f0d420ada9aa1389afe27e7eb11bf0373cf2902",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "oom:true:true",
+                "isolates:true:true:true"
+              ]
+            }
+          }
+        },
+        "net_http": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "6ad43a650cfa8e1ed29b736bbe22205b",
+              "fixture": "net_http",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "4f7452a85b794027ed0870989c987e09368a872eb9122a119701d4e3b1574eb8",
+              "build_id": "aa23e5569a581f09431c7cc32e51fce58db98e70c926a732fba9fe0232bdb87a",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "http-get:http-ok",
+                "ws-echo:ws:hello",
+                "https-valid:true",
+                "wss-echo:echo:ctr-ws",
+                "tls-untrusted-rejected:true",
+                "tls-wrong-host-rejected:true",
+                "tls-expired-rejected:true",
+                "tls-recovery:recovered",
+                "tls-malformed-rejected:true"
+              ]
+            }
+          }
+        },
+        "network_stack": {
+          "result": "pass",
+          "runs": {
+            "network": {
+              "schema": 2,
+              "run_id": "22520b0c7ea74eb2a84b8ec5b54cfae9",
+              "fixture": "network_stack",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "fc55ad6b3187e6a6db48e7ba7c623b060e47f61dfeddbcc433d5176485651102",
+              "build_id": "5336a50e144659facf6da8a684a8ef2201dab00a16a8e8e8ce18eed5939ab90c",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "https:verified workers:2 sum:30",
+                "shelf:ready:17527",
+                "shelf:received"
+              ]
+            }
+          }
+        },
+        "numeric": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "77f96e533f45bef9eb63e96580c2bded",
+              "fixture": "numeric",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "b9dc5c7750b86f3b45fbb9c5a162075e77a4a4a016dcdbb4f1ffe166c2caa4fb",
+              "build_id": "2b91c94253d3d117d3330f40924286a6b69c05a1f8b8b5c55c31cdffecfdcf2e",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "focused numeric checks passed"
+              ]
+            }
+          }
+        },
+        "package_entry": {
+          "result": "pass",
+          "runs": {
+            "compile_sha256": "43e30295ade462cd2e899a17944525c31730d18132ce4428756bb6378f3436a9",
+            "run": {
+              "schema": 2,
+              "run_id": "369b9e0f607d03dc77738b611190fd2f",
+              "fixture": "package_entry",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "43e30295ade462cd2e899a17944525c31730d18132ce4428756bb6378f3436a9",
+              "build_id": "a894dc6c28af2ba6e7a8f4d6465f4c0b7a51fd14835ee007171f35e6e6cfdf7d",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "branch:io",
+                "define:ctr||x=y",
+                "asset:romfs-ok",
+                "args:[\"one two\",\"--flag\",\"\"]"
+              ]
+            },
+            "unicode": {
+              "schema": 2,
+              "run_id": "0984a5ec6ecc4f83a1b2b0eb053ddb50",
+              "fixture": "package_entry",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "43e30295ade462cd2e899a17944525c31730d18132ce4428756bb6378f3436a9",
+              "build_id": "a894dc6c28af2ba6e7a8f4d6465f4c0b7a51fd14835ee007171f35e6e6cfdf7d",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "branch:io",
+                "define:ctr||x=y",
+                "asset:romfs-ok",
+                "args:[\"two words\",\"caf\u00e9 \u96ea\",\"\",\"--ctr-run=x\"]"
+              ]
+            },
+            "empty": {
+              "schema": 2,
+              "run_id": "9b696b5bc4842a54bb64966639291497",
+              "fixture": "package_entry",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "43e30295ade462cd2e899a17944525c31730d18132ce4428756bb6378f3436a9",
+              "build_id": "a894dc6c28af2ba6e7a8f4d6465f4c0b7a51fd14835ee007171f35e6e6cfdf7d",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "branch:io",
+                "define:ctr||x=y",
+                "asset:romfs-ok",
+                "args:[]"
+              ]
+            },
+            "test": {
+              "schema": 2,
+              "run_id": "03b6aa94689e8833b2187166f182bda2",
+              "fixture": "package_entry-test",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "9f62518622eabf1910db30c32ad7c6869dfd71fc8da5661cc0110e649e58c249",
+              "build_id": "018f013ffb60d0e8f9df2020b983582ce55aa359f0bae6713cb18ff9db90615f",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "test_exit_code": 0,
+              "cleanup": "pass",
+              "command_exit": 0,
+              "tests_passed": 2,
+              "tests_failed": 0,
+              "tests_skipped": 0
+            }
+          }
+        },
+        "platform": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "d9a7d46ac2584ef61474716163d36850",
+              "fixture": "platform",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "d1c9744bc8682770fbe5aafe04937e221d2fad9c9db0b10c5fdb4e06e4b2e5cd",
+              "build_id": "f36b884a21b5f7a6459079cfb0b8c4faf6faac0e5bc8e435769a55638cb82930",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "os:ctr",
+                "environment:0",
+                "processors:true",
+                "locale:true",
+                "hostname:ctr",
+                "os-version:true",
+                "version:true",
+                "executable:true",
+                "script:true",
+                "pid:true",
+                "rss:true:true",
+                "separator:/",
+                "stdout line",
+                "print line",
+                "partial",
+                " then print",
+                "stdin:0",
+                "sleep:true",
+                "process:Process is not supported on CTR (dart:io)",
+                "exit-code:0"
+              ],
+              "stderr": [
+                "stderr line"
+              ]
+            }
+          }
+        },
+        "romfs": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "0c41225ba3be2c4275622cab4d7c7a72",
+              "fixture": "romfs",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "2b4a4248bcaddb81300abd0c15ce235da6624afabba3412dd13817f28ec90de4",
+              "build_id": "aa22873ea581fcb2ef5c750bdfc2835a0462f7ef5cc82324b64d6e527aab6d43",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "hello:hello from romfs",
+                "absolute:romfs:/data/hello.txt:hello from romfs",
+                "zero:true:0",
+                "binary:6:00 01 02 7f 80 ff",
+                "list:dir:romfs:/data/nested",
+                "list:file:romfs:/data/hello.txt",
+                "list:file:romfs:/data/nested/binary.bin",
+                "list:file:romfs:/data/zero.bin",
+                "missing:false",
+                "write:error:30",
+                "cross-device:original:true"
+              ]
+            }
+          }
+        },
+        "snake": {
+          "result": "pass",
+          "runs": {
+            "test": {
+              "schema": 2,
+              "run_id": "e32e5a52aaa064d4c65be641fa072a0d",
+              "fixture": "snake-test",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "bdbad2002662ee49d398162e9a5aafdfbaff915302ebf135e77dfc78f6f506c6",
+              "build_id": "16d082fbd781c5f3a3f8f211781e6b03a103e2a06920c73f402841c62703d0d4",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "test_exit_code": 0,
+              "cleanup": "pass",
+              "command_exit": 0,
+              "tests_passed": 2,
+              "tests_failed": 0,
+              "tests_skipped": 0,
+              "test_path": "test/io_test.dart",
+              "entry_point": "test/paired_io.dart",
+              "test_source_sha256": "583f2bf6a7d4db71da660c77907bc6e1a88f8fe892bc373556e2573f51817ef0"
+            }
+          }
+        },
+        "sockets": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "9fa8c23b60e65f10cc3f4818aae3f019",
+              "fixture": "sockets",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "9f102c7a4acb29c60b211313830c57a5db81c14589ba966dfddfb5dd46e2931f",
+              "build_id": "99b15addf43a5b7ae63f38073231ac68cec306a097d69127ca854ecae06433ec",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "tcp-echo:65536:true",
+                "half-close:hello:world",
+                "peer-close:writer-settled",
+                "udp:ack:udp-ping-1,ack:udp-ping-2",
+                "exact-read:ABCDEFGH",
+                "sync:sync-ok",
+                "lookup-numeric:127.0.0.1",
+                "lookup-local:127.0.0.1:::1",
+                "lookup-wrong-family:true",
+                "lookup-unknown:true",
+                "connect-refused:true",
+                "ipv6-parse:true:::ffff:127.0.0.1",
+                "interfaces-loopback:true"
+              ]
+            }
+          }
+        },
+        "standard_input": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "93f47b348a6af5c8ac80ae02732d2c0f",
+              "fixture": "standard_input",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "d9bd96ec309c284350b80fc09d6ee68381a083da41329ba1779b571a668e6c08",
+              "build_id": "620e4764b6d0c46bc3fda269eec5fca6e382a486b1c436e602cf62695620549a",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "1:caf\u00e9",
+                "2:\u96ea",
+                "eof:2"
+              ]
+            },
+            "test": {
+              "schema": 2,
+              "run_id": "11c8b2067268d82b39117312229cadd4",
+              "fixture": "standard_input-test",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "f56b616aad81ec737226e7f75f067826575702bd343754f1c038131dea2d10e1",
+              "build_id": "8ae83c010e341e56959623aac84f2d39d3b488258d2724732c3d8b0af58b5c36",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "test_exit_code": 0,
+              "cleanup": "pass",
+              "command_exit": 0,
+              "tests_passed": 1,
+              "tests_failed": 0,
+              "tests_skipped": 0
+            }
+          }
+        },
+        "subnormal": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "f879c3d9f624a43ca7b184ae69c06794",
+              "fixture": "subnormal",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "3eea3ea803c3db4d06a8c0e2f61eb3e37ddca4632290eddbf81f70fdef686347",
+              "build_id": "18ac8969ff55a70b76a4b46cc6f1cae262813de26992bd21896dcc730c0bd81a",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "add:2",
+                "subtract:1",
+                "multiply:2",
+                "divide:1",
+                "simd:ok",
+                "rounded:ok"
+              ]
+            }
+          }
+        },
+        "unsupported_apis": {
+          "result": "pass",
+          "runs": {
+            "program": {
+              "schema": 2,
+              "run_id": "f8ee573919890b14e73cb582d0bdab67",
+              "fixture": "unsupported_apis",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "18b059e1c6e593b25e72709176a1dee04823327ad55fafef3cddabd34d2c7482",
+              "build_id": "c39b55cdb2e0fc623dc07cdde79f13f0003a2767f10e28cdcb068134594da548",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "process_run:ok",
+                "process_start:ok",
+                "process_kill_pid:ok",
+                "process_signal:ok",
+                "link_create:ok",
+                "dir_watch:ok",
+                "file_set_mtime:ok",
+                "isolate_spawn_uri:ok",
+                "isolate_resolve_pkg:ok",
+                "socket_ipv6:ok",
+                "socket_unix:ok",
+                "socket_ipv6_multicast:ok",
+                "ffi_open_missing:ok"
+              ]
+            }
+          }
+        },
+        "resource_probe": {
+          "result": "pass",
+          "runs": {
+            "probe": {
+              "schema": 2,
+              "run_id": "8bcd8bae382eab1f041338950b2e6d97",
+              "fixture": "resource_probe",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "cf107714f57d4b5ebed8f7cce8a49d29d069773d6c2944f1daad972bbabe019e",
+              "build_id": "a3f9d9d30fd5a6c716237b03390838684852425b3f7ce540ef5a65c40096da34",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "oom:true:true",
+                "memory:baseline=130097152 peak=130097152 retained=15990784",
+                "isolates:true:true:true",
+                "children:live=32 peak=130105344",
+                "threads:initial=10 peak=12 quota=32"
+              ]
+            }
+          }
+        },
+        "scheduling_probe": {
+          "result": "pass",
+          "runs": {
+            "probe": {
+              "schema": 2,
+              "run_id": "98234dcb3c8bb347bfd4a91675d6317e",
+              "fixture": "scheduling_probe",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "1cd1486412c91b3f66a42bd29765187bc04970718df62b4ce22bed2d858e2eb9",
+              "build_id": "3ee7061bf153d53033b2ef866ce5e5e8cc053d07b3635c2da82307e4525a7594",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "schedule:workers=2 progress=37 pulses=60 jitter_us=90863 echoes=20 slowest_us=110852"
+              ]
+            }
+          }
+        },
+        "kernel_uri": {
+          "result": "pass",
+          "runs": {
+            "kernel": {
+              "schema": 2,
+              "run_id": "0a04cac31c0f9b6d73901721d6a19d49",
+              "fixture": "kernel_uri",
+              "mode": "jit",
+              "compatibility": "28005aa66c4596e708789d570d131adf64cecc1ddcf493a50bdf49e36b81e5d9",
+              "artifact_sha256": "2bc1075b94dc25d6ac142c7411df303c89a2e378a1e341a25765bb839e504adb",
+              "build_id": "0cc56caa96ca987fd84eb4317ec266054680dffb7c72b3ac4a14ed0b2f10ed8b",
+              "environment": "hardware",
+              "outcome": "pass",
+              "reason": null,
+              "sdk_manifest_sha256": "c5f04b529f94629e705a7c8708c7f642fcdd4075e9dfb3d72035aa62e9c67560",
+              "cleanup": "pass",
+              "command_exit": 0,
+              "stdout": [
+                "kernel-uri:reject-file",
+                "kernel-uri:reject-https",
+                "kernel-uri:copy",
+                "kernel-uri:spawn",
+                "kernel-uri:nested:42"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "libraries": {
+      "schema": 1,
+      "apiSha256": "96cf1ffa8659489cb934cf4523d6cace14b67916921b4bb11b2594e49b65337e",
+      "kernelSha256": "48f3a1d2481ed06638d8cd8f498560dfa6606e4c1f91fa57dc0c351bb9a3e415",
+      "platformSha256": "0148856112b2eb223d11b35b576b6ea9db1ccc708721db18fd204c0eef20783a",
+      "aot": {
+        "imports": {
+          "dart:async": "accepted",
+          "dart:cli": "accepted",
+          "dart:collection": "accepted",
+          "dart:concurrent": "rejected",
+          "dart:convert": "accepted",
+          "dart:core": "accepted",
+          "dart:developer": "accepted",
+          "dart:ffi": "accepted",
+          "dart:html": "rejected",
+          "dart:html_common": "rejected",
+          "dart:indexed_db": "rejected",
+          "dart:io": "accepted",
+          "dart:isolate": "accepted",
+          "dart:js": "rejected",
+          "dart:js_interop": "rejected",
+          "dart:js_interop_unsafe": "rejected",
+          "dart:js_util": "rejected",
+          "dart:math": "accepted",
+          "dart:mirrors": "rejected",
+          "dart:nativewrappers": "accepted",
+          "dart:svg": "rejected",
+          "dart:typed_data": "accepted",
+          "dart:vmservice_io": "accepted",
+          "dart:web_audio": "rejected",
+          "dart:web_gl": "rejected"
+        },
+        "declarations": "pass"
+      },
+      "jit": {
+        "imports": {
+          "dart:async": "accepted",
+          "dart:cli": "accepted",
+          "dart:collection": "accepted",
+          "dart:concurrent": "rejected",
+          "dart:convert": "accepted",
+          "dart:core": "accepted",
+          "dart:developer": "accepted",
+          "dart:ffi": "accepted",
+          "dart:html": "rejected",
+          "dart:html_common": "rejected",
+          "dart:indexed_db": "rejected",
+          "dart:io": "accepted",
+          "dart:isolate": "accepted",
+          "dart:js": "rejected",
+          "dart:js_interop": "rejected",
+          "dart:js_interop_unsafe": "rejected",
+          "dart:js_util": "rejected",
+          "dart:math": "accepted",
+          "dart:mirrors": "rejected",
+          "dart:nativewrappers": "accepted",
+          "dart:svg": "rejected",
+          "dart:typed_data": "accepted",
+          "dart:vmservice_io": "accepted",
+          "dart:web_audio": "rejected",
+          "dart:web_gl": "rejected"
+        },
+        "declarations": "pass"
+      }
+    },
+    "compiler_checks": {
+      "il_aot": {
+        "mode": "aot",
+        "inventory_sha256": "4ad4e74db557a066e554df89367bb468f52f403e9a0750c7dcd8d194ee230391",
+        "kernel_sha256": "48f3a1d2481ed06638d8cd8f498560dfa6606e4c1f91fa57dc0c351bb9a3e415",
+        "snapshot_sha256": "7489399764697c9fd37d20c6e2c08330db702adbe6e6931dc8389da6abe2ca6d",
+        "platform_sha256": "0148856112b2eb223d11b35b576b6ea9db1ccc708721db18fd204c0eef20783a",
+        "report_sha256": "f4af1b64cababf8835620a90f12bdab339b34dfad5547bbe264fbf27ea44ae40",
+        "passed": 49,
+        "total": 49
+      },
+      "negative_aot": {
+        "mode": "aot",
+        "inventory_sha256": "4ad4e74db557a066e554df89367bb468f52f403e9a0750c7dcd8d194ee230391",
+        "kernel_sha256": "48f3a1d2481ed06638d8cd8f498560dfa6606e4c1f91fa57dc0c351bb9a3e415",
+        "platform_sha256": "0148856112b2eb223d11b35b576b6ea9db1ccc708721db18fd204c0eef20783a",
+        "report_sha256": "d6c4fe372f110ffa1623ab2d997ac578425ccdbfe4f1cfbc219270fb45fb1e82",
+        "matched": 10245,
+        "excluded": 296,
+        "mismatches": 271,
+        "total": 10812
+      },
+      "negative_jit": {
+        "mode": "jit",
+        "inventory_sha256": "963b3bc1387f404a166824eecfcb91d6ba085727c24a0a6e9896629464d28fee",
+        "kernel_sha256": "48f3a1d2481ed06638d8cd8f498560dfa6606e4c1f91fa57dc0c351bb9a3e415",
+        "platform_sha256": "0148856112b2eb223d11b35b576b6ea9db1ccc708721db18fd204c0eef20783a",
+        "report_sha256": "a8daaa7acbbc9267da5223f5657ea2cc990edaa85eed8814ec7e8c3a95c03297",
+        "matched": 10246,
+        "excluded": 291,
+        "mismatches": 275,
+        "total": 10812
+      }
+    }
+  }
+}

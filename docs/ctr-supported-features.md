@@ -1,6 +1,6 @@
 # Current Dart CTR support
 
-[Preview.6](qualification/0.1.0-preview.6/results.json) is the qualified release. It covers 26 feature fixtures plus hardware `resource_probe`, `scheduling_probe`, and JIT `kernel_uri`, 25/25 public library probes, and 49/49 AOT ARM IL checks across Windows x64, Linux x64, and macOS arm64. [Preview.5](qualification/0.1.0-preview.5/results.json) is the prior baseline. A development run proves only the tested configuration.
+[Preview.7](qualification/0.1.0-preview.7/results.json) is the qualified release. It covers 26 feature fixtures plus hardware `resource_probe`, `scheduling_probe`, and JIT `kernel_uri` (run with the `windows-x64` archive), and 25/25 public library probes plus 49/49 AOT ARM IL checks (run with the `linux-x64` compiler and shared platform kernel); all three host archives (`windows-x64`, `linux-x64`, `macos-arm64`) passed `doctor`, 8 integration tests each, and matched `comparable_sha256` code generation. [Preview.6](qualification/0.1.0-preview.6/results.json) is the prior baseline. A development run proves only the tested configuration.
 
 | Area | Available in this checkout | Verification boundary |
 | --- | --- | --- |
@@ -9,9 +9,9 @@
 | Core and async | Collections, regular expressions, Unicode, timers, zones, streams, weak references and finalizers | The inventory below describes library availability. Individual upstream tests have separate results. |
 | Numeric operations | ARMv6K software helpers for subnormals and rounding, typed data, SIMD lanes, 64-bit integers and BigInt | Native probes and focused target regressions cover selected operands. |
 | Files and stdio | SD card, read-only RomFS, temporary directories, random access, compression, host stdin, stdout, stderr and exit codes | File locking is a single-process no-op. FAT and OS restrictions are listed below. |
-| Networking | IPv4 TCP and UDP, DNS, HTTP, WebSocket, compression, TLS with bundled roots and custom certificates | Qualified in 0.1.0-preview.6 across console AOT/JIT and Azahar AOT with an HTTPS client, two isolate workers, and a shelf server contacted by the PC. |
+| Networking | IPv4 TCP and UDP, DNS, HTTP, WebSocket, compression, TLS with bundled roots and custom certificates | Qualified in 0.1.0-preview.7 across console AOT/JIT and Azahar AOT with an HTTPS client, two isolate workers, and a shelf server contacted by the PC. |
 | Isolates | `spawn`, `run`, `exit`, ports, transferables, pause, resume, kill and error/exit listeners | Separate local kernels in JIT (`kernel_uri`) are qualified on physical hardware; Azahar runs AOT only. Compiling source at runtime is unavailable. |
-| Native packages | FFIgen, C/C++ sources, build hooks, static FFI, the Dart API DL, callbacks, shared objects and platform channels | Qualified in 0.1.0-preview.6 on physical hardware (console AOT and JIT), loading SQLite through a build hook and exercising callbacks; Azahar lacks the Luma3DS runtime loader SVC. Thread-local storage in loaded objects is unsupported. |
+| Native packages | FFIgen, C/C++ sources, build hooks, static FFI, the Dart API DL, callbacks, shared objects and platform channels | Qualified in 0.1.0-preview.7 on physical hardware (console AOT and JIT), loading SQLite through a build hook and exercising callbacks; Azahar lacks the Luma3DS runtime loader SVC. Thread-local storage in loaded objects is unsupported. |
 
 ### Process symbols in pure Dart apps
 
@@ -63,19 +63,19 @@ surfaces as a catchable Dart exception rather than an unhandled OS abort:
 | Loaded `.so` shared object size | `16 MiB` (`DynamicLibraryLoader::kMaxSharedObjectBytes`, checked at build time and runtime) | Build-time `FormatException` / runtime `ArgumentError` |
 | `dartbrew_channels` message size | `4 MiB` (`DARTBREW_MAX_MESSAGE_BYTES`), channel name `<= 256` UTF-8 bytes | Rejected with `false` / `0` without native crash |
 
-### Qualified `0.1.0-preview.6` measurements on New 3DS
+### Qualified `0.1.0-preview.7` measurements on New 3DS
 
 Measured by the [resource probe](../test/programs/resource_probe) and
 [scheduling probe](../test/programs/scheduling_probe.dart) on the packaged
-`0.1.0-preview.6` binaries (recorded in
-[results.json](qualification/0.1.0-preview.6/results.json)). The process memory
+`0.1.0-preview.7` binaries (recorded in
+[results.json](qualification/0.1.0-preview.7/results.json)). The process memory
 counter includes reserved memory; it does not measure live Dart objects. The
 retained column counts the payload kept in Dart when allocation failed. Thread
 counts cover the resource group and include threads outside the Dart VM.
 
 | Mode | Process bytes at start | Peak sampled bytes with 32 children | Retained bytes at allocation failure | Threads at start / peak (quota) |
 | --- | ---: | ---: | ---: | ---: |
-| AOT | 130,093,056 | 130,113,536 | 23,592,960 | 9 / 14 (32) |
+| AOT | 130,093,056 | 130,117,632 | 23,592,960 | 9 / 15 (32) |
 | JIT | 130,097,152 | 130,105,344 | 15,990,784 | 10 / 12 (32) |
 
 Both modes caught the allocation failure, rejected the 33rd child, and
@@ -86,8 +86,8 @@ Scheduling probe results (within the 100 ms jitter and 200 ms echo limits):
 
 | Mode | Workers | Progress / pulses | Worst jitter | Slowest of 20 echoes |
 | --- | ---: | ---: | ---: | ---: |
-| AOT | 2 | 23 / 57 | 24.970 ms | 45.271 ms |
-| JIT | 2 | 38 / 62 | 83.551 ms | 118.786 ms |
+| AOT | 2 | 23 / 54 | 25.352 ms | 51.756 ms |
+| JIT | 2 | 37 / 60 | 90.863 ms | 110.852 ms |
 
 ## Unsupported APIs and failure shapes
 
@@ -131,6 +131,8 @@ The host checks the journal identity, expected output, cleanup and terminal
 status for each run.
 
 No throughput, frame-rate, battery-life, or elapsed-time guarantee is claimed.
-`0.1.0-preview.6` records hardware qualification for runtime, networking,
-interop, limits, multicore cache visibility (patch `0064`), slab allocation
-(`0065`), and subnormal soft-math fixes (`0066`).
+`0.1.0-preview.7` records hardware qualification on Dart `3.14.0-315.3.beta`
+(with multicore cache visibility patch `0064`, slab allocation `0065`, and
+subnormal soft-math fixes `0066`) shipping fast `SITE PUTZ` / full-SD
+`dartbrew-link` FTP, Split-JIT runner caching, incremental CTR native build
+caching, and parallel qualification.
