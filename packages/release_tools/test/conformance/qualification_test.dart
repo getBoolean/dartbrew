@@ -331,6 +331,193 @@ void main() {
     await expectLater(load(), throwsFormatException);
   });
 
+  test(
+    'readDeviceProgress rejects duplicate run_id and duplicate test IDs across lines',
+    () async {
+      final dir = testFolder('progress-dup-');
+      final file = File.fromUri(dir.uri.resolve('progress.jsonl'));
+      final firstTest = example('corelib').asRuntimeTest(dir);
+      final secondTest = example('language').asRuntimeTest(dir);
+      const timeout = Duration(seconds: 1);
+      final key1 = batchFingerprint([firstTest], timeout, mode);
+      final key2 = batchFingerprint([secondTest], timeout, mode);
+      String line(String key, TestCase test, String runId) => jsonEncode({
+        'inventorySha256': pinnedSuiteDigests[mode],
+        'sdkManifestSha256': 'd' * 64,
+        'environment': 'hardware',
+        'mode': mode.name,
+        'fingerprint': key,
+        'outcomes': [
+          {
+            'id': test.id,
+            'suite': test.suite,
+            'actual': 'pass',
+            'disposition': 'runnable',
+            'expected': ['Pass'],
+            'matched': true,
+            'batch': {
+              'run_id': runId,
+              'artifact_sha256': 'b' * 64,
+              'sdk_manifest_sha256': 'd' * 64,
+              'count': 1,
+            },
+          },
+        ],
+      });
+      Future<Map<String, Map<String, BatchResult>>> load() =>
+          readDeviceProgress(
+            file: file,
+            inventoryDigest: pinnedSuiteDigests[mode]!,
+            sdkManifestDigest: 'd' * 64,
+            mode: mode,
+            environment: ConformanceEnvironment.hardware,
+          );
+
+      // Distinct fingerprints and test IDs, but duplicate run_id across lines.
+      await file.writeAsString(
+        '${line(key1, firstTest, '1' * 32)}\n${line(key2, secondTest, '1' * 32)}\n',
+      );
+      await expectLater(
+        load(),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            contains('Duplicate device progress'),
+          ),
+        ),
+      );
+
+      // Distinct fingerprints? Same test ID with different run_id across lines.
+      final secondAlt = example('corelib', {
+        'vmOptions': ['--scavenger_tasks=1'],
+      }).asRuntimeTest(dir);
+      final key1Alt = batchFingerprint([secondAlt], timeout, mode);
+      expect(key1Alt, isNot(key1));
+      await file.writeAsString(
+        '${line(key1, firstTest, '1' * 32)}\n${line(key1Alt, secondAlt, '2' * 32)}\n',
+      );
+      await expectLater(
+        load(),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            contains('Duplicate device progress'),
+          ),
+        ),
+      );
+    },
+  );
+
+  test(
+    'resumeBatches preserves bisected batch fingerprints and reportOnly skips unreceipted outcomes',
+    () async {
+      final dir = testFolder('progress-bisect-');
+      final file = File.fromUri(dir.uri.resolve('progress.jsonl'));
+      final allTests = [
+        for (final suite in ['corelib', 'language', 'lib'])
+          example(suite).asRuntimeTest(dir),
+      ];
+      const timeout = Duration(seconds: 1);
+      final left = [allTests[0]];
+      final right = [allTests[2]];
+      final leftKey = batchFingerprint(left, timeout, mode);
+      final rightKey = batchFingerprint(right, timeout, mode);
+      final recordLines = [
+        jsonEncode({
+          'inventorySha256': pinnedSuiteDigests[mode],
+          'sdkManifestSha256': 'd' * 64,
+          'environment': 'hardware',
+          'mode': mode.name,
+          'fingerprint': leftKey,
+          'outcomes': [
+            {
+              'id': allTests[0].id,
+              'suite': allTests[0].suite,
+              'actual': 'pass',
+              'disposition': 'runnable',
+              'expected': ['Pass'],
+              'matched': true,
+              'batch': {
+                'run_id': '1' * 32,
+                'artifact_sha256': 'b' * 64,
+                'sdk_manifest_sha256': 'd' * 64,
+                'count': 1,
+              },
+            },
+          ],
+        }),
+        // Unreceipted pass must never be credited even in reportOnly mode.
+        jsonEncode({
+          'inventorySha256': pinnedSuiteDigests[mode],
+          'sdkManifestSha256': 'd' * 64,
+          'environment': 'hardware',
+          'mode': mode.name,
+          'fingerprint': batchFingerprint([allTests[1]], timeout, mode),
+          'outcomes': [
+            {
+              'id': allTests[1].id,
+              'suite': allTests[1].suite,
+              'actual': 'pass',
+              'disposition': 'runnable',
+              'expected': ['Pass'],
+              'matched': true,
+            },
+          ],
+        }),
+        jsonEncode({
+          'inventorySha256': pinnedSuiteDigests[mode],
+          'sdkManifestSha256': 'd' * 64,
+          'environment': 'hardware',
+          'mode': mode.name,
+          'fingerprint': rightKey,
+          'outcomes': [
+            {
+              'id': allTests[2].id,
+              'suite': allTests[2].suite,
+              'actual': 'pass',
+              'disposition': 'runnable',
+              'expected': ['Pass'],
+              'matched': true,
+              'batch': {
+                'run_id': '2' * 32,
+                'artifact_sha256': 'b' * 64,
+                'sdk_manifest_sha256': 'd' * 64,
+                'count': 1,
+              },
+            },
+          ],
+        }),
+      ];
+      await file.writeAsString('${recordLines.join('\n')}\n');
+
+      final completed = await readDeviceProgress(
+        file: file,
+        inventoryDigest: pinnedSuiteDigests[mode]!,
+        sdkManifestDigest: 'd' * 64,
+        mode: mode,
+        environment: ConformanceEnvironment.hardware,
+        reportOnly: true,
+      );
+      expect(completed.keys, unorderedEquals([leftKey, rightKey]));
+      final config = ConformanceRunConfig(
+        dartSdk: dir,
+        suites: const ['corelib', 'language', 'lib'],
+        mode: mode,
+        environment: ConformanceEnvironment.hardware,
+        perTestTimeout: timeout,
+        batchSize: 3,
+      );
+      final batches = resumeBatches(allTests, completed, config).toList();
+      expect(batches.map((b) => b.map((t) => t.id).toList()).toList(), [
+        [allTests[0].id],
+        [allTests[2].id],
+        [allTests[1].id],
+      ]);
+    },
+  );
+
   test('dropping co19 fails even if another suite replaces its count', () {
     final problems = validate(
       overrides: {

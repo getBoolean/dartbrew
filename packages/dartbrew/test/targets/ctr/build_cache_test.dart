@@ -358,8 +358,9 @@ void main() {
       try {
         Link(cfgPath).createSync(movedCfg);
         linkCreated = true;
-      } on FileSystemException {
-        // Symlinks may require elevation on Windows.
+      } on FileSystemException catch (error) {
+        if (!Platform.isWindows || error.osError?.errorCode != 1314) rethrow;
+        // File symlinks may require elevation on Windows.
       }
       if (linkCreated) {
         final counts = <String, int>{};
@@ -746,8 +747,9 @@ void main() {
       try {
         Link(linkPath).createSync(linkTarget.path);
         linkCreated = true;
-      } on FileSystemException {
-        // Symlinks may require elevation on Windows.
+      } on FileSystemException catch (error) {
+        if (!Platform.isWindows || error.osError?.errorCode != 1314) rethrow;
+        // File symlinks may require elevation on Windows.
       }
       if (linkCreated) {
         expect(await cachesWithHookDeps([linkPath]), isFalse);
@@ -957,8 +959,9 @@ void main() {
       try {
         Link(cacheFile.path).createSync(outsideCache.path);
         linkCreated = true;
-      } on FileSystemException {
-        // Symlinks may require elevation on Windows.
+      } on FileSystemException catch (error) {
+        if (!Platform.isWindows || error.osError?.errorCode != 1314) rethrow;
+        // File symlinks may require elevation on Windows.
       }
       if (linkCreated) {
         final savedConfig =
@@ -1186,6 +1189,14 @@ void main() {
               workingDirectory: workingDirectory,
               environment: environment,
               mode: mode,
+              onPubGet: (cwd) {
+                if (cwd == null) return;
+                writeFreshPackageManifests(
+                  cwd,
+                  packageName: 'cache_demo',
+                  extraPackages: {'dep_pkg': p.join(cwd, 'dep_pkg')},
+                );
+              },
               counts: counts,
             ),
       );
@@ -1256,5 +1267,655 @@ void main() {
       );
       expect(counts['kernel'], expectedKernels);
     });
+
+    test('round-trips project .so and hook-produced static/shared assets '
+        'through build_cache.json', () async {
+      final sdk = ctrBuildSdk(includeCcWrapper: true);
+      final project = _tempDir('cache-real-so-');
+      final depDir = Directory(p.join(project.path, 'dep_pkg'))..createSync();
+      File(p.join(depDir.path, 'hook', 'build.dart'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('// hook\n');
+      final hookDep = File(p.join(depDir.path, 'hook_dep.txt'))
+        ..writeAsStringSync('v1');
+      File(p.join(project.path, 'native', 'plug.c'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('int plug(void){return 1;}\n');
+      _writeFreshPackageProject(
+        project,
+        pubspecExtra: '''
+dartbrew:
+  native:
+    shared_libraries:
+      libproj.so:
+        sources:
+          - native/plug.c
+''',
+      );
+      final entry = p.join(project.path, 'bin', 'main.dart');
+      final counts = <String, int>{};
+      final runner = DeviceRunner(
+        environment: sdk.environment,
+        start:
+            (
+              exe,
+              args, {
+              workingDirectory,
+              environment,
+              mode = ProcessStartMode.normal,
+            }) async {
+              final tool = p
+                  .basenameWithoutExtension(exe)
+                  .replaceFirst('arm-none-eabi-', '');
+              if (tool == 'readelf' &&
+                  args.first == '-h' &&
+                  args.last.endsWith('.so')) {
+                return _ImmediateExitProcess(
+                  0,
+                  stdoutText:
+                      'ELF Header:\n  Class: ELF32\n  Data: little endian\n'
+                      '  Type: DYN (Shared object file)\n  Machine: ARM\n'
+                      '  Flags: 0x5000400, Version5 EABI, hard-float ABI\n',
+                );
+              }
+              if (tool == 'readelf' &&
+                  args.first == '-d' &&
+                  args.last.endsWith('.so')) {
+                return _ImmediateExitProcess(0);
+              }
+              if (tool == 'gcc' &&
+                  !args.contains('-c') &&
+                  args.contains('-o') &&
+                  !args.last.startsWith('-print-file-name=')) {
+                counts['link_so'] = (counts['link_so'] ?? 0) + 1;
+                File(
+                  args[args.indexOf('-o') + 1],
+                ).writeAsStringSync('proj so bytes');
+                return _ImmediateExitProcess(0);
+              }
+              return startDepfileBuildStub(
+                exe,
+                args,
+                workingDirectory: workingDirectory,
+                environment: environment,
+                mode: mode,
+                nativeDeps: () => [p.join(project.path, 'native', 'plug.c')],
+                onHook: (outFile, _) {
+                  final outDir = p.dirname(outFile);
+                  final st = File(p.join(outDir, 'libhook.a'))
+                    ..writeAsStringSync('hook a');
+                  final dy = File(p.join(outDir, 'libhook.so'))
+                    ..writeAsStringSync('hook so');
+                  File(outFile).writeAsStringSync(
+                    jsonEncode({
+                      'dependencies': [hookDep.path],
+                      'assets': [
+                        {
+                          'type': 'code_assets/code',
+                          'encoding': {
+                            'id': 'package:dep_pkg/s.dart',
+                            'file': st.path,
+                            'link_mode': {'type': 'static'},
+                          },
+                        },
+                        {
+                          'type': 'code_assets/code',
+                          'encoding': {
+                            'id': 'package:dep_pkg/d.dart',
+                            'file': dy.path,
+                            'link_mode': {'type': 'dynamic_loading_bundle'},
+                          },
+                        },
+                      ],
+                    }),
+                  );
+                },
+                counts: counts,
+              );
+            },
+      );
+      final err = StringBuffer();
+      final first = await runner.build(
+        settingsFor(project, sdk.root.path),
+        entry: entry,
+        err: err,
+      );
+      expect(first.sharedLibraries.map((s) => s.fileName).toList(), [
+        'libhook.so',
+        'libproj.so',
+      ]);
+      expect(counts['kernel'], 1);
+      expect(counts['hook'], 1);
+      expect(counts['link_so'], 1);
+
+      final second = await runner.build(
+        settingsFor(project, sdk.root.path),
+        entry: entry,
+        err: err,
+      );
+      expect(counts['kernel'], 1);
+      expect(counts['hook'], 1);
+      expect(counts['link_so'], 1);
+      expect(second.sharedLibraries.map((s) => s.fileName).toList(), [
+        'libhook.so',
+        'libproj.so',
+      ]);
+    });
+
+    test('standalone scripts hit cache, invalidate on script switch, and '
+        'invalidate when pubspec.yaml is added', () async {
+      final sdk = ctrBuildSdk();
+      final dir = _tempDir('cache-standalone-');
+      final scriptA = File(p.join(dir.path, 'a.dart'))
+        ..writeAsStringSync('void main() {}');
+      final scriptB = File(p.join(dir.path, 'b.dart'))
+        ..writeAsStringSync('void main() {}');
+      final counts = <String, int>{};
+      final runner = DeviceRunner(
+        environment: sdk.environment,
+        start:
+            (
+              exe,
+              args, {
+              workingDirectory,
+              environment,
+              mode = ProcessStartMode.normal,
+            }) => startDepfileBuildStub(
+              exe,
+              args,
+              workingDirectory: workingDirectory,
+              environment: environment,
+              mode: mode,
+              counts: counts,
+            ),
+      );
+      final err = StringBuffer();
+      await runner.build(
+        settingsFor(dir, sdk.root.path),
+        entry: scriptA.path,
+        err: err,
+      );
+      expect(counts['kernel'], 1);
+      await runner.build(
+        settingsFor(dir, sdk.root.path),
+        entry: scriptA.path,
+        err: err,
+      );
+      expect(counts['kernel'], 1);
+
+      // Switching script in same directory invalidates cache.
+      await runner.build(
+        settingsFor(dir, sdk.root.path),
+        entry: scriptB.path,
+        err: err,
+      );
+      expect(counts['kernel'], 2);
+
+      // Adding pubspec.yaml later invalidates cleanly.
+      File(p.join(dir.path, 'pubspec.yaml')).writeAsStringSync('name: added\n');
+      writeFreshPackageManifests(dir.path, packageName: 'added');
+      await runner.build(
+        settingsFor(dir, sdk.root.path),
+        entry: scriptB.path,
+        err: err,
+      );
+      expect(counts['kernel'], 3);
+    });
+
+    test(
+      'explicit --packages edits and moved project root invalidate cache',
+      () async {
+        final sdk = ctrBuildSdk();
+        final project = _tempDir('cache-custom-pkg-');
+        _writeFreshPackageProject(project);
+        final customPkg = File(p.join(project.path, 'custom_packages.json'))
+          ..writeAsStringSync(
+            jsonEncode({
+              'configVersion': 2,
+              'packages': [
+                {
+                  'name': 'cache_demo',
+                  'rootUri': project.uri.toString(),
+                  'packageUri': 'lib/',
+                },
+              ],
+            }),
+          );
+        final entry = p.join(project.path, 'bin', 'main.dart');
+        final counts = <String, int>{};
+        final runner = DeviceRunner(
+          environment: sdk.environment,
+          start:
+              (
+                exe,
+                args, {
+                workingDirectory,
+                environment,
+                mode = ProcessStartMode.normal,
+              }) => startDepfileBuildStub(
+                exe,
+                args,
+                workingDirectory: workingDirectory,
+                environment: environment,
+                mode: mode,
+                counts: counts,
+              ),
+        );
+        final opts = BuildOptions(packagesPath: customPkg.path);
+        final err = StringBuffer();
+        await runner.build(
+          settingsFor(project, sdk.root.path, buildOptions: opts),
+          entry: entry,
+          err: err,
+        );
+        expect(counts['kernel'], 1);
+        await runner.build(
+          settingsFor(project, sdk.root.path, buildOptions: opts),
+          entry: entry,
+          err: err,
+        );
+        expect(counts['kernel'], 1);
+
+        // Editing custom package_config.json invalidates cache.
+        customPkg.writeAsStringSync(
+          jsonEncode({
+            'configVersion': 2,
+            'packages': [
+              {
+                'name': 'cache_demo',
+                'rootUri': project.uri.toString(),
+                'packageUri': 'lib/',
+              },
+              {
+                'name': 'dep_pkg',
+                'rootUri': Directory(
+                  p.join(project.path, 'dep_pkg'),
+                ).uri.toString(),
+                'packageUri': 'lib/',
+              },
+            ],
+          }),
+        );
+        await runner.build(
+          settingsFor(project, sdk.root.path, buildOptions: opts),
+          entry: entry,
+          err: err,
+        );
+        expect(counts['kernel'], 2);
+
+        // Moved/copied project directory where ownEntry.rootPath != root fails freshness.
+        final moved = _tempDir('cache-moved-');
+        writeFreshPackageManifests(moved.path, packageName: 'cache_demo');
+        File(
+          p.join(moved.path, 'pubspec.yaml'),
+        ).writeAsStringSync('name: cache_demo\n');
+        final otherRoot = _tempDir('cache-other-root-');
+        File(
+          p.join(moved.path, '.dart_tool', 'package_config.json'),
+        ).writeAsStringSync(
+          jsonEncode({
+            'configVersion': 2,
+            'packages': [
+              {
+                'name': 'cache_demo',
+                'rootUri': otherRoot.uri.toString(),
+                'packageUri': 'lib/',
+              },
+            ],
+          }),
+        );
+        expect(isPackageConfigFresh(moved.path), isFalse);
+      },
+    );
+
+    test('split-JIT fallback tracks kernel-linked.d and toggling --link '
+        'invalidates cache', () async {
+      final sdk = ctrBuildSdk();
+      final project = _tempDir('cache-split-fallback-');
+      _writeFreshPackageProject(
+        project,
+        entrySource: "import 'helper.dart'; void main() => value();\n",
+        extraImportFile: 'helper.dart',
+      );
+      final helper = File(p.join(project.path, 'bin', 'helper.dart'));
+      final entry = p.join(project.path, 'bin', 'main.dart');
+      final counts = <String, int>{};
+      final runner = DeviceRunner(
+        environment: sdk.environment,
+        linkTransport: _StubSplitLink.new,
+        start:
+            (
+              exe,
+              args, {
+              workingDirectory,
+              environment,
+              mode = ProcessStartMode.normal,
+            }) async {
+              final proc = await startDepfileBuildStub(
+                exe,
+                args,
+                workingDirectory: workingDirectory,
+                environment: environment,
+                mode: mode,
+                kernelDeps: () => [helper.path],
+                counts: counts,
+              );
+              final tool = p.basenameWithoutExtension(exe);
+              if (tool == 'kernel' && args.contains('--no-link-platform')) {
+                final symPath = args
+                    .firstWhere((a) => a.startsWith('--write-native-symbols='))
+                    .substring('--write-native-symbols='.length);
+                final code = await proc.exitCode;
+                File(symPath).writeAsStringSync(
+                  jsonEncode({
+                    'symbols': ['hidScanInput'],
+                  }),
+                );
+                return _ImmediateExitProcess(code);
+              }
+              return proc;
+            },
+      );
+      final err = StringBuffer();
+      final first = await runner.build(
+        settingsFor(project, sdk.root.path, mode: BuildMode.jit, paired: true),
+        entry: entry,
+        err: err,
+      );
+      expect(first.launchArtifact, isA<EmbeddedAppArtifact>());
+      expect(counts['kernel'], 2);
+
+      // Warm cache hit with allowSplitJit: true skips both kernel invocations.
+      await runner.build(
+        settingsFor(project, sdk.root.path, mode: BuildMode.jit, paired: true),
+        entry: entry,
+        err: err,
+      );
+      expect(counts['kernel'], 2);
+
+      // Editing file tracked via kernel-linked.d invalidates cache.
+      helper.writeAsStringSync('int value() => 99;\n');
+      await runner.build(
+        settingsFor(project, sdk.root.path, mode: BuildMode.jit, paired: true),
+        entry: entry,
+        err: err,
+      );
+      expect(counts['kernel'], 4);
+
+      // Toggling --link off invalidates cache.
+      await runner.build(
+        settingsFor(project, sdk.root.path, mode: BuildMode.jit, paired: false),
+        entry: entry,
+        err: err,
+      );
+      expect(counts['kernel'], 5);
+    });
+
+    test('fails closed on pubspec_overrides, malformed/oversized cache, '
+        'missing entry input, elf_sha256 mismatch, tampered runner digest, and '
+        'symlinked DeviceRunner artifacts/lock', () async {
+      final sdk = ctrBuildSdk();
+      final project = _tempDir('cache-edge-');
+      _writeFreshPackageProject(project);
+      final entry = p.join(project.path, 'bin', 'main.dart');
+      final counts = <String, int>{};
+      final runner = DeviceRunner(
+        environment: sdk.environment,
+        linkTransport: _StubSplitLink.new,
+        start:
+            (
+              exe,
+              args, {
+              workingDirectory,
+              environment,
+              mode = ProcessStartMode.normal,
+            }) => startDepfileBuildStub(
+              exe,
+              args,
+              workingDirectory: workingDirectory,
+              environment: environment,
+              mode: mode,
+              onPubGet: (cwd) {
+                if (cwd == null) return;
+                writeFreshPackageManifests(
+                  cwd,
+                  packageName: 'cache_demo',
+                  extraPackages: {'dep_pkg': p.join(cwd, 'dep_pkg')},
+                );
+              },
+              counts: counts,
+            ),
+      );
+      final err = StringBuffer();
+      final built = await runner.build(
+        settingsFor(project, sdk.root.path),
+        entry: entry,
+        err: err,
+      );
+      final outDir = built.application.parent;
+      final cacheFile = File(p.join(outDir.path, buildCacheFileName));
+      expect(counts['kernel'], 1);
+
+      // pubspec_overrides.yaml invalidates cache.
+      final ovr = File(p.join(project.path, 'pubspec_overrides.yaml'))
+        ..writeAsStringSync('dependency_overrides: {}\n');
+      await runner.build(
+        settingsFor(project, sdk.root.path),
+        entry: entry,
+        err: err,
+      );
+      expect(counts['kernel'], 2);
+      ovr.deleteSync();
+      await runner.build(
+        settingsFor(project, sdk.root.path),
+        entry: entry,
+        err: err,
+      );
+      expect(counts['kernel'], 3);
+
+      // Malformed JSON build_cache.json misses cache.
+      cacheFile.writeAsStringSync('{not-json');
+      await runner.build(
+        settingsFor(project, sdk.root.path),
+        entry: entry,
+        err: err,
+      );
+      expect(counts['kernel'], 4);
+
+      // Oversized build_cache.json (> maxBuildCacheBytes) misses cache.
+      cacheFile.writeAsStringSync(' ' * (maxBuildCacheBytes + 1));
+      await runner.build(
+        settingsFor(project, sdk.root.path),
+        entry: entry,
+        err: err,
+      );
+      expect(counts['kernel'], 5);
+
+      // inputs omitting entry (!sawEntry) misses cache.
+      final other = File(p.join(project.path, 'bin', 'other.dart'))
+        ..writeAsStringSync('int x = 1;');
+      final saved =
+          jsonDecode(cacheFile.readAsStringSync()) as Map<String, Object?>;
+      cacheFile.writeAsStringSync(
+        jsonEncode({
+          ...saved,
+          'inputs': {other.path: _sha256Bytes(other.readAsBytesSync())},
+        }),
+      );
+      await runner.build(
+        settingsFor(project, sdk.root.path),
+        entry: entry,
+        err: err,
+      );
+      expect(counts['kernel'], 6);
+
+      // Missing elf_sha256 on embedded build misses cache.
+      final saved2 =
+          jsonDecode(cacheFile.readAsStringSync()) as Map<String, Object?>;
+      cacheFile.writeAsStringSync(jsonEncode({...saved2, 'elf_sha256': null}));
+      await runner.build(
+        settingsFor(project, sdk.root.path),
+        entry: entry,
+        err: err,
+      );
+      expect(counts['kernel'], 7);
+
+      // Tampered runner.3dsx digest invalidates split-JIT cache.
+      final splitBuilt = await runner.build(
+        settingsFor(project, sdk.root.path, mode: BuildMode.jit, paired: true),
+        entry: entry,
+        err: err,
+      );
+      final splitRunner =
+          (splitBuilt.launchArtifact as SplitJitArtifact).runner;
+      final splitCache = File(
+        p.join(splitBuilt.application.parent.path, buildCacheFileName),
+      );
+      final splitSaved =
+          jsonDecode(splitCache.readAsStringSync()) as Map<String, Object?>;
+      // Unexpected non-null elf_sha256 on split_jit misses cache.
+      splitCache.writeAsStringSync(
+        jsonEncode({...splitSaved, 'elf_sha256': 'a' * 64}),
+      );
+      final kBefore = counts['kernel']!;
+      await runner.build(
+        settingsFor(project, sdk.root.path, mode: BuildMode.jit, paired: true),
+        entry: entry,
+        err: err,
+      );
+      expect(counts['kernel'], kBefore + 1);
+      splitRunner.writeAsStringSync('tampered runner bytes');
+      await runner.build(
+        settingsFor(project, sdk.root.path, mode: BuildMode.jit, paired: true),
+        entry: entry,
+        err: err,
+      );
+      expect(counts['kernel'], kBefore + 2);
+
+      // Non-regular stale run.json (directory) refused by DeviceRunner.
+      Directory(p.join(outDir.path, 'run.json')).createSync();
+      await expectLater(
+        runner.build(
+          settingsFor(project, sdk.root.path),
+          entry: entry,
+          err: err,
+        ),
+        throwsA(isA<FileSystemException>()),
+      );
+      Directory(p.join(outDir.path, 'run.json')).deleteSync();
+
+      // Symlinked/junctioned ancestor in build lock path refused by DeviceRunner.
+      final outside = _tempDir('cache-link-outside-');
+      final outsideFile = File(p.join(outside.path, 'target.txt'))
+        ..writeAsStringSync('x');
+      final lockProject = _tempDir('cache-lock-sym-');
+      _writeFreshPackageProject(lockProject);
+      final lockDirLink = p.join(lockProject.path, '.dart_tool', 'dartbrew');
+      if (Platform.isWindows) {
+        final res = Process.runSync('cmd', [
+          '/c',
+          'mklink',
+          '/J',
+          lockDirLink,
+          outside.path,
+        ]);
+        expect(res.exitCode, 0, reason: '${res.stdout}\n${res.stderr}');
+      } else {
+        Link(lockDirLink).createSync(outside.path);
+      }
+      addTearDown(() {
+        if (FileSystemEntity.typeSync(lockDirLink, followLinks: false) ==
+            FileSystemEntityType.link) {
+          Link(lockDirLink).deleteSync();
+        }
+      });
+      await expectLater(
+        runner.build(
+          settingsFor(lockProject, sdk.root.path),
+          entry: p.join(lockProject.path, 'bin', 'main.dart'),
+          err: err,
+        ),
+        throwsA(isA<FileSystemException>()),
+      );
+
+      // Symlinked stale verdict.json, .dill, and input under projectRoot
+      // (skip file symlinks only on unprivileged Windows error 1314).
+      final verdictLink = Link(p.join(outDir.path, 'verdict.json'));
+      var linkCreated = false;
+      try {
+        verdictLink.createSync(outsideFile.path);
+        linkCreated = true;
+      } on FileSystemException catch (error) {
+        if (!Platform.isWindows || error.osError?.errorCode != 1314) rethrow;
+        // File symlinks may require elevation on Windows.
+      }
+      if (linkCreated) {
+        await expectLater(
+          runner.build(
+            settingsFor(project, sdk.root.path),
+            entry: entry,
+            err: err,
+          ),
+          throwsA(isA<FileSystemException>()),
+        );
+        verdictLink.deleteSync();
+
+        // Warm cache + symlinked stale .dill refused by DeviceRunner.
+        await runner.build(
+          settingsFor(project, sdk.root.path),
+          entry: entry,
+          err: err,
+        );
+        final staleDillLink = Link(p.join(outDir.path, 'stale.dill'))
+          ..createSync(outsideFile.path);
+        await expectLater(
+          runner.build(
+            settingsFor(project, sdk.root.path),
+            entry: entry,
+            err: err,
+          ),
+          throwsA(isA<FileSystemException>()),
+        );
+        staleDillLink.deleteSync();
+
+        // Symlinked input file under projectRoot causes cache miss.
+        final symInput = Link(p.join(project.path, 'bin', 'sym_dep.dart'))
+          ..createSync(outsideFile.path);
+        final cur =
+            jsonDecode(cacheFile.readAsStringSync()) as Map<String, Object?>;
+        final curInputs = Map<String, Object?>.of(
+          cur['inputs']! as Map<String, Object?>,
+        )..[symInput.path] = _sha256Bytes(utf8.encode('x'));
+        cacheFile.writeAsStringSync(jsonEncode({...cur, 'inputs': curInputs}));
+        final kSym = counts['kernel']!;
+        await runner.build(
+          settingsFor(project, sdk.root.path),
+          entry: entry,
+          err: err,
+        );
+        expect(counts['kernel'], kSym + 1);
+        symInput.deleteSync();
+      }
+    });
   });
+}
+
+final class _ImmediateExitProcess implements Process {
+  @override
+  final Future<int> exitCode;
+  final String stdoutText;
+  _ImmediateExitProcess(int code, {this.stdoutText = ''})
+    : exitCode = Future.value(code);
+  @override
+  Stream<List<int>> get stdout => stdoutText.isEmpty
+      ? const Stream.empty()
+      : Stream.value(utf8.encode(stdoutText));
+  @override
+  Stream<List<int>> get stderr => const Stream.empty();
+  @override
+  IOSink get stdin => throw UnsupportedError('unused');
+  @override
+  int get pid => 0;
+  @override
+  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) => false;
 }

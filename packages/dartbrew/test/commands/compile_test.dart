@@ -1200,28 +1200,83 @@ void main() {
       },
     );
 
-    test('--packages rejects missing or symlinked files', () async {
-      final sdk = ctrBuildSdk();
-      final project = _project();
-      final missing = p.join(project.owner.path, 'nope.json');
-      final runner = CommandRunner<int>('dartbrew', '')
-        ..addCommand(
-          CompileCommand(environment: sdk.environment, start: startBuildStub),
-        );
-      await expectLater(
-        runner.run([
-          'compile',
-          '--sdk',
-          sdk.root.path,
-          '--packages',
+    test(
+      '--packages rejects missing, directory, symlink, empty, and NUL paths',
+      () async {
+        final sdk = ctrBuildSdk();
+        final project = _project();
+        final runner = CommandRunner<int>('dartbrew', '')
+          ..addCommand(
+            CompileCommand(environment: sdk.environment, start: startBuildStub),
+          );
+        final missing = p.join(project.owner.path, 'nope.json');
+        final dir = Directory(p.join(project.owner.path, 'pkg_dir'))
+          ..createSync();
+        final linkPath = p.join(project.owner.path, 'pkg_link.json');
+        if (Platform.isWindows) {
+          final res = Process.runSync('cmd', [
+            '/c',
+            'mklink',
+            '/J',
+            linkPath,
+            dir.path,
+          ]);
+          expect(res.exitCode, 0, reason: '${res.stdout}\n${res.stderr}');
+        } else {
+          Link(linkPath).createSync(dir.path);
+        }
+        addTearDown(() {
+          if (FileSystemEntity.typeSync(linkPath, followLinks: false) ==
+              FileSystemEntityType.link) {
+            Link(linkPath).deleteSync();
+          }
+        });
+
+        final realPkg = File(p.join(project.owner.path, 'real_pkg.json'))
+          ..writeAsStringSync('{"configVersion":2,"packages":[]}');
+        final fileLinkPath = p.join(project.owner.path, 'pkg_file_link.json');
+        var createdFileLink = false;
+        try {
+          Link(fileLinkPath).createSync(realPkg.path);
+          createdFileLink = true;
+        } on FileSystemException catch (error) {
+          if (!Platform.isWindows || error.osError?.errorCode != 1314) rethrow;
+          // Unprivileged Windows without Developer Mode only permits junctions.
+        }
+        if (createdFileLink) {
+          addTearDown(() {
+            if (FileSystemEntity.typeSync(fileLinkPath, followLinks: false) ==
+                FileSystemEntityType.link) {
+              Link(fileLinkPath).deleteSync();
+            }
+          });
+        }
+
+        for (final bad in [
           missing,
-          '-o',
-          project.output,
-          project.entry,
-        ]),
-        throwsA(isA<UsageException>()),
-      );
-    });
+          dir.path,
+          linkPath,
+          if (createdFileLink) fileLinkPath,
+          '',
+          p.join(project.owner.path, 'bad\x00.json'),
+        ]) {
+          await expectLater(
+            runner.run([
+              'compile',
+              '--sdk',
+              sdk.root.path,
+              '--packages',
+              bad,
+              '-o',
+              project.output,
+              project.entry,
+            ]),
+            throwsA(isA<UsageException>()),
+            reason: 'bad packages path: $bad',
+          );
+        }
+      },
+    );
 
     test('--force overwrites an existing dartbrew compile output but refuses '
         'unrelated non-empty directories', () async {
@@ -1313,6 +1368,38 @@ void main() {
         isTrue,
       );
 
+      // Refuses a protected directory containing the project/entry even when
+      // it would otherwise look like a valid dartbrew compile output dir.
+      final protectedOut = Directory(p.join(project.owner.path, 'protected'))
+        ..createSync();
+      File(
+        p.join(protectedOut.path, 'artifact.json'),
+      ).writeAsStringSync(jsonEncode({'scope': 'compile-link-package-only'}));
+      final protectedEntry = File(p.join(protectedOut.path, 'lib', 'main.dart'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('void main() {}');
+      await expectLater(
+        runner.run([
+          'compile',
+          '--sdk',
+          sdk.root.path,
+          '--force',
+          '--project-directory',
+          protectedOut.path,
+          '-o',
+          protectedOut.path,
+          protectedEntry.path,
+        ]),
+        throwsA(
+          isA<FileSystemException>().having(
+            (e) => e.message,
+            'message',
+            contains('Refusing to overwrite a protected directory'),
+          ),
+        ),
+      );
+      expect(protectedEntry.existsSync(), isTrue);
+
       // Refuses an ancestor directory containing the SDK.
       final sdkParent = Directory(p.dirname(sdk.root.path));
       await expectLater(
@@ -1325,9 +1412,223 @@ void main() {
           sdkParent.path,
           project.entry,
         ]),
-        throwsA(isA<FileSystemException>()),
+        throwsA(
+          isA<FileSystemException>().having(
+            (e) => e.message,
+            'message',
+            contains('Refusing to overwrite a protected directory'),
+          ),
+        ),
       );
       expect(sdk.root.existsSync(), isTrue);
     });
+
+    test(
+      '--force refuses file, symlink/junction, and dangling link targets',
+      () async {
+        final sdk = ctrBuildSdk();
+        final project = _project();
+        final runner = CommandRunner<int>('dartbrew', '')
+          ..addCommand(
+            CompileCommand(environment: sdk.environment, start: startBuildStub),
+          );
+
+        final fileOut = File(p.join(project.owner.path, 'out_file'))
+          ..writeAsStringSync('keep');
+        await expectLater(
+          runner.run([
+            'compile',
+            '--sdk',
+            sdk.root.path,
+            '--force',
+            '-o',
+            fileOut.path,
+            project.entry,
+          ]),
+          throwsA(
+            isA<FileSystemException>().having(
+              (e) => e.message,
+              'message',
+              contains('Refusing to overwrite non-directory output path'),
+            ),
+          ),
+        );
+        expect(fileOut.readAsStringSync(), 'keep');
+
+        final targetDir = Directory(p.join(project.owner.path, 'link_target'))
+          ..createSync();
+        File(p.join(targetDir.path, 'keep.txt')).writeAsStringSync('safe');
+        final linkOut = p.join(project.owner.path, 'link_out');
+        void createDirLink(String linkPath, String targetPath) {
+          if (Platform.isWindows) {
+            final res = Process.runSync('cmd', [
+              '/c',
+              'mklink',
+              '/J',
+              linkPath,
+              targetPath,
+            ]);
+            expect(res.exitCode, 0, reason: '${res.stdout}\n${res.stderr}');
+          } else {
+            Link(linkPath).createSync(targetPath);
+          }
+          addTearDown(() {
+            if (FileSystemEntity.typeSync(linkPath, followLinks: false) ==
+                FileSystemEntityType.link) {
+              Link(linkPath).deleteSync();
+            }
+          });
+        }
+
+        createDirLink(linkOut, targetDir.path);
+        await expectLater(
+          runner.run([
+            'compile',
+            '--sdk',
+            sdk.root.path,
+            '--force',
+            '-o',
+            linkOut,
+            project.entry,
+          ]),
+          throwsA(
+            isA<FileSystemException>().having(
+              (e) => e.message,
+              'message',
+              contains('Refusing to overwrite symbolic link output path'),
+            ),
+          ),
+        );
+        expect(
+          File(p.join(targetDir.path, 'keep.txt')).readAsStringSync(),
+          'safe',
+        );
+
+        final danglingTarget = Directory(
+          p.join(project.owner.path, 'gone_target'),
+        )..createSync();
+        final danglingOut = p.join(project.owner.path, 'dangling_out');
+        createDirLink(danglingOut, danglingTarget.path);
+        danglingTarget.deleteSync();
+        await expectLater(
+          runner.run([
+            'compile',
+            '--sdk',
+            sdk.root.path,
+            '--force',
+            '-o',
+            danglingOut,
+            project.entry,
+          ]),
+          throwsA(
+            isA<FileSystemException>().having(
+              (e) => e.message,
+              'message',
+              contains('Refusing to overwrite symbolic link output path'),
+            ),
+          ),
+        );
+      },
+    );
+
+    test(
+      'compile kernel --force refuses directory and symlinked .dill targets',
+      () async {
+        final sdk = ctrBuildSdk();
+        final project = _project();
+        final runner = CommandRunner<int>('dartbrew', '')
+          ..addCommand(
+            CompileCommand(environment: sdk.environment, start: startBuildStub),
+          );
+
+        final dirDill = Directory(p.join(project.owner.path, 'dir.dill'))
+          ..createSync();
+        await expectLater(
+          runner.run([
+            'compile',
+            'kernel',
+            '--sdk',
+            sdk.root.path,
+            '--force',
+            '-o',
+            dirDill.path,
+            project.entry,
+          ]),
+          throwsA(
+            isA<FileSystemException>().having(
+              (e) => e.message,
+              'message',
+              contains('use --force to replace a kernel file'),
+            ),
+          ),
+        );
+
+        final linkDill = p.join(project.owner.path, 'link.dill');
+        if (Platform.isWindows) {
+          final res = Process.runSync('cmd', [
+            '/c',
+            'mklink',
+            '/J',
+            linkDill,
+            dirDill.path,
+          ]);
+          expect(res.exitCode, 0, reason: '${res.stdout}\n${res.stderr}');
+        } else {
+          Link(linkDill).createSync(dirDill.path);
+        }
+        addTearDown(() {
+          if (FileSystemEntity.typeSync(linkDill, followLinks: false) ==
+              FileSystemEntityType.link) {
+            Link(linkDill).deleteSync();
+          }
+        });
+        await expectLater(
+          runner.run([
+            'compile',
+            'kernel',
+            '--sdk',
+            sdk.root.path,
+            '--force',
+            '-o',
+            linkDill,
+            project.entry,
+          ]),
+          throwsA(isA<FileSystemException>()),
+        );
+
+        final realDill = File(p.join(project.owner.path, 'real.dill'))
+          ..writeAsBytesSync([0x90, 0xab, 0xcd, 0xef]);
+        final fileLinkDill = p.join(project.owner.path, 'file_link.dill');
+        var createdFileLink = false;
+        try {
+          Link(fileLinkDill).createSync(realDill.path);
+          createdFileLink = true;
+        } on FileSystemException catch (error) {
+          if (!Platform.isWindows || error.osError?.errorCode != 1314) rethrow;
+          // Unprivileged Windows without Developer Mode only permits junctions.
+        }
+        if (createdFileLink) {
+          addTearDown(() {
+            if (FileSystemEntity.typeSync(fileLinkDill, followLinks: false) ==
+                FileSystemEntityType.link) {
+              Link(fileLinkDill).deleteSync();
+            }
+          });
+          await expectLater(
+            runner.run([
+              'compile',
+              'kernel',
+              '--sdk',
+              sdk.root.path,
+              '--force',
+              '-o',
+              fileLinkDill,
+              project.entry,
+            ]),
+            throwsA(isA<FileSystemException>()),
+          );
+        }
+      },
+    );
   });
 }

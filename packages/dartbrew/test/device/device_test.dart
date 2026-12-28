@@ -11,6 +11,7 @@ import 'package:dartbrew/src/device/device.dart';
 import 'package:dartbrew/src/device/device_choice.dart';
 import 'package:dartbrew/src/device/run_identity.dart';
 import 'package:dartbrew/src/device/stream.dart';
+import 'package:dartbrew/src/device/transport.dart';
 import 'package:dartbrew/src/device/verdict.dart';
 import 'package:dartbrew/src/targets/ctr/netloader.dart';
 import 'package:dartbrew/src/targets/ctr/pipeline.dart';
@@ -869,4 +870,462 @@ void main() {
       },
     );
   });
+
+  group('dispose, peer limits, journal errors, and discovery', () {
+    test(
+      'runOnDevice downgrades pass to incomplete / exit 1 when dispose fails',
+      () async {
+        final listener = await ServerSocket.bind(
+          InternetAddress.loopbackIPv4,
+          0,
+        );
+        addTearDown(listener.close);
+        final result = await runOnDevice(
+          device: _FakeDevice(
+            accepts: (_) => true,
+            onLaunch: (port) async {
+              final app = await Socket.connect(
+                InternetAddress.loopbackIPv4,
+                port,
+              );
+              app.write(_passingRun());
+              await app.flush();
+              await app.close();
+            },
+            onDispose: () => throw const DartbrewException(1, 'return failed'),
+          ),
+          app: _stubApp(),
+          identity: _identity,
+          listener: listener,
+          deadlines: const RunDeadlines(
+            connect: Duration(seconds: 5),
+            idle: Duration(seconds: 5),
+          ),
+        );
+        expect(result.verdict.outcome, Outcome.incomplete);
+        expect(result.exit.code, 1);
+        expect(result.verdict.reason, contains('return failed'));
+      },
+    );
+
+    test(
+      'ConsoleDevice.dispose does not call waitForReturn after failed launch',
+      () async {
+        final calls = <String>[];
+        final transport = _FakeReturningTransport(calls, failUpload: true);
+        final device = ConsoleDevice(transport, InternetAddress.loopbackIPv4);
+        await expectLater(
+          device.launch(_stubApp(), _identity, 17491),
+          throwsA(isA<DartbrewException>()),
+        );
+        await device.dispose();
+        expect(calls, ['upload']);
+      },
+    );
+
+    test('rejects a second TCP peer after first peer promotion', () async {
+      final listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(listener.close);
+      bool? secondClosed;
+      final promoted = Completer<void>();
+      final appDone = Completer<void>();
+      final device = _FakeDevice(
+        accepts: (_) => true,
+        onLaunch: (port) async {
+          final app = await Socket.connect(InternetAddress.loopbackIPv4, port);
+          app.write(
+            _record({
+                  'event': 'begin',
+                  'schema': 2,
+                  'fixture': 'hello',
+                  'mode': 'jit',
+                  'compatibility': 'ctr-jit-1',
+                  'artifact_sha256': 'a',
+                  'build_id': 'b',
+                  'environment': 'hardware',
+                }) +
+                _record({'event': 'output', 'text': 'ready'}),
+          );
+          await app.flush();
+          await promoted.future.timeout(const Duration(seconds: 5));
+          final second = await Socket.connect(
+            InternetAddress.loopbackIPv4,
+            port,
+          );
+          secondClosed = await _closedByHost(
+            second,
+            const Duration(seconds: 2),
+          );
+          second.destroy();
+          app.write(
+            _record({'event': 'output', 'text': 'hello'}) +
+                _record({
+                  'event': 'assert',
+                  'name': 'cleanup',
+                  'status': 'pass',
+                }) +
+                _record({
+                  'event': 'terminal',
+                  'outcome': 'pass',
+                  'assertions': 1,
+                }),
+          );
+          await app.flush();
+          await app.close();
+          appDone.complete();
+        },
+      );
+      final result = await runOnDevice(
+        device: device,
+        app: _stubApp(),
+        identity: _identity,
+        listener: listener,
+        onOutput: (_) {
+          if (!promoted.isCompleted) promoted.complete();
+        },
+        deadlines: const RunDeadlines(
+          connect: Duration(seconds: 5),
+          idle: Duration(seconds: 5),
+        ),
+      );
+      await appDone.future;
+      expect(secondClosed, isTrue);
+      expect(result.verdict.outcome, Outcome.pass);
+    });
+
+    test('evicts unauthenticated peer exceeding maxPreAuthBytes', () async {
+      final listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(listener.close);
+      final peerClosed = Completer<bool>();
+      final device = _FakeDevice(
+        accepts: (_) => true,
+        onLaunch: (port) async {
+          final flood = await Socket.connect(
+            InternetAddress.loopbackIPv4,
+            port,
+          );
+          flood.listen(
+            (_) {},
+            onDone: () {
+              if (!peerClosed.isCompleted) peerClosed.complete(true);
+            },
+            onError: (_) {
+              if (!peerClosed.isCompleted) peerClosed.complete(true);
+            },
+          );
+          flood.add(List.filled(RuntimeLineParser.maxLineLength + 1024, 0x41));
+          try {
+            await flood.flush();
+          } on SocketException {
+            // Host may have already destroyed the socket.
+          }
+          await peerClosed.future.timeout(const Duration(seconds: 5));
+          flood.destroy();
+
+          final app = await Socket.connect(InternetAddress.loopbackIPv4, port);
+          app.write(_passingRun());
+          await app.flush();
+          await app.close();
+        },
+      );
+      final result = await runOnDevice(
+        device: device,
+        app: _stubApp(),
+        identity: _identity,
+        listener: listener,
+        deadlines: const RunDeadlines(
+          connect: Duration(seconds: 5),
+          idle: Duration(seconds: 5),
+        ),
+      );
+      expect(await peerClosed.future, isTrue);
+      expect(result.verdict.outcome, Outcome.pass);
+    });
+
+    test('drops silent unauthenticated peer when preAuthTimer expires', () async {
+      final listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(listener.close);
+      final peerClosed = Completer<bool>();
+      final device = _FakeDevice(
+        accepts: (_) => true,
+        onLaunch: (port) async {
+          final silent = await Socket.connect(
+            InternetAddress.loopbackIPv4,
+            port,
+          );
+          silent.listen(
+            (_) {},
+            onDone: () {
+              if (!peerClosed.isCompleted) peerClosed.complete(true);
+            },
+            onError: (_) {
+              if (!peerClosed.isCompleted) peerClosed.complete(true);
+            },
+          );
+          // preAuthTimer starts on connect and uses min(deadlines.connect, 3s).
+          await peerClosed.future.timeout(const Duration(seconds: 5));
+          silent.destroy();
+        },
+      );
+      final result = await runOnDevice(
+        device: device,
+        app: _stubApp(),
+        identity: _identity,
+        listener: listener,
+        deadlines: const RunDeadlines(
+          connect: Duration(milliseconds: 50),
+          idle: Duration(seconds: 5),
+        ),
+      );
+      expect(await peerClosed.future, isTrue);
+      expect(result.streamEnd, StreamEnd.connectTimeout);
+    });
+
+    test('silent journal triggers connect timeout', () async {
+      final listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(listener.close);
+      final journalCtrl = StreamController<List<int>>();
+      addTearDown(journalCtrl.close);
+      final result = await runOnDevice(
+        device: _FakeJournalingDevice(
+          onLaunch: (_) async {},
+          onJournal: () => journalCtrl.stream,
+        ),
+        app: _stubApp(),
+        identity: _identity,
+        listener: listener,
+        deadlines: const RunDeadlines(
+          connect: Duration(milliseconds: 50),
+          idle: Duration(seconds: 5),
+        ),
+      );
+      expect(result.verdict.outcome, Outcome.incomplete);
+      expect(result.streamEnd, StreamEnd.connectTimeout);
+    });
+
+    test('recovers via journal after pre-launch disconnect', () async {
+      final listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(listener.close);
+      final beginRecord = _record({
+        'event': 'begin',
+        'schema': 2,
+        'fixture': 'hello',
+        'mode': 'jit',
+        'compatibility': 'ctr-jit-1',
+        'artifact_sha256': 'a',
+        'build_id': 'b',
+        'environment': 'hardware',
+      });
+      final outputRecord = _record({'event': 'output', 'text': 'hello'});
+      final cleanupRecord = _record({
+        'event': 'assert',
+        'name': 'cleanup',
+        'status': 'pass',
+      });
+      final terminalRecord = _record({
+        'event': 'terminal',
+        'outcome': 'pass',
+        'assertions': 1,
+      });
+      final connectedAndClosed = Completer<void>();
+      final result = await runOnDevice(
+        device: _FakeJournalingDevice(
+          onLaunch: (port) async {
+            final app = await Socket.connect(
+              InternetAddress.loopbackIPv4,
+              port,
+            );
+            app.write(beginRecord + outputRecord);
+            await app.flush();
+            await app.close();
+            // Ensure disconnect fires before launch returns.
+            await app.done;
+            connectedAndClosed.complete();
+          },
+          onJournal: () => Stream.value(
+            utf8.encode(
+              '$beginRecord$outputRecord$cleanupRecord$terminalRecord',
+            ),
+          ),
+        ),
+        app: _stubApp(),
+        identity: _identity,
+        listener: listener,
+        deadlines: const RunDeadlines(
+          connect: Duration(seconds: 5),
+          idle: Duration(seconds: 5),
+        ),
+      );
+      await connectedAndClosed.future;
+      expect(result.verdict.outcome, Outcome.pass);
+    });
+
+    test('malformed line during journal prefix replay aborts failover', () async {
+      final listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(listener.close);
+      final beginRecord = _record({
+        'event': 'begin',
+        'schema': 2,
+        'fixture': 'hello',
+        'mode': 'jit',
+        'compatibility': 'ctr-jit-1',
+        'artifact_sha256': 'a',
+        'build_id': 'b',
+        'environment': 'hardware',
+      });
+      final outputRecord = _record({'event': 'output', 'text': 'hello'});
+      final result = await runOnDevice(
+        device: _FakeJournalingDevice(
+          onLaunch: (port) async {
+            final app = await Socket.connect(
+              InternetAddress.loopbackIPv4,
+              port,
+            );
+            app.write(beginRecord + outputRecord);
+            await app.flush();
+            await app.close();
+          },
+          onJournal: () => Stream.value(
+            utf8.encode(
+              '$beginRecord'
+              'CTR_RUNTIME {not-json}\n'
+              '$outputRecord'
+              '${_record({'event': 'terminal', 'outcome': 'pass', 'assertions': 0})}',
+            ),
+          ),
+        ),
+        app: _stubApp(),
+        identity: _identity,
+        listener: listener,
+        deadlines: const RunDeadlines(
+          connect: Duration(seconds: 5),
+          idle: Duration(seconds: 5),
+        ),
+      );
+      expect(result.verdict.outcome, Outcome.incomplete);
+      expect(result.streamEnd, StreamEnd.closed);
+    });
+
+    test('input stream error closes host sending side cleanly', () async {
+      final listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(listener.close);
+      final device = _FakeDevice(
+        accepts: (_) => true,
+        onLaunch: (port) async {
+          final app = await Socket.connect(InternetAddress.loopbackIPv4, port);
+          app.write(
+            _record({
+              'event': 'begin',
+              'schema': 2,
+              'fixture': 'hello',
+              'mode': 'jit',
+              'compatibility': 'ctr-jit-1',
+              'artifact_sha256': 'a',
+              'build_id': 'b',
+              'environment': 'hardware',
+            }),
+          );
+          await app.flush();
+          app.listen(
+            (_) {},
+            onDone: () async {
+              app.write(
+                _record({'event': 'output', 'text': 'eof'}) +
+                    _record({
+                      'event': 'assert',
+                      'name': 'cleanup',
+                      'status': 'pass',
+                    }) +
+                    _record({
+                      'event': 'terminal',
+                      'outcome': 'pass',
+                      'assertions': 1,
+                    }),
+              );
+              await app.flush();
+              await app.close();
+            },
+          );
+        },
+      );
+      final result = await runOnDevice(
+        device: device,
+        app: _stubApp(),
+        identity: _identity,
+        listener: listener,
+        input: () => Stream<List<int>>.error(StateError('stdin boom')),
+        deadlines: const RunDeadlines(
+          connect: Duration(seconds: 5),
+          idle: Duration(seconds: 5),
+        ),
+      );
+      expect(result.verdict.outcome, Outcome.pass);
+      expect(result.verdict.output, ['eof']);
+    });
+
+    test('discoverConsole emits ReturningTransport.notFoundMessage when 0 '
+        'paired consoles respond', () async {
+      final transport = _FakeReturningTransport(
+        <String>[],
+        customNotFound: 'No paired console found custom.',
+      );
+      final prompt = StringBuffer();
+      await expectLater(
+        discoverConsole(
+          transport,
+          wait: const Duration(milliseconds: 10),
+          prompt: prompt,
+        ),
+        throwsA(
+          isA<DartbrewException>()
+              .having((e) => e.exitCode, 'exitCode', 1)
+              .having(
+                (e) => e.message,
+                'message',
+                'No paired console found custom.',
+              ),
+        ),
+      );
+      expect(prompt.toString(), contains('Paired discovery prompt.'));
+    });
+  });
+}
+
+final class _FakeReturningTransport implements ReturningTransport {
+  final List<String> calls;
+  final bool failUpload;
+  final String customNotFound;
+
+  _FakeReturningTransport(
+    this.calls, {
+    this.failUpload = false,
+    this.customNotFound = 'not found',
+  });
+
+  @override
+  String discoveryPrompt(Duration wait) => 'Paired discovery prompt.';
+
+  @override
+  String notFoundMessage(Duration wait) => customNotFound;
+
+  @override
+  Stream<InternetAddress> discover(Duration wait) => const Stream.empty();
+
+  @override
+  Future<void> upload(
+    InternetAddress device,
+    File app, {
+    List<String> arguments = const [],
+    void Function(int sent, int total)? onProgress,
+  }) async {
+    calls.add('upload');
+    if (failUpload) {
+      throw const DartbrewException(1, 'upload failed');
+    }
+  }
+
+  @override
+  Future<void> waitForReturn(InternetAddress device, String runId) async {
+    calls.add('waitForReturn:$runId');
+  }
 }

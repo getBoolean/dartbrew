@@ -1077,8 +1077,8 @@ presets:
         final rAmp = await _test(validAmpProject, [], console: consoleAmp);
         expect(rAmp.code, 0, reason: rAmp.err);
 
-        // Repeated identical filtered directory paths are deduplicated and
-        // directory scanning is cached.
+        // Distinct raw forms resolving to the same directory selection and
+        // overlapping explicit suite paths are deduplicated.
         final dedupProject = _project({
           'test/a_test.dart': _testFile,
           'test/b_test.dart': _testFile,
@@ -1086,7 +1086,7 @@ presets:
         final consoleDedup = await _console(RecordedStream.passing(1));
         final rDedup = await _test(dedupProject, [
           'test?plain-name=foo',
-          'test?plain-name=foo',
+          './test?plain-name=foo',
         ], console: consoleDedup);
         expect(rDedup.code, 0, reason: rDedup.err);
         final dedupSource = File(
@@ -1104,6 +1104,186 @@ presets:
           ).allMatches(dedupSource),
           hasLength(1),
         );
+
+        final consoleOverlap = await _console(RecordedStream.passing(1));
+        final rOverlap = await _test(dedupProject, [
+          'test',
+          './test',
+          'test/a_test.dart',
+        ], console: consoleOverlap);
+        expect(rOverlap.code, 0, reason: rOverlap.err);
+        final overlapSource = File(
+          p.join(
+            dedupProject,
+            '.dart_tool',
+            'dartbrew',
+            'test',
+            'dartbrew_test.dart',
+          ),
+        ).readAsStringSync();
+        expect(
+          RegExp(
+            r'import "\.\./\.\./\.\./test/a_test\.dart"',
+          ).allMatches(overlapSource),
+          hasLength(1),
+        );
+      },
+    );
+
+    test(
+      'rejects symlinked/junctioned dart_test.yaml, test dirs, test files, and escaping paths',
+      () async {
+        void createDirLink(String linkPath, String targetPath) {
+          if (Platform.isWindows) {
+            final res = Process.runSync('cmd', [
+              '/c',
+              'mklink',
+              '/J',
+              linkPath,
+              targetPath,
+            ]);
+            expect(res.exitCode, 0, reason: '${res.stdout}\n${res.stderr}');
+          } else {
+            Link(linkPath).createSync(targetPath);
+          }
+          addTearDown(() {
+            if (FileSystemEntity.typeSync(linkPath, followLinks: false) ==
+                FileSystemEntityType.link) {
+              Link(linkPath).deleteSync();
+            }
+          });
+        }
+
+        final outside = testFolder('dartbrew-test-outside-');
+        final outsideTest = File(p.join(outside.path, 'outside_test.dart'))
+          ..writeAsStringSync(_testFile);
+        final outsideYaml = File(p.join(outside.path, 'dart_test.yaml'))
+          ..writeAsStringSync('reporter: expanded\n');
+
+        // 1. Symlinked/junctioned dart_test.yaml
+        final yamlProject = _project({'test/a_test.dart': _testFile});
+        createDirLink(p.join(yamlProject, 'dart_test.yaml'), outside.path);
+        await expectLater(
+          _test(yamlProject, []),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              contains('regular file'),
+            ),
+          ),
+        );
+
+        final yamlFileProject = _project({'test/a_test.dart': _testFile});
+        var createdYamlLink = false;
+        try {
+          Link(
+            p.join(yamlFileProject, 'dart_test.yaml'),
+          ).createSync(outsideYaml.path);
+          createdYamlLink = true;
+        } on FileSystemException catch (error) {
+          if (!Platform.isWindows || error.osError?.errorCode != 1314) rethrow;
+          // Unprivileged Windows without Developer Mode only permits junctions.
+        }
+        if (createdYamlLink) {
+          addTearDown(() {
+            final lp = p.join(yamlFileProject, 'dart_test.yaml');
+            if (FileSystemEntity.typeSync(lp, followLinks: false) ==
+                FileSystemEntityType.link) {
+              Link(lp).deleteSync();
+            }
+          });
+          await expectLater(
+            _test(yamlFileProject, []),
+            throwsA(isA<FormatException>()),
+          );
+        }
+
+        // 2. Symlinked/junctioned test/ directory (default discovery and explicit)
+        final linkedTestDirProject = _project({});
+        createDirLink(p.join(linkedTestDirProject, 'test'), outside.path);
+        for (final paths in [
+          <String>[],
+          ['test'],
+          ['test/outside_test.dart'],
+        ]) {
+          await expectLater(
+            _test(linkedTestDirProject, paths),
+            throwsA(
+              isA<UsageException>().having(
+                (e) => e.message,
+                'message',
+                contains('symbolic links'),
+              ),
+            ),
+            reason: 'paths=$paths',
+          );
+        }
+
+        // 3. Symlinked/junctioned subdirectory inside test/
+        final nestedLinkProject = _project({'test/a_test.dart': _testFile});
+        createDirLink(p.join(nestedLinkProject, 'test', 'sub'), outside.path);
+        for (final paths in [
+          <String>[],
+          ['test/sub'],
+          ['test/sub/outside_test.dart'],
+        ]) {
+          await expectLater(
+            _test(nestedLinkProject, paths),
+            throwsA(
+              isA<UsageException>().having(
+                (e) => e.message,
+                'message',
+                contains('symbolic links'),
+              ),
+            ),
+            reason: 'nested paths=$paths',
+          );
+        }
+
+        // 4. Symlinked test file inside test/ when host permits
+        final linkedFileProject = _project({'test/a_test.dart': _testFile});
+        final linkedFilePath = p.join(linkedFileProject, 'test', 'b_test.dart');
+        var createdTestFileLink = false;
+        try {
+          Link(linkedFilePath).createSync(outsideTest.path);
+          createdTestFileLink = true;
+        } on FileSystemException catch (error) {
+          if (!Platform.isWindows || error.osError?.errorCode != 1314) rethrow;
+          // Unprivileged Windows without Developer Mode only permits junctions.
+        }
+        if (createdTestFileLink) {
+          addTearDown(() {
+            if (FileSystemEntity.typeSync(linkedFilePath, followLinks: false) ==
+                FileSystemEntityType.link) {
+              Link(linkedFilePath).deleteSync();
+            }
+          });
+          await expectLater(
+            _test(linkedFileProject, []),
+            throwsA(isA<UsageException>()),
+          );
+          await expectLater(
+            _test(linkedFileProject, ['test/b_test.dart']),
+            throwsA(isA<UsageException>()),
+          );
+        }
+
+        // 5. Explicit test path escaping the project root
+        final escapeProject = _project({'test/a_test.dart': _testFile});
+        for (final escaping in ['../outside_test.dart', outsideTest.path]) {
+          await expectLater(
+            _test(escapeProject, [escaping]),
+            throwsA(
+              isA<UsageException>().having(
+                (e) => e.message,
+                'message',
+                contains('inside the project directory'),
+              ),
+            ),
+            reason: 'escaping=$escaping',
+          );
+        }
       },
     );
 

@@ -36,6 +36,70 @@ Uint8List fixture(String dll) {
   return bytes;
 }
 
+/// Single-section PE32+ with one normal import and one delay-load import.
+Uint8List delayImportFixture(
+  String normalDll,
+  String delayDll, {
+  int delayAttributes = 1,
+}) {
+  final bytes = Uint8List(1024);
+  final fields = ByteData.sublistView(bytes);
+  void u32(int at, int value) => fields.setUint32(at, value, Endian.little);
+  void u16(int at, int value) => fields.setUint16(at, value, Endian.little);
+  u16(0, 0x5a4d);
+  u32(0x3c, 64);
+  u32(64, 0x4550);
+  u16(68, 0x8664);
+  u16(70, 1);
+  u16(84, 240);
+  const header = 88;
+  u16(header, 0x20b);
+  u32(header + 108, 16);
+  // Data directory 1 (normal imports): RVA 4096, size 40 (1 descriptor + null).
+  u32(header + 112 + 8 * 1, 4096);
+  u32(header + 112 + 8 * 1 + 4, 40);
+  // Data directory 13 (delay imports): RVA 4096 + 64, size 64 (1 desc + null).
+  u32(header + 112 + 8 * 13, 4096 + 64);
+  u32(header + 112 + 8 * 13 + 4, 64);
+  const section = header + 240;
+  u32(section + 8, 512);
+  u32(section + 12, 4096);
+  u32(section + 16, 512);
+  u32(section + 20, 512);
+  // Normal descriptor at file offset 512.
+  u32(512 + 12, 4096 + 160);
+  bytes.setAll(512 + 160, ascii.encode(normalDll));
+  // Delay descriptor at file offset 512 + 64.
+  u32(512 + 64, delayAttributes);
+  u32(512 + 64 + 4, 4096 + 224);
+  bytes.setAll(512 + 224, ascii.encode(delayDll));
+  return bytes;
+}
+
+Uint8List elfHeader({
+  int elfClass = 2,
+  int dataEncoding = 1,
+  int machine = 62,
+}) {
+  final bytes = Uint8List(64);
+  bytes[0] = 0x7f;
+  bytes[1] = 0x45;
+  bytes[2] = 0x4c;
+  bytes[3] = 0x46;
+  bytes[4] = elfClass;
+  bytes[5] = dataEncoding;
+  ByteData.sublistView(bytes).setUint16(18, machine, Endian.little);
+  return bytes;
+}
+
+Uint8List machoHeader({int magic = 0xfeedfacf, int cpuType = 0x0100000c}) {
+  final bytes = Uint8List(32);
+  final fields = ByteData.sublistView(bytes);
+  fields.setUint32(0, magic, Endian.little);
+  fields.setUint32(4, cpuType, Endian.little);
+  return bytes;
+}
+
 void main() {
   test(
     'macOS deployment target uses numeric load-command minima and ignores SDK versions',
@@ -283,7 +347,9 @@ Load command 9
       final link = Link(p.join(root.path, 'companion.dll'));
       try {
         link.createSync(target.path);
-      } on FileSystemException {
+      } on FileSystemException catch (error) {
+        if (!Platform.isWindows || error.osError?.errorCode != 1314) rethrow;
+        markTestSkipped('Host does not permit creating symbolic links.');
         return;
       }
       await expectLater(
@@ -328,6 +394,221 @@ Load command 9
         await expectLater(
           auditHostBinaries(root, host, [bin]),
           throwsFormatException,
+        );
+      }
+    });
+    test('wrong-architecture ELF and Mach-O headers are rejected', () async {
+      final root = testFolder('sdk-audit-arch-');
+      for (final (name, bytes) in [
+        ('elf32', elfHeader(elfClass: 1)),
+        ('elf-be', elfHeader(dataEncoding: 2)),
+        ('elf-arm', elfHeader(machine: 40)),
+      ]) {
+        final bin = await File(p.join(root.path, name)).writeAsBytes(bytes);
+        await expectLater(
+          auditHostBinaries(root, Host.linuxX64, [bin]),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              contains('does not contain a native linux-x64 binary'),
+            ),
+          ),
+          reason: name,
+        );
+      }
+      for (final (name, bytes) in [
+        ('macho-x64', machoHeader(cpuType: 0x01000007)),
+        ('macho-32', machoHeader(magic: 0xfeedface)),
+      ]) {
+        final bin = await File(p.join(root.path, name)).writeAsBytes(bytes);
+        await expectLater(
+          auditHostBinaries(root, Host.macosArm64, [bin]),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              contains('does not contain a native macos-arm64 binary'),
+            ),
+          ),
+          reason: name,
+        );
+      }
+    });
+  });
+
+  group('PE delay-load, graph closure, and DLL validation', () {
+    test(
+      'delay-loaded DLL is accepted when bundled and rejected when missing',
+      () async {
+        final root = testFolder('sdk-audit-delay-');
+        final app = await File(
+          p.join(root.path, 'app.exe'),
+        ).writeAsBytes(delayImportFixture('KERNEL32.DLL', 'delay_helper.dll'));
+        await expectLater(
+          auditHostBinaries(root, Host.windowsX64, [app]),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              contains('delay_helper.dll'),
+            ),
+          ),
+        );
+        await File(
+          p.join(root.path, 'delay_helper.dll'),
+        ).writeAsBytes(fixture('KERNEL32.DLL'));
+        final audited = await auditHostBinaries(root, Host.windowsX64, [app]);
+        expect(audited.keys, containsAll(['app.exe', 'delay_helper.dll']));
+        expect((audited['app.exe']! as Map<String, Object>)['dependencies'], [
+          'delay_helper.dll',
+          'kernel32.dll',
+        ]);
+      },
+    );
+
+    test('VA-based delay import is rejected', () {
+      expect(
+        () => peImports(
+          delayImportFixture(
+            'KERNEL32.DLL',
+            'delay_helper.dll',
+            delayAttributes: 0,
+          ),
+        ),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            contains('Unsupported VA-based PE delay import'),
+          ),
+        ),
+      );
+    });
+
+    test('path-traversal DLL name is rejected', () {
+      expect(
+        () => peImports(fixture('../evil.dll')),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            contains('Invalid imported DLL name'),
+          ),
+        ),
+      );
+    });
+
+    test('circular companion DLL graph terminates cleanly', () async {
+      final root = testFolder('sdk-audit-cycle-');
+      final app = await File(
+        p.join(root.path, 'app.exe'),
+      ).writeAsBytes(fixture('a.dll'));
+      await File(p.join(root.path, 'a.dll')).writeAsBytes(fixture('b.dll'));
+      await File(p.join(root.path, 'b.dll')).writeAsBytes(fixture('a.dll'));
+      final audited = await auditHostBinaries(root, Host.windowsX64, [app]);
+      expect(audited.keys, unorderedEquals(['app.exe', 'a.dll', 'b.dll']));
+    });
+
+    test('empty and unterminated PE import tables are rejected', () {
+      final empty = fixture('KERNEL32.DLL');
+      // Zero the import directory descriptor so only the terminator remains.
+      empty.fillRange(512, 512 + 20, 0);
+      expect(
+        () => peImports(empty),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            contains('Empty PE import table'),
+          ),
+        ),
+      );
+
+      final unterminated = fixture('KERNEL32.DLL');
+      // Shrink directory size to a single descriptor with no trailing terminator.
+      ByteData.sublistView(unterminated).setUint32(88 + 124, 20, Endian.little);
+      expect(
+        () => peImports(unterminated),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            contains('Unterminated PE import table'),
+          ),
+        ),
+      );
+    });
+
+    test(
+      'api-ms-win-* and ext-ms-win-* DLLs are allowlisted without bundling',
+      () async {
+        final root = testFolder('sdk-audit-apiset-');
+        final app = await File(p.join(root.path, 'app.exe')).writeAsBytes(
+          delayImportFixture(
+            'api-ms-win-crt-runtime-l1-1-0.dll',
+            'ext-ms-win-kernel32-l1-1-0.dll',
+          ),
+        );
+        final audited = await auditHostBinaries(root, Host.windowsX64, [app]);
+        expect(audited.keys, ['app.exe']);
+      },
+    );
+  });
+
+  group('ELF readelf policy checks', () {
+    test('rejects unbundled shared libraries libstdc++.so.6 and libz.so.1', () {
+      for (final lib in ['libstdc++.so.6', 'libz.so.1']) {
+        final report =
+            '(NEEDED) Shared library: [libc.so.6]\n'
+            '(NEEDED) Shared library: [$lib]\n'
+            'Name: GLIBC_2.36';
+        expect(
+          () => auditElfReport(report),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              contains('Unbundled host dependency: $lib'),
+            ),
+          ),
+        );
+      }
+    });
+
+    test('rejects GLIBC_2.36.1 and GLIBC_3.0 while accepting GLIBC_2.36.0', () {
+      const base = '(NEEDED) Shared library: [libc.so.6]\nName: ';
+      expect(auditElfReport('${base}GLIBC_2.36.0')['glibc_versions'], [
+        '2.36.0',
+      ]);
+      for (final version in ['2.36.1', '3.0']) {
+        expect(
+          () => auditElfReport('${base}GLIBC_$version'),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              contains('GLIBC_$version exceeds the 2.36 baseline'),
+            ),
+          ),
+        );
+      }
+    });
+
+    test('rejects reports missing NEEDED or GLIBC version records', () {
+      for (final report in [
+        'Name: GLIBC_2.36',
+        '(NEEDED) Shared library: [libc.so.6]',
+      ]) {
+        expect(
+          () => auditElfReport(report),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              contains('ELF is missing its dynamic runtime records'),
+            ),
+          ),
         );
       }
     });

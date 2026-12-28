@@ -1,6 +1,7 @@
 # Build products belong on the Linux filesystem in an explicitly private path.
 SDK ?=
-BUILD ?= $(or $(TMPDIR),/tmp)/dartbrew-ctr-host-test
+DART_INCLUDE ?= $(if $(SDK),$(SDK)/runtime/include,$(shell dart_bin=$$(command -v dart 2>/dev/null); if [ -n "$$dart_bin" ]; then dart_real=$$(readlink -f "$$dart_bin"); echo "$$(dirname "$$(dirname "$$dart_real")")/include"; fi))
+BUILD ?= $(or $(TMPDIR),/tmp)/dartbrew-ctr-host-test-$(shell id -u)
 VM_BUILD ?=
 NINJA_JOBS ?= 3
 RUNTIME ?=
@@ -19,15 +20,15 @@ BANNED_MNEMONICS = sdiv|udiv|movw|movt|dmb|dsb|isb|ubfx|sbfx|bfi|bfc|rbit
 # The ARM11 data memory barrier: mcr p15, 0, Rt, c7, c10, 5.
 CP15_DMB = mcr[[:space:]]+15,[[:space:]]*0,[[:space:]]*r[0-9]+,[[:space:]]*cr7,[[:space:]]*cr10,[[:space:]]*\{5\}
 
-.PHONY: host-test sdk-host-test barrier-check io-barrier-check host-vm build-dir check-sdk
+.PHONY: host-test sdk-host-test loader-test channel-test barrier-check io-barrier-check host-vm build-dir check-sdk
 build-dir:
-	@mkdir -p "$(BUILD)"
+	@mkdir -p -m 700 "$(BUILD)" && test ! -L "$(BUILD)" && test -d "$(BUILD)" && test -O "$(BUILD)" && chmod 700 "$(BUILD)"
 
 check-sdk:
 	@test -n "$(SDK)" || { echo "SDK must name the patched Dart SDK checkout" >&2; exit 1; }
 
 # Launcher tests that need only a host C++ compiler.
-host-test: build-dir
+host-test: build-dir loader-test
 	$(CXX) $(HOST_FLAGS) test/lifecycle_test.cc source/lifecycle.cc -o "$(BUILD)/lifecycle_test"
 	$(TEST_TIMEOUT) "$(BUILD)/lifecycle_test"
 	$(CXX) $(HOST_FLAGS) test/isolate_context_test.cc -o "$(BUILD)/isolate_context_test"
@@ -47,8 +48,36 @@ host-test: build-dir
 	$(CXX) $(HOST_FLAGS) test/kernel_loader_test.cc source/kernel_loader.cc -o "$(BUILD)/kernel_loader_test"
 	$(TEST_TIMEOUT) "$(BUILD)/kernel_loader_test"
 
+# Production ELF32 ARMv6K shared-object loader host test (compiled against real arm-none-eabi .so fixtures when devkitARM is present).
+loader-test: build-dir
+	$(CXX) $(HOST_FLAGS) test/loader_test.cc source/loader.cc -o "$(BUILD)/loader_test"
+	@if [ -x /opt/devkitpro/devkitARM/bin/arm-none-eabi-gcc ]; then \
+	  printf '#include <stdlib.h>\nextern int host_log(const char*);\nstatic int g = 7;\n__attribute__((constructor)) static void init_fn(void) { g += 10; }\n__attribute__((destructor)) static void fini_fn(void) { g -= 10; }\nint add(int a, int b) { return a + b; }\nint use_imports(int a, int b) { host_log("ok"); return a / b + g; }\n' > "$(BUILD)/sample_so.c" && \
+	  printf '__thread int tls_var = 1;\nint get_tls(void) { return tls_var; }\n' > "$(BUILD)/tls_so.c" && \
+	  printf 'int gnu_add(int a, int b) { return a + b; }\n' > "$(BUILD)/gnu_so.c" && \
+	  /opt/devkitpro/devkitARM/bin/arm-none-eabi-gcc -marm -march=armv6k -mtune=mpcore -mfpu=vfp -mfloat-abi=hard -mtp=soft -fPIC -O2 -shared -nostdlib -Wl,-Bsymbolic -Wl,--hash-style=sysv -Wl,-z,max-page-size=0x1000 "$(BUILD)/sample_so.c" -o "$(BUILD)/libsample.so" && \
+	  /opt/devkitpro/devkitARM/bin/arm-none-eabi-gcc -marm -march=armv6k -mtune=mpcore -mfpu=vfp -mfloat-abi=hard -mtp=soft -fPIC -O2 -shared -nostdlib -Wl,-Bsymbolic -Wl,--hash-style=sysv -Wl,-z,max-page-size=0x1000 "$(BUILD)/tls_so.c" -o "$(BUILD)/libtls.so" && \
+	  /opt/devkitpro/devkitARM/bin/arm-none-eabi-gcc -marm -march=armv6k -mtune=mpcore -mfpu=vfp -mfloat-abi=hard -mtp=soft -fPIC -O2 -shared -nostdlib -Wl,-Bsymbolic -Wl,--hash-style=gnu -Wl,-z,max-page-size=0x1000 "$(BUILD)/gnu_so.c" -o "$(BUILD)/libgnu.so" && \
+	  $(TEST_TIMEOUT) "$(BUILD)/loader_test" "$(BUILD)/libsample.so" "$(BUILD)/libtls.so" "$(BUILD)/libgnu.so"; \
+	else \
+	  if [ "$(REQUIRE_ARM_FIXTURES)" = "1" ]; then \
+	    echo "REQUIRE_ARM_FIXTURES=1 but /opt/devkitpro/devkitARM/bin/arm-none-eabi-gcc is missing" >&2; \
+	    exit 1; \
+	  fi; \
+	  $(TEST_TIMEOUT) "$(BUILD)/loader_test"; \
+	fi
+
+# dartbrew_channels C bridge input validation, payload forwarding, and send/shutdown concurrency test.
+channel-test: build-dir
+	@test -f "$(DART_INCLUDE)/dart_api_dl.h" || { echo "DART_INCLUDE ($(DART_INCLUDE)) does not contain dart_api_dl.h; set DART_INCLUDE or SDK" >&2; exit 1; }
+	$(CC) -std=c11 -Wall -Wextra -Werror -pthread -I../../packages/dartbrew_channels/native -I"$(DART_INCLUDE)" \
+	  -c ../../packages/dartbrew_channels/native/dartbrew_channel.c -o "$(BUILD)/dartbrew_channel.o"
+	$(CXX) $(HOST_FLAGS) -I../../packages/dartbrew_channels/native -I"$(DART_INCLUDE)" \
+	  test/channel_test.cc "$(BUILD)/dartbrew_channel.o" -o "$(BUILD)/channel_test"
+	$(TEST_TIMEOUT) "$(BUILD)/channel_test"
+
 # Host tests of launcher and SDK sources that need the patched SDK checkout.
-sdk-host-test: check-sdk build-dir
+sdk-host-test: check-sdk build-dir loader-test channel-test
 	$(CXX) $(HOST_FLAGS) -I"$(SDK)/runtime/include" -c source/embedder.cc -o "$(BUILD)/embedder.o"
 	$(CXX) $(HOST_FLAGS) -O2 -I"$(SDK)/runtime" test/rounded_addition_test.cc \
 	  "$(SDK)/runtime/vm/ctr_double_helpers.cc" -o "$(BUILD)/rounded_addition_test"
@@ -117,23 +146,6 @@ sdk-host-test: check-sdk build-dir
 	  "$(SDK)/runtime/platform/utils.cc" "$(SDK)/runtime/platform/utils_ctr.cc" \
 	  -Wl,--gc-sections -o "$(BUILD)/basename_test"
 	$(TEST_TIMEOUT) "$(BUILD)/basename_test"
-	# Production ELF32 ARMv6K shared-object loader host test (compiled against real arm-none-eabi .so fixtures when devkitARM is present).
-	$(CXX) $(HOST_FLAGS) test/loader_test.cc source/loader.cc -o "$(BUILD)/loader_test"
-	@if [ -x /opt/devkitpro/devkitARM/bin/arm-none-eabi-gcc ]; then \
-	  printf '#include <stdlib.h>\nextern int host_log(const char*);\nstatic int g = 7;\n__attribute__((constructor)) static void init_fn(void) { g += 10; }\nint add(int a, int b) { return a + b; }\nint use_imports(int a, int b) { host_log("ok"); return a / b + g; }\n' > "$(BUILD)/sample_so.c" && \
-	  printf '__thread int tls_var = 1;\nint get_tls(void) { return tls_var; }\n' > "$(BUILD)/tls_so.c" && \
-	  /opt/devkitpro/devkitARM/bin/arm-none-eabi-gcc -marm -march=armv6k -mtune=mpcore -mfpu=vfp -mfloat-abi=hard -mtp=soft -fPIC -O2 -shared -nostdlib -Wl,-Bsymbolic -Wl,--hash-style=sysv -Wl,-z,max-page-size=0x1000 "$(BUILD)/sample_so.c" -o "$(BUILD)/libsample.so" && \
-	  /opt/devkitpro/devkitARM/bin/arm-none-eabi-gcc -marm -march=armv6k -mtune=mpcore -mfpu=vfp -mfloat-abi=hard -mtp=soft -fPIC -O2 -shared -nostdlib -Wl,-Bsymbolic -Wl,--hash-style=sysv -Wl,-z,max-page-size=0x1000 "$(BUILD)/tls_so.c" -o "$(BUILD)/libtls.so" && \
-	  $(TEST_TIMEOUT) "$(BUILD)/loader_test" "$(BUILD)/libsample.so" "$(BUILD)/libtls.so"; \
-	else \
-	  $(TEST_TIMEOUT) "$(BUILD)/loader_test"; \
-	fi
-	# dartbrew_channels C bridge input validation and send/shutdown concurrency test.
-	$(CC) -std=c11 -Wall -Wextra -Werror -pthread -I../../packages/dartbrew_channels/native -I"$(SDK)/runtime/include" \
-	  -c ../../packages/dartbrew_channels/native/dartbrew_channel.c -o "$(BUILD)/dartbrew_channel.o"
-	$(CXX) $(HOST_FLAGS) -I../../packages/dartbrew_channels/native -I"$(SDK)/runtime/include" \
-	  test/channel_test.cc "$(BUILD)/dartbrew_channel.o" -o "$(BUILD)/channel_test"
-	$(TEST_TIMEOUT) "$(BUILD)/channel_test"
 
 define CHECK_BANNED_MNEMONICS
 	@disassembly=$$(mktemp) && trap 'rm -f "$$disassembly"' EXIT && \

@@ -82,19 +82,48 @@ void main() {
 
     test('an asset symlink that leaves the SDK is rejected', () async {
       final outside = testFolder('dartbrew-outside-');
-      final target = File(p.join(outside.path, 'tool'))
-        ..writeAsStringSync(payload);
-      final root = fakeSdk(files: {'bin/link': payloadDigest}).root;
-      try {
+      final String relative;
+      final Directory root;
+      if (Platform.isWindows) {
+        File(p.join(outside.path, 'tool')).writeAsStringSync(payload);
+        root = fakeSdk(files: {'bin/tool': payloadDigest}).root;
+        final binDir = Directory(p.join(root.path, 'bin'));
+        binDir.deleteSync(recursive: true);
+        final res = Process.runSync('cmd', [
+          '/c',
+          'mklink',
+          '/J',
+          binDir.path,
+          outside.path,
+        ]);
+        expect(res.exitCode, 0, reason: '${res.stdout}\n${res.stderr}');
+        addTearDown(() {
+          if (FileSystemEntity.typeSync(binDir.path, followLinks: false) ==
+              FileSystemEntityType.link) {
+            Link(binDir.path).deleteSync();
+          }
+        });
+        relative = 'bin/tool';
+      } else {
+        final target = File(p.join(outside.path, 'tool'))
+          ..writeAsStringSync(payload);
+        root = fakeSdk(files: {'bin/link': payloadDigest}).root;
         Link(p.join(root.path, 'bin', 'link')).createSync(target.path);
-      } on FileSystemException {
-        markTestSkipped('Host does not permit creating symbolic links.');
-        return;
+        relative = 'bin/link';
       }
       final sdk = await NativeSdk.load(root.path);
       expect(
-        () => sdk.asset('bin/link'),
-        _formatError('SDK asset escapes its directory: bin/link'),
+        () => sdk.asset(relative),
+        _formatError('SDK asset escapes its directory: $relative'),
+      );
+    });
+
+    test('an unsealed asset path is rejected', () async {
+      final root = fakeSdk().root;
+      final sdk = await NativeSdk.load(root.path);
+      expect(
+        () => sdk.asset('bin/unlisted'),
+        _formatError('Invalid SDK asset path: bin/unlisted'),
       );
     });
   });

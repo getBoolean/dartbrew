@@ -1,3 +1,4 @@
+import errno
 import ftplib
 import hashlib
 import io
@@ -338,6 +339,198 @@ class PairingTest(unittest.TestCase):
             client._sanitize_tty_text("ok\t猫\r\n\x1b\x7f\u009b[31m"),
             "ok\t猫\r\n???[31m",
         )
+
+    def test_deploy_retries_transient_stops_on_452_and_never_replays_launch(self):
+        with tempfile.TemporaryDirectory() as folder:
+            app = Path(folder) / "app.3dsx"
+            app.write_bytes(b"3DSX" + b"\x00" * 28)
+
+            # Transient errors before upload completes retry up to 3 times and succeed.
+            fake_ok = mock.Mock()
+            fake_ok.nonce = "a" * 32
+            fake_ok.sendcmd.return_value = "200 Launch scheduled"
+            with mock.patch.object(client, "connect", side_effect=[
+                    EOFError("dropped"),
+                    ftplib.error_temp("426 Temporary failure"),
+                    fake_ok,
+                 ]) as conn_mock, \
+                 mock.patch.object(client, "upload"), \
+                 mock.patch.object(client.time, "sleep") as sleep_mock:
+                client.deploy(HOST, b"k" * 32, app, ["--flag"])
+            self.assertEqual(conn_mock.call_count, 3)
+            self.assertEqual(sleep_mock.call_count, 2)
+
+            # 452 full-SD error must NOT retry.
+            with mock.patch.object(client, "connect", side_effect=[
+                    ftplib.error_temp("452 Insufficient SD space"),
+                 ]) as conn_mock, \
+                 mock.patch.object(client.time, "sleep") as sleep_mock:
+                with self.assertRaisesRegex(ftplib.error_temp, "452"):
+                    client.deploy(HOST, b"k" * 32, app, ["--flag"])
+            self.assertEqual(conn_mock.call_count, 1)
+            sleep_mock.assert_not_called()
+
+            # Connection drop after upload during SITE RUN raises ConnectionError without replay.
+            fake_drop = mock.Mock()
+            fake_drop.nonce = "b" * 32
+            fake_drop.sendcmd.side_effect = EOFError("lost ack")
+            with mock.patch.object(client, "connect", return_value=fake_drop) as conn_mock, \
+                 mock.patch.object(client, "upload"):
+                with self.assertRaisesRegex(ConnectionError, "Launch unconfirmed"):
+                    client.deploy(HOST, b"k" * 32, app, ["--flag"])
+            self.assertEqual(conn_mock.call_count, 1)
+
+    def test_write_key_exclusive_hardlink_unsupported_fallback(self):
+        for err in (
+            PermissionError(errno.EPERM, "Operation not permitted"),
+            OSError(errno.EOPNOTSUPP, "Operation not supported"),
+        ):
+            with self.subTest(errno=err.errno):
+                with tempfile.TemporaryDirectory() as folder:
+                    target = Path(folder) / "pair.key"
+                    with mock.patch.object(client.os, "link", side_effect=err):
+                        client._write_key_exclusive(target, b"f" * 32)
+                    self.assertEqual(target.read_bytes(), b"f" * 32)
+                    self.assertEqual(list(Path(folder).glob("*.tmp")), [])
+                    with mock.patch.object(client.os, "link", side_effect=err):
+                        with self.assertRaisesRegex(ValueError, "already exists"):
+                            client._write_key_exclusive(target, b"x" * 32)
+                    self.assertEqual(target.read_bytes(), b"f" * 32)
+                    self.assertEqual(list(Path(folder).glob("*.tmp")), [])
+
+    def test_posix_key_and_dir_permissions_enforced(self):
+        if os.name != "posix":
+            self.skipTest("POSIX permissions unavailable")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            home = root / "3ds/dartbrew-link"
+            home.mkdir(parents=True)
+            (home / "dartbrew-link.3dsx").touch()
+            key_dir = root / ".dartbrew-link"
+            key_dir.mkdir(mode=0o755)
+            key = key_dir / f"{HOST}.key"
+            key.write_bytes(b"k" * 32)
+            os.chmod(key, 0o644)
+
+            with self.assertRaisesRegex(ValueError, "Key directory permissions"):
+                client.pair(key, root)
+            with mock.patch.object(client, "_default_keys_dir", return_value=key_dir), \
+                 mock.patch("sys.argv", ["client.py", HOST, "status"]):
+                with self.assertRaisesRegex(ValueError, "Key directory permissions"):
+                    client.main()
+
+            os.chmod(key_dir, 0o700)
+            with self.assertRaisesRegex(ValueError, "Pairing key permissions"):
+                client._read_key(key, check_mode=True)
+            with mock.patch.object(client, "_default_keys_dir", return_value=key_dir), \
+                 mock.patch("sys.argv", ["client.py", HOST, "status"]):
+                with self.assertRaisesRegex(ValueError, "Pairing key permissions"):
+                    client.main()
+
+    def test_upload_propagates_non_502_and_rejects_bad_offsets(self):
+        digest = "0" * 64
+        fake = mock.Mock()
+        fake.sendcmd.side_effect = ftplib.error_perm("550 Corrupt destination")
+        with self.assertRaisesRegex(ftplib.error_perm, "550"):
+            client.upload(fake, HOST, io.BytesIO(b"x" * 32), digest, 32)
+        self.assertEqual(fake.sendcmd.call_count, 1)
+
+        for compress, bad_offset in ((False, "-1"), (False, "33"), (True, "1")):
+            with self.subTest(compress=compress, bad_offset=bad_offset):
+                fake = mock.Mock()
+                fake.sendcmd.return_value = f"200 {bad_offset}"
+                with self.assertRaisesRegex(ValueError, "offset"):
+                    client.upload(fake, HOST, io.BytesIO(b"x" * 32), digest, 32, compress=compress)
+
+    def test_cli_status_log_manual_and_invalid_ipv4(self):
+        import ipaddress
+
+        with tempfile.TemporaryDirectory() as folder:
+            key_dir = Path(folder) / ".dartbrew-link"
+            key_dir.mkdir(mode=0o700)
+            key = key_dir / f"{HOST}.key"
+            key.write_bytes(b"k" * 32)
+            os.chmod(key, 0o600)
+
+            fake_ftp = mock.MagicMock()
+            fake_ftp.__enter__.return_value = fake_ftp
+            fake_ftp.sendcmd.return_value = "200 12345"
+            out = io.StringIO()
+            with mock.patch.object(client, "_default_keys_dir", return_value=key_dir), \
+                 mock.patch.object(client, "connect", return_value=fake_ftp), \
+                 mock.patch("sys.stdout", out), \
+                 mock.patch("sys.argv", ["client.py", HOST, "status"]):
+                client.main()
+            self.assertEqual(out.getvalue().strip(), "12345 bytes free")
+
+            # TTY log splits a multi-byte UTF-8 character across chunks and sanitizes ANSI.
+            cat_bytes = "猫".encode("utf-8")
+
+            def fake_download(_ftp, _host, cmd, sink, **_kwargs):
+                self.assertEqual(cmd, "RETR ctr-runtime.log")
+                sink(b"hi " + cat_bytes[:2])
+                sink(cat_bytes[2:] + b" \x1b[31mok\n")
+
+            class FakeTtyOut(io.StringIO):
+                def isatty(self):
+                    return True
+
+            tty_out = FakeTtyOut()
+            with mock.patch.object(client, "_default_keys_dir", return_value=key_dir), \
+                 mock.patch.object(client, "connect", return_value=fake_ftp), \
+                 mock.patch.object(client, "_download", side_effect=fake_download), \
+                 mock.patch("sys.stdout", tty_out), \
+                 mock.patch("sys.argv", ["client.py", HOST, "log"]):
+                client.main()
+            self.assertEqual(tty_out.getvalue(), "hi 猫 ?[31mok\n")
+
+            # Non-TTY log streams raw bytes unchanged.
+            raw_buf = io.BytesIO()
+
+            class FakeRawOut:
+                buffer = raw_buf
+
+                def isatty(self):
+                    return False
+
+            with mock.patch.object(client, "_default_keys_dir", return_value=key_dir), \
+                 mock.patch.object(client, "connect", return_value=fake_ftp), \
+                 mock.patch.object(client, "_download", side_effect=fake_download), \
+                 mock.patch("sys.stdout", FakeRawOut()), \
+                 mock.patch("sys.argv", ["client.py", HOST, "log"]):
+                client.main()
+            self.assertEqual(raw_buf.getvalue(), b"hi " + cat_bytes + b" \x1b[31mok\n")
+
+            # Non-TTY missing key refuses without prompting; --manual uses getpass.
+            empty_dir = Path(folder) / "empty-keys"
+            empty_dir.mkdir(mode=0o700)
+
+            class NonTtyIn:
+                def isatty(self):
+                    return False
+
+            with mock.patch.object(client, "_default_keys_dir", return_value=empty_dir), \
+                 mock.patch("sys.stdin", NonTtyIn()), \
+                 mock.patch("sys.argv", ["client.py", HOST, "status"]):
+                with self.assertRaises(SystemExit) as ctx:
+                    client.main()
+            self.assertNotEqual(ctx.exception.code, 0)
+
+            out = io.StringIO()
+            with mock.patch.object(client, "_default_keys_dir", return_value=key_dir), \
+                 mock.patch("getpass.getpass", return_value=CODE) as gp_mock, \
+                 mock.patch.object(client, "connect", return_value=fake_ftp) as conn_mock, \
+                 mock.patch("sys.stdout", out), \
+                 mock.patch("sys.argv", ["client.py", HOST, "--manual", "status"]):
+                client.main()
+            gp_mock.assert_called_once()
+            self.assertEqual(conn_mock.call_args.args, (HOST, CODE))
+
+            # Invalid IPv4 rejected cleanly.
+            with mock.patch.object(client, "_default_keys_dir", return_value=key_dir), \
+                 mock.patch("sys.argv", ["client.py", "not-an-ip", "status"]):
+                with self.assertRaises(ipaddress.AddressValueError):
+                    client.main()
 
 
 class LinkTest(unittest.TestCase):
@@ -1293,3 +1486,176 @@ class LinkTest(unittest.TestCase):
                     ftp.rename("/case_dir", "/CASE_DIR")
                 self.assertEqual((self.sd / "case_dir/keep.txt").read_bytes(), b"ok")
                 self.assertTrue((self.sd / "CASE_DIR").is_dir())
+
+    def test_split_jit_preserves_verified_digest_and_dill_resume(self):
+        dill = b"\x90\xab\xcd\xef" + (b"jit-kernel" * 32)
+        dill_hash = hashlib.sha256(dill).hexdigest()
+        (self.folder / ".approve").touch()
+        with client.connect(HOST, CODE) as ftp:
+            # Reject PUTZ exceeding free space and dill < 4 bytes.
+            with self.assertRaisesRegex(ftplib.error_temp, "452"):
+                ftp.sendcmd(f"SITE PUTZ {self.hash} 16777216")
+            for tiny_sz in (0, 1, 3):
+                with self.assertRaisesRegex(ftplib.error_perm, "501"):
+                    ftp.sendcmd(f"SITE PUT {dill_hash} {tiny_sz} dill")
+            # Upload .3dsx, then stage .dill in same session -> verifiedDigest stays valid.
+            client.upload(ftp, HOST, io.BytesIO(self.app), self.hash, len(self.app))
+            client.upload(ftp, HOST, io.BytesIO(dill), dill_hash, len(dill), kind="dill")
+            self.assertEqual(ftp.sendcmd(f"SITE RUN {self.hash}"), "200 Launch scheduled")
+        self.assertEqual(self.server.wait(timeout=3), 0)
+        self.server.stdout.close()
+        (self.folder / ".launch").unlink()
+        self.assertEqual(self._start_server(), "Listening")
+
+        # Uncompressed .dill resume via .dill.part.
+        dill2 = b"\x90\xab\xcd\xef" + (b"resumed-kernel" * 40)
+        dill2_hash = hashlib.sha256(dill2).hexdigest()
+        with client.connect(HOST, CODE) as ftp:
+            self.assertEqual(
+                ftp.sendcmd(f"SITE PUT {dill2_hash} {len(dill2)} dill"),
+                "200 0",
+            )
+            with self.assertRaises(ftplib.error_temp):
+                ftp.storbinary(f"STOR {dill2_hash}.dill.part", io.BytesIO(dill2[:40]))
+        with client.connect(HOST, CODE) as ftp:
+            self.assertEqual(
+                ftp.sendcmd(f"SITE PUT {dill2_hash} {len(dill2)} dill"),
+                "200 40",
+            )
+            client.upload(ftp, HOST, io.BytesIO(dill2), dill2_hash, len(dill2),
+                          kind="dill", compress=False)
+            self.assertEqual((self.inbox / f"{dill2_hash}.dill").read_bytes(), dill2)
+
+    def test_pre_auth_wrong_user_bad_nonce_and_invalid_control_lines(self):
+        # Pre-auth commands rejected with 530.
+        for cmd in ("PWD", "NOOP", "LIST /", "SITE FREE"):
+            with self.subTest(cmd=cmd):
+                with socket.create_connection((HOST, client.PORT), timeout=3) as sock:
+                    self.assertTrue(sock.recv(256).startswith(b"220 "))
+                    sock.sendall(f"{cmd}\r\n".encode())
+                    self.assertTrue(sock.recv(256).startswith(b"530 "))
+
+        # Wrong USER root + valid PASS rejected with 530.
+        with socket.create_connection((HOST, client.PORT), timeout=3) as sock:
+            sock.recv(256)
+            sock.sendall(b"USER root\r\n")
+            self.assertTrue(sock.recv(256).startswith(b"331 "))
+            sock.sendall(f"PASS {CODE}\r\n".encode())
+            self.assertTrue(sock.recv(256).startswith(b"530 "))
+
+        # Invalid USER auto nonce rejected with 530.
+        with socket.create_connection((HOST, client.PORT), timeout=3) as sock:
+            sock.recv(256)
+            sock.sendall(b"USER auto not-a-nonce\r\n")
+            self.assertTrue(sock.recv(256).startswith(b"530 "))
+
+        # NUL byte and >= 2200-byte control lines rejected with 500 Invalid line.
+        for payload in (b"NOOP\x00evil\r\n", b"A" * 2201 + b"\r\n"):
+            with self.subTest(len=len(payload)):
+                with socket.create_connection((HOST, client.PORT), timeout=3) as sock:
+                    sock.recv(256)
+                    sock.sendall(payload)
+                    self.assertIn(b"500 Invalid line", sock.recv(256))
+
+    def test_unpaired_run_keeps_peer_literal_and_rejects_bad_hex_args(self):
+        (self.folder / ".approve").touch()
+        with client.connect(HOST, CODE) as ftp:
+            client.upload(ftp, HOST, io.BytesIO(self.app), self.hash, len(self.app))
+            for bad_hex in ("61", "zz00", "6162"):  # odd, non-hex, non-NUL-terminated
+                with self.subTest(bad_hex=bad_hex):
+                    with self.assertRaisesRegex(ftplib.error_perm, "501"):
+                        ftp.sendcmd(f"SITE RUN {self.hash} {bad_hex}")
+            peer_hex = (client.LINK_HOST_PEER_ARG.encode() + b"\x00").hex()
+            self.assertEqual(
+                ftp.sendcmd(f"SITE RUN {self.hash} {peer_hex}"),
+                "200 Launch scheduled",
+            )
+        self.assertEqual(self.server.wait(timeout=3), 0)
+        block = (self.folder / ".launch").read_bytes()
+        self.assertEqual(block[4:].split(b"\0")[1], client.LINK_HOST_PEER_ARG.encode())
+
+    def test_chunked_zlib_stream_and_delayed_trailing_bytes(self):
+        import time
+
+        # Minimal valid 3DSX: 32-byte header + 3*8 reloc counts + 4-byte code.
+        header = struct.pack("<4sHHIIIIII", b"3DSX", 32, 8, 0, 0, 4, 0, 0, 0)
+        mini = header + (b"\x00" * 24) + b"\x1e\xff\x2f\xe1"
+        mini_hash = hashlib.sha256(mini).hexdigest()
+        wire = zlib.compress(mini, level=6)
+
+        with client.connect(HOST, CODE) as ftp:
+            # 1-byte chunks across zlib header, payload, and Adler-32 trailer.
+            self.assertEqual(ftp.sendcmd(f"SITE PUTZ {mini_hash} {len(mini)}"), "200 0")
+            with client._open_passive(ftp, HOST) as data:
+                data.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                client._verify_reply(ftp.sendcmd(f"STOR {mini_hash}.part"), 150)
+                for byte in wire:
+                    data.sendall(bytes([byte]))
+            client._verify_reply(ftp.voidresp(), 226)
+            self.assertEqual(ftp.sendcmd("SITE COMMIT"), "200 ready")
+            self.assertEqual((self.inbox / f"{mini_hash}.3dsx").read_bytes(), mini)
+
+            # Trailing bytes sent in a separate recv() after Z_STREAM_END must fail with 426.
+            mini2 = header + (b"\x00" * 24) + b"\x00\x00\xa0\xe1"
+            mini2_hash = hashlib.sha256(mini2).hexdigest()
+            wire2 = zlib.compress(mini2, level=6)
+            self.assertEqual(ftp.sendcmd(f"SITE PUTZ {mini2_hash} {len(mini2)}"), "200 0")
+            with client._open_passive(ftp, HOST) as data:
+                data.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                client._verify_reply(ftp.sendcmd(f"STOR {mini2_hash}.part"), 150)
+                data.sendall(wire2)
+                time.sleep(0.05)
+                data.sendall(b"\x00")
+            with self.assertRaisesRegex(ftplib.error_temp, "426"):
+                ftp.voidresp()
+            self.assertFalse((self.inbox / f"{mini2_hash}.part").exists())
+            self.assertFalse((self.inbox / f"{mini2_hash}.3dsx").exists())
+
+    def test_list_flags_relative_protected_rename_ancestor_self_and_rmd_invalidates(self):
+        key_file = self.sd / "3ds/dartbrew-link/pair.key"
+        key_file.write_bytes(b"s" * 32)
+        tampered = self.app[:-1] + bytes([self.app[-1] ^ 1])
+        with client.connect(HOST, CODE) as ftp:
+            # LIST -la with omitted path uses cwd; LIST -- -dashname works.
+            ftp.mkd("/work")
+            ftp.cwd("/work")
+            ftp.storbinary("STOR -dashname", io.BytesIO(b"hi"))
+            lines = []
+            ftp.retrlines("LIST -la", lines.append)
+            self.assertTrue(any(line.endswith(" -dashname") for line in lines))
+            dash_lines = []
+            ftp.retrlines("LIST -- -dashname", dash_lines.append)
+            self.assertEqual(len(dash_lines), 1)
+            self.assertTrue(dash_lines[0].endswith(" -dashname"))
+
+            # Relative pair.key and protected-dir access while cwd is /3ds/dartbrew-link.
+            ftp.cwd("/3ds/dartbrew-link")
+            with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                ftp.retrbinary("RETR pair.key", lambda _: None)
+            with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                ftp.storbinary("STOR pair.key", io.BytesIO(b"x"))
+            with self.assertRaisesRegex(ftplib.error_perm, "550"):
+                ftp.rmd("files")
+
+            # Rename ancestor of cwd updates cwd; self-rename succeeds cleanly.
+            ftp.mkd("/anc")
+            ftp.mkd("/anc/sub")
+            ftp.cwd("/anc/sub")
+            ftp.storbinary("STOR item.txt", io.BytesIO(b"keep"))
+            ftp.rename("item.txt", "item.txt")
+            out = io.BytesIO()
+            ftp.retrbinary("RETR item.txt", out.write)
+            self.assertEqual(out.getvalue(), b"keep")
+            ftp.rename("/anc", "/anc_moved")
+            self.assertEqual(ftp.pwd(), "/anc_moved/sub")
+
+            # RMD invalidates verifiedDigest even when tampered replacement keeps exact mtime.
+            ftp.mkd("/scratch_dir")
+            client.upload(ftp, HOST, io.BytesIO(self.app), self.hash, len(self.app))
+            app_path = self.inbox / f"{self.hash}.3dsx"
+            orig_stat = app_path.stat()
+            ftp.rmd("/scratch_dir")
+            app_path.write_bytes(tampered)
+            os.utime(app_path, (orig_stat.st_atime, orig_stat.st_mtime))
+            with self.assertRaisesRegex(ftplib.error_perm, "Unverified"):
+                ftp.sendcmd(f"SITE RUN {self.hash}")

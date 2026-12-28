@@ -253,6 +253,195 @@ class HostTest(unittest.TestCase):
             bootstrap.checked_gn_bytes(archive, {**pin, 'binary_sha256': '0' * 64}, 'gn')
 
 
+class CtrCcWrapperTest(unittest.TestCase):
+    def setUp(self):
+        gcc = shutil.which('gcc')
+        if not gcc:
+            self.skipTest('host gcc unavailable')
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name)
+        wrapper_bin = self.base / 'ctr_cc_wrapper'
+        res = run(gcc, '-std=c11', '-D_POSIX_C_SOURCE=200809L', '-Wall', '-Wextra', '-Werror',
+                  ROOT / 'ctr_cc_wrapper.c', '-o', wrapper_bin)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        echo_src = self.base / 'echo_argv.c'
+        echo_src.write_text(
+            '#include <stdio.h>\n'
+            'int main(int argc, char** argv) {\n'
+            '  for (int i = 0; i < argc; ++i) printf("%s\\n", argv[i]);\n'
+            '  return 0;\n'
+            '}\n'
+        )
+        self.echo = self.base / 'echo_argv'
+        res = run(gcc, '-std=c11', '-Wall', '-Wextra', '-Werror', echo_src, '-o', self.echo)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.ctr_gcc = self.base / 'ctr-gcc'
+        self.ctr_ld = self.base / 'ctr-ld'
+        self.ctr_ar = self.base / 'ctr-gcc-ar'
+        os.link(wrapper_bin, self.ctr_gcc)
+        os.link(wrapper_bin, self.ctr_ld)
+        os.link(wrapper_bin, self.ctr_ar)
+        self.cfg = self.base / 'toolchain.cfg'
+        self.cfg.write_text(
+            f'gcc={self.echo}\n'
+            f'ld={self.echo}\n'
+            f'ar={self.echo}\n'
+            'flag=-marm\n'
+            'flag=-march=armv6k\n'
+        )
+
+    def _lines(self, tool, *args):
+        res = run(tool, *args)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return res.stdout.splitlines()
+
+    def test_gcc_injects_flags_and_drops_unsupported_args(self):
+        lines = self._lines(
+            self.ctr_gcc,
+            '-Wl,-rpath=/tmp/lib',
+            '--target=arm-linux-gnueabi',
+            '-Wl,-z,max-page-size=0x4000',
+            '-O2',
+            'main.c',
+        )
+        self.assertEqual(lines, [str(self.echo), '-marm', '-march=armv6k', '-O2', 'main.c'])
+
+    def test_version_flags_suppress_injection_and_preserve_args(self):
+        for flag in ('--version', '-dumpversion', '-dumpfullversion'):
+            with self.subTest(flag=flag):
+                lines = self._lines(self.ctr_gcc, flag, '--target=keep-me')
+                self.assertEqual(lines, [str(self.echo), flag, '--target=keep-me'])
+
+    def test_shared_defaults_and_custom_shared_flags(self):
+        lines = self._lines(self.ctr_gcc, '-shared', 'foo.c')
+        self.assertEqual(lines, [
+            str(self.echo),
+            '-marm',
+            '-march=armv6k',
+            '-nostdlib',
+            '-Wl,-Bsymbolic',
+            '-Wl,--hash-style=sysv',
+            '-Wl,-z,max-page-size=0x1000',
+            '-shared',
+            'foo.c',
+        ])
+        self.cfg.write_text(
+            f'gcc={self.echo}\n'
+            f'ld={self.echo}\n'
+            f'ar={self.echo}\n'
+            'flag=-marm\n'
+            'shared_flag=-nostartfiles\n'
+            'shared_flag=-Wl,--custom\n'
+        )
+        lines = self._lines(self.ctr_gcc, '--shared', 'bar.c')
+        self.assertEqual(lines, [
+            str(self.echo),
+            '-marm',
+            '-nostartfiles',
+            '-Wl,--custom',
+            '--shared',
+            'bar.c',
+        ])
+
+    def test_ld_and_ar_dispatch(self):
+        ld_lines = self._lines(self.ctr_ld, '-Wl,-rpath=/x', '-o', 'out', 'a.o')
+        self.assertEqual(ld_lines, [str(self.echo), '-o', 'out', 'a.o'])
+        ar_lines = self._lines(self.ctr_ar, 'rcs', '--target=kept', 'lib.a', 'a.o')
+        self.assertEqual(ar_lines, [str(self.echo), 'rcs', '--target=kept', 'lib.a', 'a.o'])
+
+    def test_missing_and_oversized_config_errors(self):
+        self.cfg.unlink()
+        res = run(self.ctr_gcc, '-c', 'x.c')
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('cannot open', res.stderr)
+
+        self.cfg.write_text(f'gcc={self.echo}\nflag=' + ('x' * 4100) + '\n')
+        res = run(self.ctr_gcc, '-c', 'x.c')
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('line too long', res.stderr)
+
+
+class SoftMathBridgeTest(unittest.TestCase):
+    BANNED_MNEMONICS = {
+        'sdiv', 'udiv', 'movw', 'movt', 'dmb', 'dsb', 'isb',
+        'ubfx', 'sbfx', 'bfi', 'bfc', 'rbit',
+    }
+    VFP_ARITH_PREFIXES = (
+        'vadd', 'vsub', 'vmul', 'vdiv', 'vmla', 'vmls',
+        'vnmla', 'vnmls', 'vnmul', 'vsqrt', 'vabs', 'vneg', 'vcmp', 'vcvt',
+    )
+    EXPECTED_DEFINED = {
+        'CtrLibmPow', 'CtrLibmAtan2', 'CtrLibmSin', 'CtrLibmCos',
+        'CtrLibmTan', 'CtrLibmAsin', 'CtrLibmAcos', 'CtrLibmAtan',
+        'CtrLibmExp', 'CtrLibmLog', 'CtrLibmFloor', 'CtrLibmCeil',
+        'CtrLibmTrunc', 'CtrLibmRound',
+    }
+    EXPECTED_UNDEFINED = {
+        'ctr_soft___ieee754_pow', 'ctr_soft___ieee754_atan2',
+        'ctr_soft_sin', 'ctr_soft_cos', 'ctr_soft_tan',
+        'ctr_soft___ieee754_asin', 'ctr_soft___ieee754_acos', 'ctr_soft_atan',
+        'ctr_soft___ieee754_exp', 'ctr_soft___ieee754_log',
+        'ctr_soft_floor', 'ctr_soft_ceil', 'ctr_soft_trunc', 'ctr_soft_round',
+    }
+
+    def _find_compiler(self):
+        candidates = [Path('/opt/devkitpro/devkitARM/bin/arm-none-eabi-g++')]
+        devkitarm = os.environ.get('DEVKITARM')
+        if devkitarm:
+            candidates.insert(0, Path(devkitarm) / 'bin/arm-none-eabi-g++')
+        for path in candidates:
+            if path.is_file() and os.access(path, os.X_OK):
+                return path
+        which = shutil.which('arm-none-eabi-g++')
+        return Path(which) if which else None
+
+    def test_symbols_and_armv6k_disassembly_audit(self):
+        compiler = self._find_compiler()
+        if compiler is None:
+            self.skipTest('arm-none-eabi-g++ unavailable')
+        bin_dir = compiler.parent
+        nm = bin_dir / 'arm-none-eabi-nm'
+        objdump = bin_dir / 'arm-none-eabi-objdump'
+        with tempfile.TemporaryDirectory() as temp:
+            obj = Path(temp) / 'soft_math_bridge.o'
+            res = run(
+                compiler, '-marm', '-march=armv6k', '-mtune=mpcore',
+                '-mfpu=vfp', '-mfloat-abi=hard', '-O2',
+                '-fno-exceptions', '-fno-rtti',
+                '-Wall', '-Wextra', '-Werror', '-c',
+                ROOT / 'soft_math_bridge.cc', '-o', obj,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+            nm_res = run(nm, obj)
+            self.assertEqual(nm_res.returncode, 0, nm_res.stderr)
+            defined = set()
+            undefined = set()
+            for line in nm_res.stdout.splitlines():
+                parts = line.split()
+                if len(parts) == 3 and parts[1] == 'T':
+                    defined.add(parts[2])
+                elif len(parts) == 2 and parts[0] == 'U':
+                    undefined.add(parts[1])
+            self.assertEqual(defined, self.EXPECTED_DEFINED)
+            self.assertEqual(undefined, self.EXPECTED_UNDEFINED)
+
+            dis_res = run(objdump, '-d', obj)
+            self.assertEqual(dis_res.returncode, 0, dis_res.stderr)
+            for line in dis_res.stdout.splitlines():
+                cols = line.split('\t')
+                if len(cols) < 3:
+                    continue
+                mnemonic = cols[2].strip().split()[0].lower()
+                base_mnemonic = mnemonic.split('.')[0]
+                self.assertNotIn(base_mnemonic, self.BANNED_MNEMONICS, line)
+                self.assertFalse(
+                    any(base_mnemonic.startswith(p) for p in self.VFP_ARITH_PREFIXES),
+                    line,
+                )
+
+
 @unittest.skipUnless(os.environ.get('CTR_SDK_INTEGRATION') == '1',
                      'set CTR_SDK_INTEGRATION=1 after materializing the pinned SDK')
 class SdkPatchReproductionTest(unittest.TestCase):

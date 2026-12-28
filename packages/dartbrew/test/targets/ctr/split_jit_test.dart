@@ -5,6 +5,7 @@ import 'package:crypto/crypto.dart';
 import 'package:dartbrew/src/device/run_identity.dart';
 import 'package:dartbrew/src/device/transport.dart';
 import 'package:dartbrew/src/errors.dart';
+import 'package:dartbrew/src/process/process.dart';
 import 'package:dartbrew/src/sdk/devkitpro.dart';
 import 'package:dartbrew/src/sdk/sdk.dart';
 import 'package:dartbrew/src/targets/ctr/build_options.dart';
@@ -123,8 +124,9 @@ void main() {
   test(
     'SplitJitRunnerCache reuses matching entry and invalidates on key changes',
     () async {
-      final sdkObj = await NativeSdk.load(ctrBuildSdk().root.path);
-      final sdkEnv = ctrBuildSdk().environment;
+      final fake = ctrBuildSdk();
+      final sdkObj = await NativeSdk.load(fake.root.path);
+      final sdkEnv = fake.environment;
       final devkit = await DevkitPro.discover(
         environment: sdkEnv,
         start: startBuildStub,
@@ -150,11 +152,30 @@ void main() {
         enableAsserts: false,
         vmOptions: const [],
       );
-      final second = await runnerCache.getOrBuild(
+      var hitSpawns = 0;
+      final hitCache = SplitJitRunnerCache(
+        sdk: sdkObj,
+        devkitPro: devkit,
+        cacheDirectory: cacheDir,
+        environment: sdkEnv,
+        start:
+            (
+              exe,
+              args, {
+              workingDirectory,
+              environment,
+              mode = ProcessStartMode.normal,
+            }) {
+              hitSpawns++;
+              fail('Unexpected tool spawn on cache hit: $exe $args');
+            },
+      );
+      final second = await hitCache.getOrBuild(
         native: native,
         enableAsserts: false,
         vmOptions: const [],
       );
+      expect(hitSpawns, 0);
       expect(second.runner.path, first.runner.path);
       expect(second.sha256, first.sha256);
 
@@ -412,6 +433,365 @@ void main() {
           ),
         ),
       );
+    },
+  );
+
+  test(
+    'SplitJitRunnerCache rethrows exit 130 cancellation without devkitPro advice',
+    () async {
+      final fake = ctrBuildSdk();
+      final sdkObj = await NativeSdk.load(fake.root.path);
+      final sdkEnv = fake.environment;
+      final devkit = await DevkitPro.discover(
+        environment: sdkEnv,
+        start: startBuildStub,
+      );
+      final cacheDir = testFolder('split-jit-cancel-');
+      final native = await NativeBuild(
+        sdk: sdkObj,
+        devkitPro: devkit,
+        cacheDirectory: cacheDir,
+        environment: sdkEnv,
+        start: startBuildStub,
+      ).build(mode: 'jit', sdkManifestSha256: sdkObj.manifestSha256);
+
+      late final BuildProcesses processes;
+      processes = BuildProcesses((
+        exe,
+        args, {
+        workingDirectory,
+        environment,
+        mode = ProcessStartMode.normal,
+      }) async {
+        final base = p.basenameWithoutExtension(exe);
+        if (base == 'as' || base == 'arm-none-eabi-as') {
+          throw const DartbrewException(130, 'Build interrupted.');
+        }
+        return startBuildStub(
+          exe,
+          args,
+          workingDirectory: workingDirectory,
+          environment: environment,
+          mode: mode,
+        );
+      });
+
+      final runnerCache = SplitJitRunnerCache(
+        sdk: sdkObj,
+        devkitPro: devkit,
+        cacheDirectory: cacheDir,
+        environment: sdkEnv,
+        start: startBuildStub,
+      );
+      await expectLater(
+        runnerCache.getOrBuild(
+          native: native,
+          enableAsserts: false,
+          vmOptions: const [],
+          processes: processes,
+        ),
+        throwsA(
+          isA<DartbrewException>()
+              .having((e) => e.exitCode, 'exitCode', 130)
+              .having(
+                (e) => e.message,
+                'message',
+                isNot(contains('Qualified')),
+              ),
+        ),
+      );
+    },
+  );
+
+  test(
+    'SplitJitRunnerCache wraps missing-tool ProcessException with devkitPro advice',
+    () async {
+      final fake = ctrBuildSdk();
+      final sdkObj = await NativeSdk.load(fake.root.path);
+      final sdkEnv = fake.environment;
+      final devkit = await DevkitPro.discover(
+        environment: sdkEnv,
+        start: startBuildStub,
+      );
+      final cacheDir = testFolder('split-jit-missing-tool-');
+      final native = await NativeBuild(
+        sdk: sdkObj,
+        devkitPro: devkit,
+        cacheDirectory: cacheDir,
+        environment: sdkEnv,
+        start: startBuildStub,
+      ).build(mode: 'jit', sdkManifestSha256: sdkObj.manifestSha256);
+
+      final runnerCache = SplitJitRunnerCache(
+        sdk: sdkObj,
+        devkitPro: devkit,
+        cacheDirectory: cacheDir,
+        environment: sdkEnv,
+        start:
+            (
+              exe,
+              args, {
+              workingDirectory,
+              environment,
+              mode = ProcessStartMode.normal,
+            }) async {
+              final base = p.basenameWithoutExtension(exe);
+              if (base == 'as' || base == 'arm-none-eabi-as') {
+                throw ProcessException(exe, args, 'No such file', 2);
+              }
+              return startBuildStub(
+                exe,
+                args,
+                workingDirectory: workingDirectory,
+                environment: environment,
+                mode: mode,
+              );
+            },
+      );
+      await expectLater(
+        runnerCache.getOrBuild(
+          native: native,
+          enableAsserts: false,
+          vmOptions: const [],
+        ),
+        throwsA(
+          isA<DartbrewException>()
+              .having((e) => e.exitCode, 'exitCode', 2)
+              .having(
+                (e) => e.message,
+                'message',
+                allOf(contains('No such file'), contains('Qualified')),
+              ),
+        ),
+      );
+    },
+  );
+
+  test('SplitJitRunnerCache rejects tampered platform.dill', () async {
+    final fake = ctrBuildSdk();
+    final sdkObj = await NativeSdk.load(fake.root.path);
+    final sdkEnv = fake.environment;
+    final devkit = await DevkitPro.discover(
+      environment: sdkEnv,
+      start: startBuildStub,
+    );
+    final cacheDir = testFolder('split-jit-tampered-platform-');
+    final native = await NativeBuild(
+      sdk: sdkObj,
+      devkitPro: devkit,
+      cacheDirectory: cacheDir,
+      environment: sdkEnv,
+      start: startBuildStub,
+    ).build(mode: 'jit', sdkManifestSha256: sdkObj.manifestSha256);
+
+    final platformFile = File(
+      p.joinAll([
+        fake.root.path,
+        ...sdkObj.manifest.runtime.platform.split('/'),
+      ]),
+    );
+    platformFile.writeAsStringSync('tampered platform bytes');
+
+    final runnerCache = SplitJitRunnerCache(
+      sdk: sdkObj,
+      devkitPro: devkit,
+      cacheDirectory: cacheDir,
+      environment: sdkEnv,
+      start: startBuildStub,
+    );
+    await expectLater(
+      runnerCache.getOrBuild(
+        native: native,
+        enableAsserts: false,
+        vmOptions: const [],
+      ),
+      throwsA(
+        isA<FormatException>().having(
+          (e) => e.message,
+          'message',
+          contains('SDK asset hash mismatch'),
+        ),
+      ),
+    );
+  });
+
+  test(
+    'buildCtrApplication falls back to embedded .3dsx when kernel exceeds 16 MiB',
+    () async {
+      final sdk = ctrBuildSdk();
+      final owner = testFolder('split-jit-oversized-');
+      final project = Directory(p.join(owner.path, 'project'))..createSync();
+      File(
+        p.join(project.path, 'pubspec.yaml'),
+      ).writeAsStringSync('name: huge_app\n');
+      final entry = File(p.join(project.path, 'main.dart'))
+        ..writeAsStringSync('void main() {}');
+      final work = Directory(p.join(owner.path, 'work'))..createSync();
+      final loadedSdk = await NativeSdk.load(sdk.root.path);
+
+      final build = await buildCtrApplication(
+        CtrBuildRequest(
+          sdk: loadedSdk,
+          project: project.path,
+          entry: entry.path,
+          mode: BuildMode.jit,
+          fixture: 'huge_app',
+          work: work,
+          application: File(p.join(owner.path, 'huge_app.3dsx')),
+          allowSplitJit: true,
+          environment: sdk.environment,
+          start:
+              (
+                exe,
+                args, {
+                workingDirectory,
+                environment,
+                mode = ProcessStartMode.normal,
+              }) async {
+                final proc = await _startSplitStub(
+                  exe,
+                  args,
+                  workingDirectory: workingDirectory,
+                  environment: environment,
+                  mode: mode,
+                );
+                final tool = p.basenameWithoutExtension(exe);
+                if (tool == 'kernel' && args.contains('--no-link-platform')) {
+                  final outPath = args
+                      .firstWhere((a) => a.startsWith('--output='))
+                      .substring('--output='.length);
+                  return _AfterExit(
+                    proc,
+                    proc.exitCode.then((code) {
+                      final raf = File(outPath).openSync(mode: FileMode.write);
+                      try {
+                        raf.truncateSync(16 * 1024 * 1024 + 1);
+                      } finally {
+                        raf.closeSync();
+                      }
+                      return code;
+                    }),
+                  );
+                }
+                return proc;
+              },
+        ),
+      );
+      expect(build.launchArtifact, isA<EmbeddedAppArtifact>());
+      expect(build.elfSha256, isNotNull);
+      expect(build.application.path, endsWith('.3dsx'));
+      expect(sdk.calls('kernel').length, 2);
+      expect(sdk.calls('kernel')[0], contains('--no-link-platform'));
+      expect(sdk.calls('kernel')[1], isNot(contains('--no-link-platform')));
+    },
+  );
+
+  test(
+    'buildCtrApplication keeps embedded .3dsx when nativeConfig or hookResult is non-empty',
+    () async {
+      final sdk = ctrBuildSdk(includeCcWrapper: true);
+      final loadedSdk = await NativeSdk.load(sdk.root.path);
+
+      // 1. Non-empty nativeConfig.
+      final nativeOwner = testFolder('split-jit-nativecfg-');
+      final nativeProject = Directory(p.join(nativeOwner.path, 'project'))
+        ..createSync();
+      File(p.join(nativeProject.path, 'native', 'a.c'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('int a(void) { return 1; }\n');
+      File(p.join(nativeProject.path, 'pubspec.yaml')).writeAsStringSync(
+        'name: native_cfg_app\ndartbrew:\n  native:\n    sources:\n      - native/a.c\n',
+      );
+      final nativeEntry = File(p.join(nativeProject.path, 'main.dart'))
+        ..writeAsStringSync('void main() {}');
+      final nativeWork = Directory(p.join(nativeOwner.path, 'work'))
+        ..createSync();
+      final nativeBuild = await buildCtrApplication(
+        CtrBuildRequest(
+          sdk: loadedSdk,
+          project: nativeProject.path,
+          entry: nativeEntry.path,
+          mode: BuildMode.jit,
+          fixture: 'native_cfg_app',
+          work: nativeWork,
+          application: File(p.join(nativeOwner.path, 'native_cfg_app.3dsx')),
+          allowSplitJit: true,
+          environment: sdk.environment,
+          start: startDepfileBuildStub,
+        ),
+      );
+      expect(nativeBuild.launchArtifact, isA<EmbeddedAppArtifact>());
+      expect(sdk.calls('kernel').length, 1);
+      expect(sdk.calls('kernel').single, isNot(contains('--no-link-platform')));
+
+      // 2. Non-empty hookResult.
+      final hookOwner = testFolder('split-jit-hook-');
+      final hookProject = Directory(p.join(hookOwner.path, 'project'))
+        ..createSync();
+      final pkgDir = Directory(p.join(hookOwner.path, 'hook_pkg'))
+        ..createSync();
+      File(p.join(pkgDir.path, 'hook', 'build.dart'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('// stub hook\n');
+      File(
+        p.join(hookProject.path, 'pubspec.yaml'),
+      ).writeAsStringSync('name: hook_app\n');
+      writeFreshPackageManifests(
+        hookProject.path,
+        packageName: 'hook_app',
+        extraPackages: {'hook_pkg': pkgDir.path},
+      );
+      final hookEntry = File(p.join(hookProject.path, 'main.dart'))
+        ..writeAsStringSync('void main() {}');
+      final hookWork = Directory(p.join(hookOwner.path, 'work'))..createSync();
+      final hookBuild = await buildCtrApplication(
+        CtrBuildRequest(
+          sdk: loadedSdk,
+          project: hookProject.path,
+          entry: hookEntry.path,
+          mode: BuildMode.jit,
+          fixture: 'hook_app',
+          work: hookWork,
+          application: File(p.join(hookOwner.path, 'hook_app.3dsx')),
+          allowSplitJit: true,
+          environment: sdk.environment,
+          start:
+              (
+                exe,
+                args, {
+                workingDirectory,
+                environment,
+                mode = ProcessStartMode.normal,
+              }) => startDepfileBuildStub(
+                exe,
+                args,
+                workingDirectory: workingDirectory,
+                environment: environment,
+                mode: mode,
+                onHook: (outFile, pkgRoot) {
+                  final lib = File(p.join(p.dirname(outFile), 'libhook.a'))
+                    ..writeAsStringSync('fake archive');
+                  File(outFile).writeAsStringSync(
+                    jsonEncode({
+                      'assets': [
+                        {
+                          'type': 'code_assets/code',
+                          'encoding': {
+                            'id': 'package:hook_pkg/hook_pkg.dart',
+                            'file': lib.path,
+                            'link_mode': {'type': 'static'},
+                          },
+                        },
+                      ],
+                    }),
+                  );
+                },
+              ),
+        ),
+      );
+      expect(hookBuild.launchArtifact, isA<EmbeddedAppArtifact>());
+      expect(sdk.calls('kernel').length, 2);
+      expect(sdk.calls('kernel')[1], isNot(contains('--no-link-platform')));
     },
   );
 

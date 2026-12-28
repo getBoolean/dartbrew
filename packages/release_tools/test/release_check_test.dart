@@ -10,6 +10,8 @@ import 'package:release_tools/src/conformance/bounded_file.dart';
 import 'package:release_tools/src/conformance/library_probes.dart';
 import 'package:release_tools/src/conformance/models.dart';
 import 'package:release_tools/src/conformance/public_api_inventory.dart';
+import 'package:release_tools/src/conformance/qualification.dart';
+import 'package:release_tools/src/conformance/status_file.dart';
 import 'package:release_tools/src/conformance/upstream_inventory.dart';
 import 'package:release_tools/src/fixture_receipt.dart';
 import 'package:release_tools/src/release_check.dart';
@@ -983,166 +985,551 @@ void main() {
     test(
       'refuses cross-host runtime, plan, snapshot, devkitPro, and ZIP defects',
       () async {
+        const winRuntime = 'Different runtime in the windows-x64 SDK';
+        const unsafePath = 'Unsafe ZIP entry path in';
+        const dupPath = 'Duplicate or colliding ZIP entry path in';
+        const invalidType = 'Invalid ZIP entry type in';
+        const unicodeField = 'Unsupported Unicode Path extra field in';
         for (final scenario in [
-          ('platform', strict.buildValidStrict(winPlatform: 'f' * 64)),
-          ('compilePlan', strict.buildValidStrict(winPlan: 'f' * 64)),
-          ('snapshot', strict.buildValidStrict(winSnap: 'f' * 64)),
-          ('devkitPro', strict.buildValidStrict(winDevkit: 'r67-1')),
-          ('duplicate', strict.buildValidStrict(duplicateManifest: true)),
-          ('symlink', strict.buildValidStrict(symlinkManifest: true)),
-          ('nonCanonical', strict.buildValidStrict(nonCanonicalManifest: true)),
+          (
+            'platform',
+            () => strict.buildValidStrict(winPlatform: 'f' * 64),
+            winRuntime,
+          ),
+          (
+            'compilePlan',
+            () => strict.buildValidStrict(winPlan: 'f' * 64),
+            winRuntime,
+          ),
+          (
+            'snapshot',
+            () => strict.buildValidStrict(winSnap: 'f' * 64),
+            winRuntime,
+          ),
+          (
+            'devkitPro',
+            () => strict.buildValidStrict(winDevkit: 'r67-1'),
+            winRuntime,
+          ),
+          (
+            'aotCompat',
+            () => strict.buildValidStrict(winAotCompat: 'other-aot'),
+            winRuntime,
+          ),
+          (
+            'jitCompat',
+            () => strict.buildValidStrict(winJitCompat: 'other-jit'),
+            winRuntime,
+          ),
+          (
+            'duplicate',
+            () => strict.buildValidStrict(duplicateManifest: true),
+            dupPath,
+          ),
+          (
+            'symlink',
+            () => strict.buildValidStrict(symlinkManifest: true),
+            invalidType,
+          ),
+          (
+            'nonCanonical',
+            () => strict.buildValidStrict(nonCanonicalManifest: true),
+            unsafePath,
+          ),
           (
             'caseCollision',
-            strict.buildValidStrict(caseCollisionManifest: true),
+            () => strict.buildValidStrict(caseCollisionManifest: true),
+            dupPath,
           ),
           (
             'unicodeExtra',
-            strict.buildValidStrict(unicodePathExtraField: true),
+            () => strict.buildValidStrict(unicodePathExtraField: true),
+            unicodeField,
           ),
           (
             'manifestDirSymlink',
-            strict.buildValidStrict(manifestDirSymlink: true),
+            () => strict.buildValidStrict(manifestDirSymlink: true),
+            invalidType,
           ),
           (
             'manifestReparsePoint',
-            strict.buildValidStrict(manifestReparsePoint: true),
+            () => strict.buildValidStrict(manifestReparsePoint: true),
+            invalidType,
           ),
           (
             'aliasDirIndexAlloc',
-            strict.buildValidStrict(
+            () => strict.buildValidStrict(
               aliasedManifestEntry:
                   'dartbrew-$strictVersion-linux-x64::\$INDEX_ALLOCATION/sdk.json',
             ),
+            unsafePath,
           ),
           (
             'aliasDirI30',
-            strict.buildValidStrict(
+            () => strict.buildValidStrict(
               aliasedManifestEntry:
                   'dartbrew-$strictVersion-linux-x64:\$I30:\$INDEX_ALLOCATION/sdk.json',
             ),
+            unsafePath,
           ),
           (
             'aliasDriveAfterSlash',
-            strict.buildValidStrict(
+            () => strict.buildValidStrict(
               aliasedManifestEntry:
                   '/C:/dartbrew-$strictVersion-linux-x64/sdk.json',
             ),
+            unsafePath,
           ),
           (
             'aliasLongPrefix',
-            strict.buildValidStrict(
+            () => strict.buildValidStrict(
               aliasedManifestEntry:
                   '${'a:/' * 15000}dartbrew-$strictVersion-linux-x64/sdk.json',
             ),
+            unsafePath,
           ),
           (
             'aliasExtendedDrive',
-            strict.buildValidStrict(
+            () => strict.buildValidStrict(
               aliasedManifestEntry:
                   r'\\?\C:\dartbrew-'
                   '$strictVersion-linux-x64\\sdk.json',
             ),
+            unsafePath,
           ),
           (
             'aliasLeadingDotDot',
-            strict.buildValidStrict(
+            () => strict.buildValidStrict(
               aliasedManifestEntry:
                   '../dartbrew-$strictVersion-linux-x64/sdk.json',
             ),
+            unsafePath,
           ),
           (
             'aliasLeadingNestedDotDot',
-            strict.buildValidStrict(
+            () => strict.buildValidStrict(
               aliasedManifestEntry:
                   'a/../../dartbrew-$strictVersion-linux-x64/sdk.json',
             ),
+            unsafePath,
           ),
           (
             'aliasAdsDot',
-            strict.buildValidStrict(
+            () => strict.buildValidStrict(
               aliasedManifestEntry:
                   'dartbrew-$strictVersion-linux-x64/sdk.json::\$DATA/.',
             ),
+            unsafePath,
           ),
           (
             'aliasDotDot',
-            strict.buildValidStrict(
+            () => strict.buildValidStrict(
               aliasedManifestEntry:
                   'dartbrew-$strictVersion-linux-x64/foo/../sdk.json',
             ),
+            unsafePath,
           ),
           (
             'aliasDotDotRoot',
-            strict.buildValidStrict(
+            () => strict.buildValidStrict(
               aliasedManifestEntry:
                   'other/../dartbrew-$strictVersion-linux-x64/sdk.json',
             ),
+            unsafePath,
           ),
           (
             'aliasDoubleDotDot',
-            strict.buildValidStrict(
+            () => strict.buildValidStrict(
               aliasedManifestEntry:
                   'dartbrew-$strictVersion-linux-x64/a/b/../../sdk.json',
             ),
+            unsafePath,
           ),
           (
             'aliasDotDotSpace',
-            strict.buildValidStrict(
+            () => strict.buildValidStrict(
               aliasedManifestEntry:
                   'dartbrew-$strictVersion-linux-x64/foo/.. /sdk.json',
             ),
+            unsafePath,
           ),
           (
             'aliasDirDot',
-            strict.buildValidStrict(
+            () => strict.buildValidStrict(
               aliasedManifestEntry:
                   'dartbrew-$strictVersion-linux-x64./sdk.json',
             ),
+            unsafePath,
           ),
           (
             'aliasTrailingSpace',
-            strict.buildValidStrict(
+            () => strict.buildValidStrict(
               aliasedManifestEntry:
                   'dartbrew-$strictVersion-linux-x64/sdk.json/ ',
             ),
+            unsafePath,
           ),
           (
             'aliasNulByte',
-            strict.buildValidStrict(
+            () => strict.buildValidStrict(
               aliasedManifestEntry:
                   'dartbrew-$strictVersion-linux-x64/sdk.json\x00x',
             ),
+            unsafePath,
           ),
           (
             'aliasAds',
-            strict.buildValidStrict(
+            () => strict.buildValidStrict(
               aliasedManifestEntry:
                   'dartbrew-$strictVersion-linux-x64/sdk.json::\$DATA',
             ),
+            unsafePath,
           ),
-          ('nativeFile', strict.buildValidStrict(customNativeFile: true)),
-          ('channelFile', strict.buildValidStrict(customChannelFile: true)),
-          ('emptyNativeSrc', strict.buildValidStrict(omitNativeSrcFiles: true)),
+          (
+            'nativeFile',
+            () => strict.buildValidStrict(customNativeFile: true),
+            winRuntime,
+          ),
+          (
+            'channelFile',
+            () => strict.buildValidStrict(customChannelFile: true),
+            winRuntime,
+          ),
+          (
+            'emptyNativeSrc',
+            () => strict.buildValidStrict(omitNativeSrcFiles: true),
+            'Missing native_src files in linux-x64 SDK',
+          ),
           (
             'nativeSrc',
-            strict.buildValidStrict(nativeSrcOverride: 'other_src'),
+            () => strict.buildValidStrict(nativeSrcOverride: 'other_src'),
+            winRuntime,
           ),
           (
             'linkTemplate',
-            strict.buildValidStrict(linkTemplateOverride: ['other']),
+            () => strict.buildValidStrict(linkTemplateOverride: ['other']),
+            winRuntime,
           ),
         ]) {
+          final built = scenario.$2();
           await expectLater(
             checkRelease(
-              results: fixture.results(scenario.$2.doc),
-              archives: scenario.$2.zips,
+              results: fixture.results(built.doc),
+              archives: built.zips,
               version: strictVersion,
               repository: repo,
             ),
-            throwsA(isA<ReleaseRefused>()),
+            throwsA(
+              isA<ReleaseRefused>().having(
+                (e) => e.problems.join('\n'),
+                'problems',
+                contains(scenario.$3),
+              ),
+            ),
             reason: scenario.$1,
           );
         }
+      },
+    );
+
+    test(
+      'refuses zip-bomb, encrypted, unsupported-method, tampered local header, and manifest identity mismatches',
+      () async {
+        final cases =
+            <
+              (
+                String,
+                ({Map<String, Object?> doc, List<File> zips}) Function(),
+                String,
+              )
+            >[
+              (
+                'zipBomb',
+                () => strict.buildValidStrict(zipBombManifest: true),
+                'larger than the $defaultMaxTextFileBytes bytes allowed',
+              ),
+              (
+                'cdEncrypted',
+                () => strict.buildValidStrict(cdFlagsOverride: 0x0001),
+                'Invalid SDK manifest entry in',
+              ),
+              (
+                'cdStrongEncrypted',
+                () => strict.buildValidStrict(cdFlagsOverride: 0x0040),
+                'Invalid SDK manifest entry in',
+              ),
+              (
+                'cdMaskedHeader',
+                () => strict.buildValidStrict(cdFlagsOverride: 0x2000),
+                'Invalid SDK manifest entry in',
+              ),
+              (
+                'cdUnsupportedMethod',
+                () => strict.buildValidStrict(cdMethodOverride: 12),
+                'Invalid SDK manifest entry in',
+              ),
+              (
+                'localUnicodeExtra',
+                () => strict.buildValidStrict(localUnicodePathExtraField: true),
+                'Invalid SDK manifest in',
+              ),
+              (
+                'localMethodMismatch',
+                () => strict.buildValidStrict(localMethodOverride: 0),
+                'Invalid SDK manifest in',
+              ),
+              (
+                'localFlagsMismatch',
+                () => strict.buildValidStrict(localFlagsOverride: 0x0001),
+                'Invalid SDK manifest in',
+              ),
+              (
+                'localHeaderOffsetOutOfBounds',
+                () =>
+                    strict.buildValidStrict(localHeaderOffsetOverride: 999999),
+                'Invalid local ZIP header in',
+              ),
+              (
+                'manifestDigestMismatch',
+                () => strict.buildValidStrict(manifestDigestMismatch: true),
+                'Unqualified SDK manifest in',
+              ),
+              (
+                'manifestHostMismatch',
+                () => strict.buildValidStrict(winManifestHost: 'linux-x64'),
+                'Unqualified SDK manifest in',
+              ),
+              (
+                'manifestVersionMismatch',
+                () =>
+                    strict.buildValidStrict(winManifestVersion: '0.0.0-wrong'),
+                'Unqualified SDK manifest in',
+              ),
+            ];
+        for (final (label, build, expectedProblem) in cases) {
+          final built = build();
+          await expectLater(
+            checkRelease(
+              results: fixture.results(built.doc),
+              archives: built.zips,
+              version: strictVersion,
+              repository: repo,
+            ),
+            throwsA(
+              isA<ReleaseRefused>().having(
+                (e) => e.problems.join('\n'),
+                'problems',
+                contains(expectedProblem),
+              ),
+            ),
+            reason: label,
+          );
+        }
+      },
+    );
+
+    test(
+      'refuses hooks_sqlite marked pass on azahar_aot and rejects tampered conformance corpus',
+      () async {
+        final valid = strict.buildValidStrict();
+        final badFeatures = [
+          for (final row
+              in (valid.doc['features']! as List<Map<String, Object?>>))
+            if (row['name'] == 'hooks_sqlite')
+              feature('hooks_sqlite', {'azahar_aot': 'pass'})
+            else
+              row,
+        ];
+        final badDoc = {...valid.doc, 'features': badFeatures};
+        final inventory = await FeatureInventory.load(
+          strictVersion,
+          repository: repo,
+        );
+        final pins = Pins.parse(
+          await readBoundedTextFile(await pinTable(repository: repo)),
+        );
+        final problems = await compatibilityProblems(
+          results: badDoc,
+          features: inventory.features,
+          repository: repo,
+          archives: const [],
+          pins: pins,
+          apiText: strict.apiText,
+          statusText: strict.statusText,
+        );
+        expect(
+          problems,
+          contains('Azahar cannot qualify the Luma3DS runtime loader'),
+        );
+
+        final conformance = Directory(
+          p.join(fixture.root.path, 'conformance-bad'),
+        )..createSync();
+        File(
+          p.join(conformance.path, 'corpus-aot.json.gz'),
+        ).writeAsBytesSync(gzip.encode(utf8.encode('{"tampered":true}')));
+        await expectLater(
+          checkRelease(
+            results: fixture.results(valid.doc),
+            archives: valid.zips,
+            version: strictVersion,
+            repository: repo,
+            conformanceDirectory: conformance,
+          ),
+          refusedWith([contains('Unexpected aot upstream inventory digest')]),
+        );
+      },
+    );
+
+    test(
+      'detects IL/negative summary mismatches and cross-report seenRunIds replay',
+      () {
+        final ilReport = <String, Object?>{
+          'schema': 1,
+          'mode': 'aot',
+          'inventorySha256': pinnedSuiteDigests[ConformanceMode.aot],
+          'kernelSha256': _StrictReleaseFixture.kernelDigest,
+          'snapshotSha256': _StrictReleaseFixture.snapshotDigest,
+          'platformSha256': _StrictReleaseFixture.platformDigest,
+          'results': [
+            {
+              'id': 'vm/dart/il_a',
+              'outcome': 'pass',
+              'matches': 1,
+              'graphSha256': 'a' * 64,
+            },
+          ],
+        };
+        final ilSummary = summarizeIlReport(
+          ilReport,
+          reportSha256: _StrictReleaseFixture.reportDigest,
+        );
+        expect(ilSummary['passed'], 1);
+        expect(ilSummary['total'], 1);
+
+        final negReport = <String, Object?>{
+          'schema': 1,
+          'mode': 'jit',
+          'inventorySha256': pinnedSuiteDigests[ConformanceMode.jit],
+          'kernelSha256': _StrictReleaseFixture.kernelDigest,
+          'platformSha256': _StrictReleaseFixture.platformDigest,
+          'results': [
+            {
+              'id': 'language/neg_a',
+              'outcome': 'compile-error',
+              'exitCode': 254,
+            },
+            {'id': 'language/neg_b', 'outcome': 'mismatch', 'exitCode': 255},
+          ],
+        };
+        final negSummary = summarizeNegativeReport(
+          negReport,
+          reportSha256: _StrictReleaseFixture.reportDigest,
+        );
+        expect(negSummary['matched'], 1);
+        expect(negSummary['mismatches'], 1);
+        expect(negSummary['total'], 2);
+        expect(
+          negativeReportProblems(
+            cases: [
+              UpstreamCase({
+                'id': 'language/neg_a',
+                'suite': 'language',
+                'path': 'tests/language/neg_a.dart',
+                'kind': 'compileError',
+              }),
+              UpstreamCase({
+                'id': 'language/neg_b',
+                'suite': 'language',
+                'path': 'tests/language/neg_b.dart',
+                'kind': 'compileError',
+              }),
+            ],
+            mode: ConformanceMode.jit,
+            report: negReport,
+            kernelSha256: _StrictReleaseFixture.kernelDigest,
+            platformSha256: _StrictReleaseFixture.platformDigest,
+            allowMismatches: false,
+          ),
+          contains(contains('language/neg_b')),
+        );
+
+        final sharedRunIds = <String>{};
+        final valid = strict.buildValidStrict();
+        final compat = valid.doc['compatibility']! as Map<String, Object?>;
+        final linuxManifestSha =
+            (valid.doc['hosts']! as List<Map<String, Object?>>).singleWhere(
+                  (h) => h['host'] == 'linux-x64',
+                )['sdk_manifest_sha256']!
+                as String;
+        expect(
+          deviceEvidenceProblems(
+            compat,
+            {linuxManifestSha},
+            goldens: strict.goldens,
+            seenRunIds: sharedRunIds,
+          ),
+          isEmpty,
+        );
+        final replayedRunId = sharedRunIds.first;
+        final cases = [
+          for (final suite in requiredSuites)
+            UpstreamCase({
+              'id': '$suite/example_test',
+              'suite': suite,
+              'kind': 'pass',
+              'path': 'tests/$suite/example_test.dart',
+              'expected': ['Pass'],
+            }),
+        ];
+        final runtimeReport = <String, Object?>{
+          'schema': 1,
+          'mode': 'aot',
+          'environment': 'hardware',
+          'inventorySha256': pinnedSuiteDigests[ConformanceMode.aot],
+          'suites': requiredSuites.toList(),
+          'shard': {'index': 1, 'count': 1},
+          'summary': {
+            'discovered': cases.length,
+            'runnable': cases.length,
+            'executed': cases.length,
+            'passed': cases.length,
+            'expected_failures': 0,
+            'unexpected_failures': 0,
+            'skipped': 0,
+            'stale_rules': 0,
+          },
+          'stale_rules': <Object?>[],
+          'outcomes': [
+            for (final test in cases)
+              {
+                'id': test.id,
+                'suite': test.suite,
+                'actual': 'pass',
+                'disposition': 'runnable',
+                'expected': ['Pass'],
+                'matched': true,
+                'batch': {
+                  'run_id': replayedRunId,
+                  'artifact_sha256': 'b' * 64,
+                  'sdk_manifest_sha256': linuxManifestSha,
+                  'count': cases.length,
+                },
+              },
+          ],
+        };
+        expect(
+          runtimeProblems(
+            cases: cases,
+            status: StatusFile.parse(''),
+            mode: ConformanceMode.aot,
+            environment: ConformanceEnvironment.hardware,
+            report: runtimeReport,
+            sdkManifestDigests: {linuxManifestSha},
+            seenRunIds: sharedRunIds,
+          ),
+          contains(contains('Reused run_id $replayedRunId')),
+        );
       },
     );
 
@@ -1238,15 +1625,21 @@ void main() {
       },
     );
 
-    test('refuses symlinked or missing conformanceDir reports', () async {
+    test('refuses symlinked conformanceDir reports', () async {
       final valid = strict.buildValidStrict();
       final conformance = Directory(p.join(fixture.root.path, 'conformance'))
         ..createSync();
       final outside = File(p.join(fixture.root.path, 'outside.gz'))
         ..writeAsBytesSync(gzip.encode(utf8.encode('{}')));
-      Link(
-        p.join(conformance.path, 'corpus-aot.json.gz'),
-      ).createSync(outside.path);
+      try {
+        Link(
+          p.join(conformance.path, 'corpus-aot.json.gz'),
+        ).createSync(outside.path);
+      } on FileSystemException catch (error) {
+        if (!Platform.isWindows || error.osError?.errorCode != 1314) rethrow;
+        markTestSkipped('Host does not permit creating symbolic links.');
+        return;
+      }
       await expectLater(
         checkRelease(
           results: fixture.results(valid.doc),
@@ -1261,16 +1654,21 @@ void main() {
 
     test('refuses symlinked archive files', () async {
       final valid = strict.buildValidStrict();
-      final link = Link(
-        p.join(
-          fixture.root.path,
-          'linked-${p.basename(valid.zips.first.path)}',
-        ),
-      )..createSync(valid.zips.first.path);
+      final linkPath = p.join(
+        fixture.root.path,
+        'linked-${p.basename(valid.zips.first.path)}',
+      );
+      try {
+        Link(linkPath).createSync(valid.zips.first.path);
+      } on FileSystemException catch (error) {
+        if (!Platform.isWindows || error.osError?.errorCode != 1314) rethrow;
+        markTestSkipped('Host does not permit creating symbolic links.');
+        return;
+      }
       await expectLater(
         checkRelease(
           results: fixture.results(valid.doc),
-          archives: [File(link.path), ...valid.zips.skip(1)],
+          archives: [File(linkPath), ...valid.zips.skip(1)],
           version: strictVersion,
           repository: repo,
         ),
@@ -1314,6 +1712,31 @@ void main() {
                 ),
               )
               as JsonObject;
+      final hosts = (doc['hosts']! as List<Object?>).cast<JsonObject>();
+      for (final host in hosts) {
+        final file = File(
+          p.join(qualificationDir.path, host['verification']! as String),
+        );
+        expect(sha256RegularFileSync(file), host['verification_sha256']);
+      }
+      final runtime = doc['runtime_component']! as JsonObject;
+      final proof = File(
+        p.join(qualificationDir.path, runtime['proof']! as String),
+      );
+      final runtimeDigests = runtime['sha256']! as JsonObject;
+      expect(sha256RegularFileSync(proof), runtimeDigests['probe.json']);
+
+      // Live contracts (ctr.status, public API inventory, toolchain pins, and
+      // pinned suite digests) only match the currently targeted preview version.
+      final preview =
+          jsonDecode(
+                await readBoundedTextFile(
+                  File(p.join(repo.path, 'release', 'preview.json')),
+                ),
+              )
+              as JsonObject;
+      if (preview['version'] != qualifiedVersion) return;
+
       final inventory = await FeatureInventory.load(
         qualifiedVersion,
         repository: repo,
@@ -1327,7 +1750,6 @@ void main() {
       final statusText = await readBoundedTextFile(
         File(p.join(repo.path, 'test', 'conformance', 'ctr.status')),
       );
-      final hosts = (doc['hosts']! as List<Object?>).cast<JsonObject>();
       expect(
         releaseProblems(
           doc,
@@ -1384,18 +1806,6 @@ void main() {
         negJit['inventory_sha256'],
         pinnedSuiteDigests[ConformanceMode.jit],
       );
-      for (final host in hosts) {
-        final file = File(
-          p.join(qualificationDir.path, host['verification']! as String),
-        );
-        expect(sha256RegularFileSync(file), host['verification_sha256']);
-      }
-      final runtime = doc['runtime_component']! as JsonObject;
-      final proof = File(
-        p.join(qualificationDir.path, runtime['proof']! as String),
-      );
-      final runtimeDigests = runtime['sha256']! as JsonObject;
-      expect(sha256RegularFileSync(proof), runtimeDigests['probe.json']);
     },
   );
 }
@@ -1470,6 +1880,8 @@ final class _StrictReleaseFixture {
     String? snapshotHash,
     String? manifestHost,
     String? manifestVersion,
+    String? aotCompat,
+    String? jitCompat,
     String devkitArm = 'r68-1',
     String libctru = '2.7.0-1',
     bool duplicateManifest = false,
@@ -1477,9 +1889,16 @@ final class _StrictReleaseFixture {
     bool nonCanonicalManifest = false,
     bool caseCollisionManifest = false,
     bool unicodePathExtraField = false,
+    bool localUnicodePathExtraField = false,
     bool manifestDirSymlink = false,
     bool manifestReparsePoint = false,
     bool includeRootDirectory = false,
+    bool zipBombManifest = false,
+    int? cdFlagsOverride,
+    int? localFlagsOverride,
+    int? cdMethodOverride,
+    int? localMethodOverride,
+    int? localHeaderOffsetOverride,
     String? aliasedManifestEntry,
     bool customNativeFile = false,
     bool customChannelFile = false,
@@ -1489,6 +1908,7 @@ final class _StrictReleaseFixture {
   }) {
     final manifestMap = {
       'version': manifestVersion ?? version,
+      if (zipBombManifest) 'padding': 'a' * (defaultMaxTextFileBytes + 1024),
       ...SdkManifest(
         host: manifestHost ?? host,
         tools: const {
@@ -1499,8 +1919,8 @@ final class _StrictReleaseFixture {
         runtime: SdkRuntime(
           sdkHead: sdkHead,
           platform: 'platform.dill',
-          aot: const RuntimeMode(compatibility: 'aot-compat'),
-          jit: const RuntimeMode(compatibility: 'jit-compat'),
+          aot: RuntimeMode(compatibility: aotCompat ?? 'aot-compat'),
+          jit: RuntimeMode(compatibility: jitCompat ?? 'jit-compat'),
           snapshotHash: snapshotHash ?? 'snap-hash',
           compilePlan: 'compile_plan.json',
           nativeSrc: nativeSrcOverride ?? 'native_src',
@@ -1553,8 +1973,31 @@ final class _StrictReleaseFixture {
     if (unicodePathExtraField) {
       zipBytes = _addUnicodePathExtraFieldToCentralDirectory(zipBytes);
     }
+    if (localUnicodePathExtraField) {
+      zipBytes = _addUnicodePathExtraFieldToLocalHeader(zipBytes);
+    }
     if (manifestReparsePoint) {
       zipBytes = _setCentralDirectoryReparsePoint(zipBytes);
+    }
+    if (zipBombManifest) {
+      zipBytes = _forgeZipUncompressedSize(zipBytes, defaultMaxTextFileBytes);
+    }
+    if (cdFlagsOverride != null ||
+        cdMethodOverride != null ||
+        localHeaderOffsetOverride != null) {
+      zipBytes = _patchCentralDirectoryHeader(
+        zipBytes,
+        flags: cdFlagsOverride,
+        method: cdMethodOverride,
+        localHeaderOffset: localHeaderOffsetOverride,
+      );
+    }
+    if (localFlagsOverride != null || localMethodOverride != null) {
+      zipBytes = _patchLocalHeader(
+        zipBytes,
+        flags: localFlagsOverride,
+        method: localMethodOverride,
+      );
     }
     final file = File(p.join(outputRoot.path, 'dartbrew-$version-$host.zip'))
       ..writeAsBytesSync(zipBytes);
@@ -1740,14 +2183,26 @@ final class _StrictReleaseFixture {
     String? winPlan,
     String? winSnap,
     String? winDevkit,
+    String? winAotCompat,
+    String? winJitCompat,
+    String? winManifestHost,
+    String? winManifestVersion,
     bool duplicateManifest = false,
     bool symlinkManifest = false,
     bool nonCanonicalManifest = false,
     bool caseCollisionManifest = false,
     bool unicodePathExtraField = false,
+    bool localUnicodePathExtraField = false,
     bool manifestDirSymlink = false,
     bool manifestReparsePoint = false,
     bool includeRootDirectory = false,
+    bool zipBombManifest = false,
+    bool manifestDigestMismatch = false,
+    int? cdFlagsOverride,
+    int? localFlagsOverride,
+    int? cdMethodOverride,
+    int? localMethodOverride,
+    int? localHeaderOffsetOverride,
     String? aliasedManifestEntry,
     bool customNativeFile = false,
     bool customChannelFile = false,
@@ -1760,38 +2215,49 @@ final class _StrictReleaseFixture {
     final hosts = <Map<String, Object?>>[];
     late String linuxManifestSha;
     for (final host in supportedHosts) {
+      final isLinux = host == 'linux-x64';
+      final isWin = host == 'windows-x64';
       final built = writeSdkZip(
         host,
-        platform: host == 'windows-x64' ? winPlatform : null,
-        compilePlan: host == 'windows-x64' ? winPlan : null,
-        snapshotHash: host == 'windows-x64' ? winSnap : null,
-        devkitArm: host == 'windows-x64' && winDevkit != null
-            ? winDevkit
-            : 'r68-1',
-        duplicateManifest: host == 'linux-x64' && duplicateManifest,
-        symlinkManifest: host == 'linux-x64' && symlinkManifest,
-        nonCanonicalManifest: host == 'linux-x64' && nonCanonicalManifest,
-        caseCollisionManifest: host == 'linux-x64' && caseCollisionManifest,
-        unicodePathExtraField: host == 'linux-x64' && unicodePathExtraField,
-        manifestDirSymlink: host == 'linux-x64' && manifestDirSymlink,
-        manifestReparsePoint: host == 'linux-x64' && manifestReparsePoint,
+        platform: isWin ? winPlatform : null,
+        compilePlan: isWin ? winPlan : null,
+        snapshotHash: isWin ? winSnap : null,
+        manifestHost: isWin ? winManifestHost : null,
+        manifestVersion: isWin ? winManifestVersion : null,
+        aotCompat: isWin ? winAotCompat : null,
+        jitCompat: isWin ? winJitCompat : null,
+        devkitArm: isWin && winDevkit != null ? winDevkit : 'r68-1',
+        duplicateManifest: isLinux && duplicateManifest,
+        symlinkManifest: isLinux && symlinkManifest,
+        nonCanonicalManifest: isLinux && nonCanonicalManifest,
+        caseCollisionManifest: isLinux && caseCollisionManifest,
+        unicodePathExtraField: isLinux && unicodePathExtraField,
+        localUnicodePathExtraField: isLinux && localUnicodePathExtraField,
+        manifestDirSymlink: isLinux && manifestDirSymlink,
+        manifestReparsePoint: isLinux && manifestReparsePoint,
         includeRootDirectory: includeRootDirectory,
-        aliasedManifestEntry: host == 'linux-x64' ? aliasedManifestEntry : null,
-        customNativeFile: host == 'windows-x64' && customNativeFile,
-        customChannelFile: host == 'windows-x64' && customChannelFile,
+        zipBombManifest: isLinux && zipBombManifest,
+        cdFlagsOverride: isLinux ? cdFlagsOverride : null,
+        localFlagsOverride: isLinux ? localFlagsOverride : null,
+        cdMethodOverride: isLinux ? cdMethodOverride : null,
+        localMethodOverride: isLinux ? localMethodOverride : null,
+        localHeaderOffsetOverride: isLinux ? localHeaderOffsetOverride : null,
+        aliasedManifestEntry: isLinux ? aliasedManifestEntry : null,
+        customNativeFile: isWin && customNativeFile,
+        customChannelFile: isWin && customChannelFile,
         omitNativeSrcFiles: omitNativeSrcFiles,
-        nativeSrcOverride: host == 'windows-x64' ? nativeSrcOverride : null,
-        linkTemplateOverride: host == 'windows-x64'
-            ? linkTemplateOverride
-            : null,
+        nativeSrcOverride: isWin ? nativeSrcOverride : null,
+        linkTemplateOverride: isWin ? linkTemplateOverride : null,
       );
-      if (host == 'linux-x64') linuxManifestSha = built.manifestSha;
+      if (isLinux) linuxManifestSha = built.manifestSha;
       zips.add(built.file);
       hosts.add({
         'host': host,
         'sdk_archive': 'dartbrew-$version-$host.zip',
         'sdk_sha256': built.archiveSha,
-        'sdk_manifest_sha256': built.manifestSha,
+        'sdk_manifest_sha256': isWin && manifestDigestMismatch
+            ? 'f' * 64
+            : built.manifestSha,
         'result': 'pass',
       });
     }
@@ -1914,5 +2380,53 @@ List<int> _setCentralDirectoryReparsePoint(List<int> original) {
   final cdOffset = _readU32(mutated, eocd + 16);
   // Set Windows FILE_ATTRIBUTE_REPARSE_POINT (0x0400) in external attributes.
   _writeU32(mutated, cdOffset + 38, _readU32(mutated, cdOffset + 38) | 0x0400);
+  return mutated;
+}
+
+List<int> _addUnicodePathExtraFieldToLocalHeader(List<int> original) {
+  final eocd = _findZipEocd(original);
+  final cdOffset = _readU32(original, eocd + 16);
+  final nameLen = _readU16(original, 26);
+  final extraLen = _readU16(original, 28);
+  const extra = [0x75, 0x70, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00];
+  final headerCopy = original.sublist(0, 30 + nameLen + extraLen);
+  _writeU16(headerCopy, 28, extraLen + extra.length);
+  final rest = original.sublist(30 + nameLen + extraLen);
+  final newEocdOffset = eocd + extra.length;
+  final mutated = [...headerCopy, ...extra, ...rest];
+  _writeU32(mutated, newEocdOffset + 16, cdOffset + extra.length);
+  return mutated;
+}
+
+List<int> _patchCentralDirectoryHeader(
+  List<int> original, {
+  int? flags,
+  int? method,
+  int? localHeaderOffset,
+}) {
+  final mutated = original.toList();
+  final eocd = _findZipEocd(mutated);
+  final cdOffset = _readU32(mutated, eocd + 16);
+  if (flags != null) _writeU16(mutated, cdOffset + 8, flags);
+  if (method != null) _writeU16(mutated, cdOffset + 10, method);
+  if (localHeaderOffset != null) {
+    _writeU32(mutated, cdOffset + 42, localHeaderOffset);
+  }
+  return mutated;
+}
+
+List<int> _patchLocalHeader(List<int> original, {int? flags, int? method}) {
+  final mutated = original.toList();
+  if (flags != null) _writeU16(mutated, 6, flags);
+  if (method != null) _writeU16(mutated, 8, method);
+  return mutated;
+}
+
+List<int> _forgeZipUncompressedSize(List<int> original, int fakeSize) {
+  final mutated = original.toList();
+  final eocd = _findZipEocd(mutated);
+  final cdOffset = _readU32(mutated, eocd + 16);
+  _writeU32(mutated, 22, fakeSize);
+  _writeU32(mutated, cdOffset + 24, fakeSize);
   return mutated;
 }
