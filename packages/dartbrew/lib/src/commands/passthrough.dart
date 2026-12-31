@@ -8,7 +8,7 @@ import '../process/process.dart';
 import '../sdk/sdk.dart';
 
 /// `dart` commands that run unchanged through the bundled host Dart.
-const passthroughNames = ['pub', 'analyze', 'format', 'fix', 'doc', 'info'];
+const passthroughNames = ['pub', 'format', 'fix', 'doc', 'info'];
 
 /// `dart` commands that dartbrew does not support for the CTR target.
 const unsupportedNames = [
@@ -17,7 +17,6 @@ const unsupportedNames = [
   'installed',
   'uninstall',
   'migrate',
-  'devtools',
 ];
 
 /// The passthrough and known-unsupported commands, ready for
@@ -77,17 +76,16 @@ List<String> forwardHelpArguments(List<String> arguments) {
   return arguments;
 }
 
-/// A usage message for an invocation no command can handle, such as running
-/// a `.dart` file directly, or null when [arguments] are not such a call.
-String? unsupportedInvocationMessage(List<String> arguments) {
+/// Rewrites direct `.dart` file invocations (optionally after leading root
+/// `--sdk` options) to `run <entry>.dart ...rest` so `dartbrew <file.dart>`
+/// behaves like `dartbrew run <file.dart>`. Returns [arguments] otherwise.
+List<String> rewriteDirectFileInvocation(List<String> arguments) {
   final start = _skipLeadingGlobalOptions(arguments);
   if (start >= arguments.length || arguments[start].startsWith('-')) {
-    return null;
+    return arguments;
   }
-  final file = arguments[start];
-  if (!file.endsWith('.dart')) return null;
-  return 'Running "$file" directly is not supported. '
-      'Use "dartbrew run $file" instead.';
+  if (!arguments[start].endsWith('.dart')) return arguments;
+  return [...arguments.sublist(0, start), 'run', ...arguments.sublist(start)];
 }
 
 class _PassthroughCommand extends Command<int> {

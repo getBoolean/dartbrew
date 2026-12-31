@@ -113,17 +113,170 @@ dartbrew:
 ''');
         expect(() => readCtrNativeConfig(temp.path), throwsFormatException);
 
+        for (final badName in [
+          '../evil.so',
+          '.hidden.so',
+          '-lfoo.so',
+          'liba.so.abc',
+          'liba.so.',
+          r'a\b.so',
+          'lib..a.so',
+          'libc.so.6',
+          'libm.so.6',
+          'libpthread.so.0',
+          'lib${'a' * 250}.so',
+        ]) {
+          File(p.join(temp.path, 'pubspec.yaml')).writeAsStringSync('''
+name: demo
+dartbrew:
+  native:
+    shared_libraries:
+      "$badName":
+        - src/a.c
+''');
+          expect(
+            () => readCtrNativeConfig(temp.path),
+            throwsFormatException,
+            reason: badName,
+          );
+        }
+      },
+    );
+
+    test('parses depends_on and versioned sonames and rejects self-dep, '
+        'cycles, invalid depends_on, and case-insensitive duplicates', () {
+      File(p.join(temp.path, 'src', 'a.c'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('int a(void) { return 1; }\n');
+      File(p.join(temp.path, 'src', 'b.c'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('int b(void) { return 2; }\n');
+      File(p.join(temp.path, 'pubspec.yaml')).writeAsStringSync('''
+name: demo
+dartbrew:
+  native:
+    shared_libraries:
+      libbase.so.1:
+        sources:
+          - src/b.c
+      libapp.so:
+        sources:
+          - src/a.c
+        depends_on:
+          - libbase.so.1
+          - libhook.so
+          - libbase.so.1
+''');
+      final cfg = readCtrNativeConfig(temp.path);
+      final appSpec = cfg.sharedLibraries.singleWhere(
+        (s) => s.fileName == 'libapp.so',
+      );
+      expect(appSpec.dependsOn, ['libbase.so.1', 'libhook.so']);
+      final baseSpec = cfg.sharedLibraries.singleWhere(
+        (s) => s.fileName == 'libbase.so.1',
+      );
+      expect(baseSpec.dependsOn, isEmpty);
+
+      // Self-dependency rejected.
+      File(p.join(temp.path, 'pubspec.yaml')).writeAsStringSync('''
+name: demo
+dartbrew:
+  native:
+    shared_libraries:
+      libself.so:
+        sources:
+          - src/a.c
+        depends_on:
+          - libself.so
+''');
+      expect(() => readCtrNativeConfig(temp.path), throwsFormatException);
+
+      // Intra-project cycle rejected.
+      File(p.join(temp.path, 'pubspec.yaml')).writeAsStringSync('''
+name: demo
+dartbrew:
+  native:
+    shared_libraries:
+      liba.so:
+        sources:
+          - src/a.c
+        depends_on:
+          - libb.so
+      libb.so:
+        sources:
+          - src/b.c
+        depends_on:
+          - liba.so
+''');
+      expect(
+        () => readCtrNativeConfig(temp.path),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            contains('liba.so'),
+          ),
+        ),
+      );
+
+      // Invalid depends_on entry rejected.
+      for (final badDep in [
+        '../x.so',
+        '.hidden.so',
+        '-lfoo.so',
+        'liba.so.abc',
+        'libc.so.6',
+        'lib${'a' * 250}.so',
+        '',
+      ]) {
         File(p.join(temp.path, 'pubspec.yaml')).writeAsStringSync('''
 name: demo
 dartbrew:
   native:
     shared_libraries:
-      "../evil.so":
-        - src/a.c
+      liba.so:
+        sources:
+          - src/a.c
+        depends_on:
+          - "$badDep"
 ''');
-        expect(() => readCtrNativeConfig(temp.path), throwsFormatException);
-      },
-    );
+        expect(
+          () => readCtrNativeConfig(temp.path),
+          throwsFormatException,
+          reason: badDep,
+        );
+      }
+
+      // Case-conflicting depends_on entries rejected.
+      File(p.join(temp.path, 'pubspec.yaml')).writeAsStringSync('''
+name: demo
+dartbrew:
+  native:
+    shared_libraries:
+      liba.so:
+        sources:
+          - src/a.c
+        depends_on:
+          - libB.so
+          - libb.so
+''');
+      expect(() => readCtrNativeConfig(temp.path), throwsFormatException);
+
+      // Case-insensitive duplicate shared library names rejected.
+      File(p.join(temp.path, 'pubspec.yaml')).writeAsStringSync('''
+name: demo
+dartbrew:
+  native:
+    shared_libraries:
+      libDup.so:
+        sources:
+          - src/a.c
+      libdup.so:
+        sources:
+          - src/b.c
+''');
+      expect(() => readCtrNativeConfig(temp.path), throwsFormatException);
+    });
   });
 
   group('symbol_table', () {
@@ -172,32 +325,173 @@ dartbrew:
         expect(asm, contains('.word 2'));
       },
     );
+
+    test(
+      'buildCtrExportTable uses nm -D and subtracts transitive DT_NEEDED '
+      'companion symbols while keeping app/CRT and unrelated symbols',
+      () async {
+        final fake = ctrBuildSdk();
+        final devkitPro = await DevkitPro.discover(
+          environment: fake.environment,
+          start: startBuildStub,
+        );
+        final sdk = await NativeSdk.load(fake.root.path);
+        final work = testFolder('ctr-exp-needed-');
+        final libA = File(p.join(work.path, 'liba.so'))..writeAsStringSync('a');
+        final libB = File(p.join(work.path, 'libb.so'))..writeAsStringSync('b');
+        final libC = File(p.join(work.path, 'libc_dep.so.1'))
+          ..writeAsStringSync('c');
+        final libUnrelated = File(p.join(work.path, 'libother.so'))
+          ..writeAsStringSync('other');
+
+        final nmCalls = <List<String>>[];
+        final res = await buildCtrExportTable(
+          projectAndHookElfs: const [],
+          explicitExports: const [],
+          kernelNativeSymbols: const {},
+          sharedLibraries: [
+            StagedSharedLibrary(fileName: 'liba.so', file: libA, sha256Hex: ''),
+            StagedSharedLibrary(fileName: 'libb.so', file: libB, sha256Hex: ''),
+            StagedSharedLibrary(
+              fileName: 'libc_dep.so.1',
+              file: libC,
+              sha256Hex: '',
+            ),
+            StagedSharedLibrary(
+              fileName: 'libother.so',
+              file: libUnrelated,
+              sha256Hex: '',
+            ),
+          ],
+          sharedLibraryDeps: const {
+            'liba.so': ['libb.so'],
+            'libb.so': ['libc_dep.so.1'],
+            'libc_dep.so.1': [],
+            'libother.so': [],
+          },
+          runtimeArchive: '/fake/runtime.a',
+          ioArchive: '/fake/io.a',
+          devkitPro: devkitPro,
+          work: work,
+          run: SdkStageRunner(
+            sdk,
+            work,
+            start:
+                (
+                  exe,
+                  args, {
+                  workingDirectory,
+                  environment,
+                  mode = ProcessStartMode.normal,
+                }) async {
+                  if (args.contains('-o')) {
+                    File(args[args.indexOf('-o') + 1]).writeAsStringSync('obj');
+                  }
+                  return _FakeProcess();
+                },
+          ),
+          runToolOutput: (tool, args) async {
+            if (tool == 'nm') nmCalls.add(args);
+            final target = args.last;
+            if (tool == 'nm' && args.contains('-D') && args.contains('-u')) {
+              if (target == libA.path) {
+                return '         U sym_from_c@VER_1\n'
+                    '         U sym_from_app@@VER_2\n'
+                    '         U sym_from_other\n'
+                    '         v weak_from_c@VER_1\n'
+                    '         v weak_from_app\n';
+              }
+              return '';
+            }
+            if (tool == 'nm' &&
+                args.contains('-D') &&
+                args.contains('--defined-only')) {
+              if (target == libB.path) {
+                return 'sym_from_b T 00000000 00000004\n';
+              }
+              if (target == libC.path) {
+                return 'sym_from_c@@VER_1 T 00000000 00000004\n'
+                    'weak_from_c@VER_1 W 00000000 00000004\n';
+              }
+              if (target == libUnrelated.path) {
+                return 'sym_from_other T 00000000 00000004\n';
+              }
+              return '';
+            }
+            if (tool == 'nm' && target == '/fake/runtime.a') {
+              return 'sym_from_c T 00000000 00000004\n'
+                  'weak_from_c T 00000000 00000004\n'
+                  'sym_from_app@@VER_2 T 00000000 00000004\n'
+                  'weak_from_app T 00000000 00000004\n'
+                  'sym_from_other T 00000000 00000004\n';
+            }
+            return '';
+          },
+        );
+
+        expect(res.objectPath, isNotNull);
+        expect(
+          nmCalls.any(
+            (a) => a.contains('-D') && a.contains('-u') && a.last == libA.path,
+          ),
+          isTrue,
+        );
+        expect(
+          nmCalls.any(
+            (a) =>
+                a.contains('-D') &&
+                a.contains('--defined-only') &&
+                a.last == libC.path,
+          ),
+          isTrue,
+        );
+        final exportsAsm = File(
+          p.join(work.path, 'exports.S'),
+        ).readAsStringSync();
+        expect(exportsAsm, contains('sym_from_app'));
+        expect(exportsAsm, contains('weak_from_app'));
+        expect(exportsAsm, contains('sym_from_other'));
+        expect(exportsAsm, isNot(contains('sym_from_c')));
+        expect(exportsAsm, isNot(contains('weak_from_c')));
+      },
+    );
   });
 
   group('elf_audit', () {
-    test(
-      'parses nm defined/undefined symbols ignoring ARM mapping symbols',
-      () {
-        const defined = '''
+    test('parses nm defined/undefined symbols ignoring ARM mapping symbols, '
+        'stripping ELF versions, and accepting weak object undefs', () {
+      const defined = '''
 \$a.0 t 00000000
 \$d t 00000004
 add T 00000000 00000008
 my_var D 00000010 00000004
+ver_default@@GLIBC_2.4 T 00000020 00000004
+ver_compat@LIB_1 T 00000024 00000004
+@only_ver T 00000028 00000004
 ext_fn U
 ''';
-        expect(parseDefinedElfSymbols(defined), {'add', 'my_var'});
-        const undef = '''
+      expect(parseDefinedElfSymbols(defined), {
+        'add',
+        'my_var',
+        'ver_default',
+        'ver_compat',
+      });
+      const undef = '''
          U host_log
          U __aeabi_idiv
          w weak_sym
+         v weak_obj@VER_1
+         U ver_undef@@VER_2
+         U @empty_ver
 ''';
-        expect(parseUndefinedElfSymbols(undef), {
-          'host_log',
-          '__aeabi_idiv',
-          'weak_sym',
-        });
-      },
-    );
+      expect(parseUndefinedElfSymbols(undef), {
+        'host_log',
+        '__aeabi_idiv',
+        'weak_sym',
+        'weak_obj',
+        'ver_undef',
+      });
+    });
 
     test('rejects banned ARMv7 mnemonics and high VFP registers', () {
       expect(
@@ -223,24 +517,40 @@ ext_fn U
       );
     });
 
-    test('rejects any DT_NEEDED shared library dependency', () async {
-      for (final dep in ['libc.so.6', 'libz.so.1']) {
+    test('rejects host/glibc and invalid DT_NEEDED entries while allowing CTR '
+        'companion sonames', () async {
+      Future<void> runAudit(String dep) => auditCtrElf(
+        '/tmp/libbad.so',
+        isSharedLibrary: true,
+        run: (tool, args) async {
+          if (tool == 'readelf' && args.first == '-h') {
+            return 'ELF Header:\n  Class: ELF32\n  Data: 2s complement, little endian\n'
+                '  Type: DYN (Shared object file)\n  Machine: ARM\n'
+                '  Flags: 0x5000400, Version5 EABI, hard-float ABI\n';
+          }
+          if (tool == 'readelf' && args.first == '-dW') {
+            return ' 0x00000001 (NEEDED) Shared library: [$dep]\n';
+          }
+          if (tool == 'readelf' && args.first == '-A') {
+            return 'Tag_CPU_arch: v6K\nTag_ABI_VFP_args: VFP registers\n';
+          }
+          return ' 0: e12fff1e bx lr\n';
+        },
+      );
+
+      for (final dep in [
+        'libc.so.6',
+        'libm.so.6',
+        'libpthread.so.0',
+        'libdl.so.2',
+        'libgcc_s.so.1',
+        'ld-linux-armhf.so.3',
+        'libstdc++.so.6',
+        '../evil.so',
+        '/usr/lib/libfoo.so',
+      ]) {
         await expectLater(
-          auditCtrElf(
-            '/tmp/libbad.so',
-            isSharedLibrary: true,
-            run: (tool, args) async {
-              if (tool == 'readelf' && args.first == '-h') {
-                return 'ELF Header:\n  Class: ELF32\n  Data: 2s complement, little endian\n'
-                    '  Type: DYN (Shared object file)\n  Machine: ARM\n'
-                    '  Flags: 0x5000400, Version5 EABI, hard-float ABI\n';
-              }
-              if (tool == 'readelf' && args.first == '-d') {
-                return ' 0x00000001 (NEEDED) Shared library: [$dep]\n';
-              }
-              return '';
-            },
-          ),
+          runAudit(dep),
           throwsA(
             isA<FormatException>().having(
               (e) => e.message,
@@ -248,8 +558,85 @@ ext_fn U
               contains(dep),
             ),
           ),
+          reason: dep,
         );
       }
+
+      for (final dep in ['libbase.so', 'libz.so.1', 'libbar-2.0.so.1.2']) {
+        await expectLater(runAudit(dep), completes, reason: dep);
+      }
+    });
+
+    test('rejects embedded bracket, empty NEEDED, malformed NEEDED line, and '
+        '65 duplicate NEEDED entries while ignoring spoofed DT_SONAME/DT_RUNPATH '
+        'in both auditCtrElf and validateSharedLibraryClosure', () async {
+      final dir = testFolder('ctr-needed-spoof-');
+      final soFile = File(p.join(dir.path, 'libtest.so'))
+        ..writeAsStringSync('so');
+      final staged = StagedSharedLibrary(
+        fileName: 'libtest.so',
+        file: soFile,
+        sha256Hex: '',
+      );
+
+      Future<String> Function(String, List<String>) stubFor(
+        String dynamicOutput,
+      ) => (tool, args) async {
+        if (tool == 'readelf' && args.first == '-h') {
+          return 'ELF Header:\n  Class: ELF32\n  Data: little endian\n'
+              '  Type: DYN (Shared object file)\n  Machine: ARM\n'
+              '  Flags: 0x5000400, Version5 EABI, hard-float ABI\n';
+        }
+        if (tool == 'readelf' && args.first == '-dW') {
+          return dynamicOutput;
+        }
+        if (tool == 'readelf' && args.first == '-A') {
+          return 'Tag_CPU_arch: v6K\nTag_ABI_VFP_args: VFP registers\n';
+        }
+        return ' 0: e12fff1e bx lr\n';
+      };
+
+      final dup65 = List.filled(
+        ctrMaxSharedLibraryNeeded + 1,
+        ' 0x00000001 (NEEDED) Shared library: [libok.so]',
+      ).join('\n');
+
+      for (final badDynamic in [
+        ' 0x00000001 (NEEDED) Shared library: [libok.so]../../evil\n',
+        ' 0x00000001 (NEEDED) Shared library: []\n',
+        ' 0x00000001 (NEEDED) garbage line without brackets\n',
+        dup65,
+      ]) {
+        await expectLater(
+          auditCtrElf(
+            soFile.path,
+            isSharedLibrary: true,
+            run: stubFor(badDynamic),
+          ),
+          throwsFormatException,
+          reason: badDynamic,
+        );
+        await expectLater(
+          validateSharedLibraryClosure([staged], run: stubFor(badDynamic)),
+          throwsFormatException,
+          reason: badDynamic,
+        );
+      }
+
+      // Spoofed DT_SONAME / DT_RUNPATH lines containing "(NEEDED)" must be
+      // ignored rather than parsed as DT_NEEDED entries.
+      const spoofed =
+          ' 0x0000000e (SONAME) Library soname: [0x01 (NEEDED) Shared library: [libc.so.6]]\n'
+          ' 0x0000001d (RUNPATH) Library runpath: [/tmp/(NEEDED) Shared library: [evil.so]]\n';
+      expect(parseNeededSharedLibraries(spoofed), isEmpty);
+      await expectLater(
+        auditCtrElf(soFile.path, isSharedLibrary: true, run: stubFor(spoofed)),
+        completes,
+      );
+      await expectLater(
+        validateSharedLibraryClosure([staged], run: stubFor(spoofed)),
+        completes,
+      );
     });
 
     test(
@@ -332,7 +719,7 @@ Attribute Section: aeabi
                     '  Type: DYN\n  Machine: ARM\n'
                     '  Flags: 0x5000400, Version5 EABI, hard-float ABI\n';
               }
-              if (tool == 'readelf' && args.first == '-d') return '';
+              if (tool == 'readelf' && args.first.startsWith('-d')) return '';
               if (tool == 'readelf' && args.first == '-A') {
                 return 'Attribute Section: aeabi\n  Tag_CPU_arch: v7\n'
                     '  Tag_FP_arch: VFPv3-D16\n  Tag_ABI_VFP_args: VFP registers\n';
@@ -458,7 +845,7 @@ Attribute Section: aeabi
                     '  Type: DYN (Shared object file)\n  Machine: ARM\n'
                     '  Flags: 0x5000400, Version5 EABI, hard-float ABI\n';
               }
-              if (tool == 'readelf' && args.first == '-d') return '';
+              if (tool == 'readelf' && args.first.startsWith('-d')) return '';
               if (tool == 'readelf' && args.first == '-A') {
                 return 'Tag_CPU_arch: v6K\nTag_ABI_VFP_args: AAPCS\n';
               }
@@ -541,6 +928,230 @@ Attribute Section: aeabi
             ),
           ),
         );
+      },
+    );
+
+    test(
+      'validateSharedLibraryClosure accepts valid diamond and 16-node chain, '
+      'and rejects missing dep, cycle, depth > 16, > 64 entries, and total '
+      'size > 24 MiB',
+      () async {
+        final dir = testFolder('ctr-shlib-closure-');
+        StagedSharedLibrary makeLib(String name, {int bytes = 16}) {
+          final file = File(p.join(dir.path, name));
+          final raf = file.openSync(mode: FileMode.write);
+          try {
+            raf.truncateSync(bytes);
+          } finally {
+            raf.closeSync();
+          }
+          return StagedSharedLibrary(fileName: name, file: file, sha256Hex: '');
+        }
+
+        Future<String> Function(String, List<String>) fakeReadelf(
+          Map<String, List<String>> deps,
+        ) => (tool, args) async {
+          expect(tool, 'readelf');
+          expect(args.first, '-dW');
+          final name = p.basename(args.last);
+          final entries = deps[name] ?? const [];
+          return [
+            for (final d in entries)
+              ' 0x00000001 (NEEDED) Shared library: [$d]',
+          ].join('\n');
+        };
+
+        // 1. Valid diamond across merged project + hook bundles.
+        final diamond = [
+          makeLib('liba.so'),
+          makeLib('libb.so'),
+          makeLib('libc_dep.so'),
+          makeLib('libd.so.1'),
+        ];
+        final diamondDeps = await validateSharedLibraryClosure(
+          diamond,
+          run: fakeReadelf({
+            'liba.so': ['libb.so', 'libc_dep.so', 'libb.so'],
+            'libb.so': ['libd.so.1'],
+            'libc_dep.so': ['libd.so.1'],
+            'libd.so.1': [],
+          }),
+        );
+        expect(diamondDeps['liba.so'], ['libb.so', 'libc_dep.so']);
+        expect(diamondDeps['libd.so.1'], isEmpty);
+
+        // 2. Missing companion .so rejected.
+        await expectLater(
+          validateSharedLibraryClosure(
+            [makeLib('libroot.so')],
+            run: fakeReadelf({
+              'libroot.so': ['libmissing.so.1'],
+            }),
+          ),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              contains('libmissing.so.1'),
+            ),
+          ),
+        );
+
+        // 3. Static DT_NEEDED cycle rejected.
+        await expectLater(
+          validateSharedLibraryClosure(
+            [makeLib('libx.so'), makeLib('liby.so')],
+            run: fakeReadelf({
+              'libx.so': ['liby.so'],
+              'liby.so': ['libx.so'],
+            }),
+          ),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              contains('Cyclic DT_NEEDED'),
+            ),
+          ),
+        );
+
+        // 4. Chain of 16 passes; chain of 17 fails.
+        final chain16 = [
+          for (var i = 0; i < ctrMaxSharedLibraryDepth; i++)
+            makeLib('libn$i.so'),
+        ];
+        final chain16Deps = {
+          for (var i = 0; i < ctrMaxSharedLibraryDepth - 1; i++)
+            'libn$i.so': ['libn${i + 1}.so'],
+        };
+        await expectLater(
+          validateSharedLibraryClosure(chain16, run: fakeReadelf(chain16Deps)),
+          completes,
+        );
+
+        final chain17 = [
+          ...chain16,
+          makeLib('libn$ctrMaxSharedLibraryDepth.so'),
+        ];
+        final chain17Deps = {
+          ...chain16Deps,
+          'libn${ctrMaxSharedLibraryDepth - 1}.so': [
+            'libn$ctrMaxSharedLibraryDepth.so',
+          ],
+        };
+        await expectLater(
+          validateSharedLibraryClosure(chain17, run: fakeReadelf(chain17Deps)),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              contains('depth'),
+            ),
+          ),
+        );
+
+        // 5. > 64 DT_NEEDED entries rejected.
+        final manyLibs = [
+          makeLib('libhub.so'),
+          for (var i = 0; i <= ctrMaxSharedLibraryNeeded; i++)
+            makeLib('libdep$i.so'),
+        ];
+        await expectLater(
+          validateSharedLibraryClosure(
+            manyLibs,
+            run: fakeReadelf({
+              'libhub.so': [
+                for (var i = 0; i <= ctrMaxSharedLibraryNeeded; i++)
+                  'libdep$i.so',
+              ],
+            }),
+          ),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              contains('$ctrMaxSharedLibraryNeeded'),
+            ),
+          ),
+        );
+
+        // 6. Total size > 24 MiB rejected.
+        final halfPlus = (ctrMaxTotalSharedObjectBytes ~/ 2) + 1;
+        await expectLater(
+          validateSharedLibraryClosure([
+            makeLib('libbig1.so', bytes: halfPlus),
+            makeLib('libbig2.so', bytes: halfPlus),
+          ], run: fakeReadelf(const {})),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              contains('$ctrMaxTotalSharedObjectBytes'),
+            ),
+          ),
+        );
+
+        // 7. Per-file size > 16 MiB rejected.
+        await expectLater(
+          validateSharedLibraryClosure([
+            makeLib('libsinglebig.so', bytes: ctrMaxSharedObjectBytes + 1),
+          ], run: fakeReadelf(const {})),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              contains('$ctrMaxSharedObjectBytes'),
+            ),
+          ),
+        );
+
+        // 8. Case-colliding duplicate fileNames rejected.
+        await expectLater(
+          validateSharedLibraryClosure([
+            makeLib('libCase.so'),
+            StagedSharedLibrary(
+              fileName: 'libcase.so',
+              file: File(p.join(dir.path, 'libCase.so')),
+              sha256Hex: '',
+            ),
+          ], run: fakeReadelf(const {})),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              contains('Duplicate shared library'),
+            ),
+          ),
+        );
+
+        // 9. Symlinked .so rejected (skip only if host forbids file symlinks).
+        final symTarget = makeLib('libreal.so');
+        final symPath = p.join(dir.path, 'libsym.so');
+        var symCreated = false;
+        try {
+          Link(symPath).createSync(symTarget.file.path);
+          symCreated = true;
+        } on FileSystemException catch (error) {
+          if (!Platform.isWindows || error.osError?.errorCode != 1314) rethrow;
+        }
+        if (symCreated) {
+          await expectLater(
+            validateSharedLibraryClosure([
+              StagedSharedLibrary(
+                fileName: 'libsym.so',
+                file: File(symPath),
+                sha256Hex: '',
+              ),
+            ], run: fakeReadelf(const {})),
+            throwsA(
+              isA<FormatException>().having(
+                (e) => e.message,
+                'message',
+                contains('not a regular file'),
+              ),
+            ),
+          );
+        }
       },
     );
 
@@ -1118,7 +1729,7 @@ Attribute Section: aeabi
       onCall?.call(tool, arguments);
       if (tool == 'readelf' &&
           arguments.first == '-h' &&
-          arguments.last.endsWith('.so')) {
+          RegExp(r'\.so(?:\.[0-9]+)*$').hasMatch(arguments.last)) {
         return _QueryResultProcess(
           'ELF Header:\n  Class: ELF32\n  Data: little endian\n'
           '  Type: DYN (Shared object file)\n  Machine: ARM\n'
@@ -1126,8 +1737,8 @@ Attribute Section: aeabi
         );
       }
       if (tool == 'readelf' &&
-          arguments.first == '-d' &&
-          arguments.last.endsWith('.so')) {
+          arguments.first.startsWith('-d') &&
+          RegExp(r'\.so(?:\.[0-9]+)*$').hasMatch(arguments.last)) {
         return _QueryResultProcess('');
       }
       if (tool == 'gcc' &&
@@ -1284,6 +1895,252 @@ dartbrew:
         expect(
           () => resolvePackageIncludeDirs(['inc_pkg'], pkgCfg),
           throwsFormatException,
+        );
+      },
+    );
+
+    test(
+      'compileProjectNativeSources topologically links depends_on chains with '
+      'soname, --allow-shlib-undefined, --no-as-needed, and rejects missing '
+      'deps',
+      () async {
+        final fake = ctrBuildSdk();
+        final sdk = await NativeSdk.load(fake.root.path);
+        final devkitPro = await DevkitPro.discover(
+          environment: fake.environment,
+          start: startBuildStub,
+        );
+        final toolchain = CtrToolchainConfig(
+          devkitPro: devkitPro,
+          cflags: const ['-marm', '-march=armv6k'],
+          libctruIncludeDir: p.join(devkitPro.root, 'libctru', 'include'),
+        );
+        final work = testFolder('ctr-native-topo-');
+        final srcA = File(p.join(work.path, 'a.c'))
+          ..writeAsStringSync('int a(void) { return 1; }\n');
+        final srcB = File(p.join(work.path, 'b.c'))
+          ..writeAsStringSync('int b(void) { return 2; }\n');
+        final srcBase = File(p.join(work.path, 'base.c'))
+          ..writeAsStringSync('int base(void) { return 3; }\n');
+        final hookSo = File(p.join(work.path, 'libhook.so.1'))
+          ..writeAsStringSync('hook');
+
+        final linkCalls = <List<String>>[];
+        final run = SdkStageRunner(
+          sdk,
+          work,
+          start:
+              (
+                exe,
+                args, {
+                workingDirectory,
+                environment,
+                mode = ProcessStartMode.normal,
+              }) async {
+                if (args.contains('-c')) {
+                  if (args.contains('-MF')) {
+                    final mf = args[args.indexOf('-MF') + 1];
+                    final obj = args[args.indexOf('-o') + 1];
+                    final src = args[args.indexOf('-c') + 1];
+                    File(mf).writeAsStringSync('$obj: $src\n');
+                  }
+                  File(args[args.indexOf('-o') + 1]).writeAsStringSync('obj');
+                } else if (args.contains('-o')) {
+                  linkCalls.add(args);
+                  File(args[args.indexOf('-o') + 1]).writeAsStringSync('so');
+                }
+                return _FakeProcess();
+              },
+        );
+
+        Future<String> okTool(String tool, List<String> args) async {
+          if (tool == 'readelf' && args.first == '-h') {
+            return 'ELF Header:\n  Class: ELF32\n  Data: little endian\n'
+                '  Type: DYN\n  Machine: ARM\n'
+                '  Flags: 0x5000400, Version5 EABI, hard-float ABI\n';
+          }
+          if (tool == 'readelf' && args.first == '-dW') return '';
+          if (tool == 'readelf' && args.first == '-A') {
+            return 'Tag_CPU_arch: v6K\nTag_ABI_VFP_args: VFP registers\n';
+          }
+          return ' 0: e12fff1e bx lr\n';
+        }
+
+        // Declared in reverse dependency order: liba -> libb -> libbase.so.1.
+        final compiled = await compileProjectNativeSources(
+          config: CtrNativeConfig(
+            sharedLibraries: [
+              SharedLibrarySpec(
+                fileName: 'liba.so',
+                sources: [srcA.path],
+                dependsOn: const ['libb.so', 'libhook.so.1'],
+              ),
+              SharedLibrarySpec(
+                fileName: 'libb.so',
+                sources: [srcB.path],
+                dependsOn: const ['libbase.so.1'],
+              ),
+              SharedLibrarySpec(
+                fileName: 'libbase.so.1',
+                sources: [srcBase.path],
+              ),
+            ],
+          ),
+          toolchain: toolchain,
+          work: work,
+          run: run,
+          runToolOutput: okTool,
+          extraSharedLibraries: [
+            StagedSharedLibrary(
+              fileName: 'libhook.so.1',
+              file: hookSo,
+              sha256Hex: '',
+            ),
+          ],
+        );
+
+        expect(compiled.sharedLibraries.map((s) => s.fileName).toList(), [
+          'libbase.so.1',
+          'libb.so',
+          'liba.so',
+        ]);
+        expect(linkCalls, hasLength(3));
+
+        expect(linkCalls[0], contains('-Wl,-soname,libbase.so.1'));
+        expect(linkCalls[0], isNot(contains('-Wl,--no-as-needed')));
+
+        final outDirPath = p.join(work.path, 'project-native');
+        final depsDirPath = p.join(outDirPath, 'deps');
+        expect(File(p.join(depsDirPath, 'libhook.so.1')).existsSync(), isTrue);
+
+        expect(linkCalls[1], contains('-Wl,-soname,libb.so'));
+        expect(
+          linkCalls[1],
+          containsAllInOrder([
+            '-L$outDirPath',
+            '-Xlinker',
+            '-rpath-link',
+            '-Xlinker',
+            outDirPath,
+            '-L$depsDirPath',
+            '-Xlinker',
+            '-rpath-link',
+            '-Xlinker',
+            depsDirPath,
+            '-Wl,--allow-shlib-undefined',
+            '-Wl,--no-as-needed',
+            '-l:libbase.so.1',
+          ]),
+        );
+        expect(
+          linkCalls[1].any((a) => a.endsWith('.so.1') && !a.startsWith('-l:')),
+          isFalse,
+        );
+
+        expect(linkCalls[2], contains('-Wl,-soname,liba.so'));
+        expect(
+          linkCalls[2],
+          containsAllInOrder([
+            '-L$outDirPath',
+            '-Xlinker',
+            '-rpath-link',
+            '-Xlinker',
+            outDirPath,
+            '-L$depsDirPath',
+            '-Xlinker',
+            '-rpath-link',
+            '-Xlinker',
+            depsDirPath,
+            '-Wl,--allow-shlib-undefined',
+            '-Wl,--no-as-needed',
+            '-l:libb.so',
+            '-l:libhook.so.1',
+          ]),
+        );
+        expect(linkCalls[2], isNot(contains(hookSo.path)));
+
+        // Banned host name in extraSharedLibraries fails loudly.
+        final bannedSo = File(p.join(work.path, 'libc.so.6'))
+          ..writeAsStringSync('bad');
+        await expectLater(
+          compileProjectNativeSources(
+            config: CtrNativeConfig(
+              sharedLibraries: [
+                SharedLibrarySpec(fileName: 'liba.so', sources: [srcA.path]),
+              ],
+            ),
+            toolchain: toolchain,
+            work: testFolder('ctr-native-banned-extra-'),
+            run: run,
+            runToolOutput: okTool,
+            extraSharedLibraries: [
+              StagedSharedLibrary(
+                fileName: 'libc.so.6',
+                file: bannedSo,
+                sha256Hex: '',
+              ),
+            ],
+          ),
+          throwsFormatException,
+        );
+
+        // Symlinked extraSharedLibrary rejected (skip if OS forbids symlinks).
+        final symExtraPath = p.join(work.path, 'libsymextra.so');
+        var extraSymCreated = false;
+        try {
+          Link(symExtraPath).createSync(hookSo.path);
+          extraSymCreated = true;
+        } on FileSystemException catch (error) {
+          if (!Platform.isWindows || error.osError?.errorCode != 1314) rethrow;
+        }
+        if (extraSymCreated) {
+          await expectLater(
+            compileProjectNativeSources(
+              config: CtrNativeConfig(
+                sharedLibraries: [
+                  SharedLibrarySpec(fileName: 'liba.so', sources: [srcA.path]),
+                ],
+              ),
+              toolchain: toolchain,
+              work: testFolder('ctr-native-sym-extra-'),
+              run: run,
+              runToolOutput: okTool,
+              extraSharedLibraries: [
+                StagedSharedLibrary(
+                  fileName: 'libsymextra.so',
+                  file: File(symExtraPath),
+                  sha256Hex: '',
+                ),
+              ],
+            ),
+            throwsFormatException,
+          );
+        }
+
+        // Missing depends_on fails loudly.
+        await expectLater(
+          compileProjectNativeSources(
+            config: CtrNativeConfig(
+              sharedLibraries: [
+                SharedLibrarySpec(
+                  fileName: 'liba.so',
+                  sources: [srcA.path],
+                  dependsOn: const ['libmissing.so'],
+                ),
+              ],
+            ),
+            toolchain: toolchain,
+            work: testFolder('ctr-native-missing-dep-'),
+            run: run,
+            runToolOutput: okTool,
+          ),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              contains('libmissing.so'),
+            ),
+          ),
         );
       },
     );
@@ -1532,6 +2389,192 @@ dartbrew:
       },
     );
 
+    test('buildCtrApplication validates merged project + hook DT_NEEDED '
+        'closures, subtracts companion symbols, and rejects missing deps and '
+        'cross-boundary cycles', () async {
+      final fake = ctrBuildSdk(includeCcWrapper: true);
+      final sdk = await NativeSdk.load(fake.root.path);
+
+      Future<CtrBuild> runMergedCase({
+        required Map<String, List<String>> readelfNeeded,
+        required Map<String, String> nmDynamicDefined,
+        required Map<String, String> nmDynamicUndefined,
+        String runtimeDefined = '',
+        List<String> projectDependsOn = const ['libhook.so'],
+      }) async {
+        final owner = testFolder('ctr-merged-closure-');
+        final project = Directory(p.join(owner.path, 'project'))..createSync();
+        final pkgDir = Directory(p.join(owner.path, 'hook_pkg'))..createSync();
+        File(p.join(pkgDir.path, 'hook', 'build.dart'))
+          ..createSync(recursive: true)
+          ..writeAsStringSync('// stub hook\n');
+        File(p.join(project.path, 'native', 'proj.c'))
+          ..createSync(recursive: true)
+          ..writeAsStringSync('int proj(void) { return 1; }\n');
+        final depLines = projectDependsOn.isEmpty
+            ? ''
+            : '        depends_on:\n${projectDependsOn.map((d) => '          - $d').join('\n')}\n';
+        File(p.join(project.path, 'pubspec.yaml')).writeAsStringSync('''
+name: merged_demo
+dartbrew:
+  native:
+    shared_libraries:
+      libproj.so:
+        sources:
+          - native/proj.c
+$depLines''');
+        writeFreshPackageManifests(
+          project.path,
+          packageName: 'merged_demo',
+          extraPackages: {'hook_pkg': pkgDir.path},
+        );
+        final entry = File(p.join(project.path, 'main.dart'))
+          ..writeAsStringSync('void main() {}');
+        final work = Directory(p.join(owner.path, 'work'))..createSync();
+        return buildCtrApplication(
+          CtrBuildRequest(
+            sdk: sdk,
+            project: project.path,
+            entry: entry.path,
+            mode: BuildMode.jit,
+            fixture: 'merged_demo',
+            work: work,
+            application: File(p.join(owner.path, 'merged_demo.3dsx')),
+            environment: fake.environment,
+            start:
+                (
+                  exe,
+                  args, {
+                  workingDirectory,
+                  environment,
+                  mode = ProcessStartMode.normal,
+                }) async {
+                  final tool = p
+                      .basenameWithoutExtension(exe)
+                      .replaceFirst('arm-none-eabi-', '');
+                  if (tool == 'readelf' && args.first == '-dW') {
+                    final base = p.basename(args.last);
+                    final entries = readelfNeeded[base] ?? const [];
+                    final out = [
+                      for (final d in entries)
+                        ' 0x00000001 (NEEDED) Shared library: [$d]',
+                    ].join('\n');
+                    return _QueryResultProcess(out);
+                  }
+                  if (tool == 'nm' && args.contains('-D')) {
+                    final base = p.basename(args.last);
+                    if (args.contains('-u')) {
+                      return _QueryResultProcess(
+                        nmDynamicUndefined[base] ?? '',
+                      );
+                    }
+                    if (args.contains('--defined-only')) {
+                      return _QueryResultProcess(nmDynamicDefined[base] ?? '');
+                    }
+                  }
+                  if (tool == 'nm' &&
+                      args.contains('--defined-only') &&
+                      args.last.endsWith('runtime.a')) {
+                    return _QueryResultProcess(runtimeDefined);
+                  }
+                  return startNativeStub(
+                    exe,
+                    args,
+                    workingDirectory: workingDirectory,
+                    environment: environment,
+                    mode: mode,
+                    onHook: (outFile, _) {
+                      final outDir = p.dirname(outFile);
+                      final hookSo = File(p.join(outDir, 'libhook.so'))
+                        ..writeAsStringSync('hook so');
+                      File(outFile).writeAsStringSync(
+                        jsonEncode({
+                          'assets': [
+                            {
+                              'type': 'code_assets/code',
+                              'encoding': {
+                                'id': 'package:hook_pkg/h.dart',
+                                'file': hookSo.path,
+                                'link_mode': {'type': 'dynamic_loading_bundle'},
+                              },
+                            },
+                          ],
+                        }),
+                      );
+                    },
+                  );
+                },
+          ),
+        );
+      }
+
+      // (a) Merged project + hook chain succeeds and subtracts companion symbols.
+      final built = await runMergedCase(
+        readelfNeeded: const {
+          'libproj.so': ['libhook.so'],
+          'libhook.so': [],
+        },
+        nmDynamicDefined: const {
+          'libhook.so': 'hook_helper@@VER_1 T 00000000 00000004\n',
+        },
+        nmDynamicUndefined: const {
+          'libproj.so':
+              '         U hook_helper@VER_1\n'
+              '         U app_crt_sym\n',
+        },
+        runtimeDefined:
+            'hook_helper T 00000000 00000004\n'
+            'app_crt_sym T 00000000 00000004\n',
+      );
+      expect(built.sharedLibraries.map((s) => s.fileName).toList(), [
+        'libhook.so',
+        'libproj.so',
+      ]);
+      final exportsAsm = File(
+        p.join(built.application.parent.path, 'work', 'exports.S'),
+      ).readAsStringSync();
+      expect(exportsAsm, contains('app_crt_sym'));
+      expect(exportsAsm, isNot(contains('hook_helper')));
+
+      // (b) Missing companion DT_NEEDED fails buildCtrApplication.
+      await expectLater(
+        runMergedCase(
+          readelfNeeded: const {
+            'libproj.so': ['libhook.so', 'libgone.so'],
+            'libhook.so': [],
+          },
+          nmDynamicDefined: const {},
+          nmDynamicUndefined: const {},
+        ),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            contains('libgone.so'),
+          ),
+        ),
+      );
+
+      // (c) Cross-boundary project <-> hook cycle fails buildCtrApplication.
+      await expectLater(
+        runMergedCase(
+          readelfNeeded: const {
+            'libproj.so': ['libhook.so'],
+            'libhook.so': ['libproj.so'],
+          },
+          nmDynamicDefined: const {},
+          nmDynamicUndefined: const {},
+        ),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            contains('Cyclic DT_NEEDED'),
+          ),
+        ),
+      );
+    });
+
     test(
       'hooks reject duplicate/oversized .so, missing ctr-cc-wrapper (exit 78), '
       'wrap sourceBuildHint, and refuse symlinked hook/ and hook/build.dart',
@@ -1651,6 +2694,41 @@ dartbrew:
               outFile.writeAsStringSync(
                 jsonEncode({
                   'assets': [entry, entry],
+                }),
+              );
+            }),
+            runToolOutput: okReadelf,
+          ),
+          throwsFormatException,
+        );
+
+        // Banned host .so filename rejected by hooks.
+        final workBanned = Directory(p.join(temp.path, 'w-banned'))
+          ..createSync();
+        await expectLater(
+          runCtrBuildHooks(
+            sdk: noWrapperSdk,
+            toolchain: toolchain,
+            packageConfig: pkgCfg,
+            projectRoot: temp,
+            nativeConfig: const CtrNativeConfig(),
+            work: workBanned,
+            compilerWrapperExecutable: wrapperBin,
+            run: hookRunner(workBanned, (outFile) {
+              final so = File(p.join(outFile.parent.path, 'libc.so.6'))
+                ..writeAsStringSync('bad');
+              outFile.writeAsStringSync(
+                jsonEncode({
+                  'assets': [
+                    {
+                      'type': 'code_assets/code',
+                      'encoding': {
+                        'id': 'package:sqlite3/banned.dart',
+                        'file': so.path,
+                        'link_mode': {'type': 'dynamic_loading_bundle'},
+                      },
+                    },
+                  ],
                 }),
               );
             }),

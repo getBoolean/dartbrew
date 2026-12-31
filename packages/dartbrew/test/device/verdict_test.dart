@@ -343,4 +343,211 @@ void main() {
       }
     });
   });
+
+  group('sink-only control events', () {
+    final identity = vectors.first.identity;
+
+    test(
+      'vm_service and isolate_state are emitted by addEvent without touching output',
+      () {
+        final accumulator = VerdictAccumulator(runIdentityFrom(identity));
+        final parser = RuntimeLineParser();
+        final lines = [
+          vectors.first.lines.first,
+          line({
+            ...record(identity, 'vm_service'),
+            'uri': 'http://127.0.0.1:8181/token/',
+          }),
+          line({...record(identity, 'isolate_state'), 'state': 'running'}),
+          line({...record(identity, 'output'), 'text': 'hello'}),
+          line({...record(identity, 'isolate_state'), 'state': 'idle'}),
+          line({...record(identity, 'isolate_state'), 'state': 'crashed'}),
+          line({
+            ...record(identity, 'assert'),
+            'name': 'cleanup',
+            'status': 'pass',
+          }),
+          line({
+            ...record(identity, 'terminal'),
+            'outcome': 'pass',
+            'assertions': 1,
+          }),
+        ];
+        final events = [
+          for (final parsed in parser.feed(
+            utf8.encode('${lines.join('\n')}\n'),
+          ))
+            ?accumulator.addEvent(parsed),
+        ];
+        expect(events.length, 5);
+        expect(
+          (events[0] as VmServiceEvent).uri,
+          'http://127.0.0.1:8181/token/',
+        );
+        expect(
+          (events[1] as IsolateStateEvent).state,
+          IsolateLifecycleState.running,
+        );
+        expect((events[2] as OutputEvent).record.text, 'hello');
+        expect(
+          (events[3] as IsolateStateEvent).state,
+          IsolateLifecycleState.idle,
+        );
+        expect(
+          (events[4] as IsolateStateEvent).state,
+          IsolateLifecycleState.crashed,
+        );
+
+        final verdict = accumulator.finish();
+        expect(verdict.outcome, Outcome.pass);
+        expect(verdict.output, ['hello']);
+      },
+    );
+
+    test(
+      'rejects vm_service and isolate_state before begin or after terminal',
+      () {
+        final beforeBeginVm = verdictOf(identity, [
+          journalBytes([
+            line({
+              ...record(identity, 'vm_service'),
+              'uri': 'http://127.0.0.1:8181/token/',
+            }),
+          ]),
+        ]);
+        expect(beforeBeginVm.outcome, Outcome.incomplete);
+        expect(beforeBeginVm.reason, 'record before begin');
+
+        final beforeBeginState = verdictOf(identity, [
+          journalBytes([
+            line({...record(identity, 'isolate_state'), 'state': 'running'}),
+          ]),
+        ]);
+        expect(beforeBeginState.outcome, Outcome.incomplete);
+        expect(beforeBeginState.reason, 'record before begin');
+
+        final afterTerminal = verdictOf(identity, [
+          journalBytes([
+            vectors.first.lines.first,
+            line({
+              ...record(identity, 'assert'),
+              'name': 'cleanup',
+              'status': 'pass',
+            }),
+            line({
+              ...record(identity, 'terminal'),
+              'outcome': 'pass',
+              'assertions': 1,
+            }),
+            line({
+              ...record(identity, 'vm_service'),
+              'uri': 'http://127.0.0.1:8181/token/',
+            }),
+          ]),
+        ]);
+        expect(afterTerminal.outcome, Outcome.incomplete);
+        expect(afterTerminal.reason, 'record after terminal');
+      },
+    );
+
+    test(
+      'rejects malformed vm_service uri and invalid isolate_state values',
+      () {
+        for (final badUri in [null, '', 42]) {
+          final verdict = verdictOf(identity, [
+            journalBytes([
+              vectors.first.lines.first,
+              line({...record(identity, 'vm_service'), 'uri': badUri}),
+            ]),
+          ]);
+          expect(verdict.outcome, Outcome.incomplete, reason: 'uri=$badUri');
+        }
+        for (final badState in [null, '', 'paused', 1]) {
+          final verdict = verdictOf(identity, [
+            journalBytes([
+              vectors.first.lines.first,
+              line({...record(identity, 'isolate_state'), 'state': badState}),
+            ]),
+          ]);
+          expect(
+            verdict.outcome,
+            Outcome.incomplete,
+            reason: 'state=$badState',
+          );
+        }
+      },
+    );
+
+    test('validates tls_sha256 pairing with vm_service URI scheme', () {
+      final validPin = 'a' * 64;
+      final acc = VerdictAccumulator(runIdentityFrom(identity));
+      final parser = RuntimeLineParser();
+      final lines = [
+        vectors.first.lines.first,
+        line({
+          ...record(identity, 'vm_service'),
+          'uri': 'https://127.0.0.1:8181/tok/',
+          'tls_sha256': validPin,
+        }),
+      ];
+      final events = [
+        for (final parsed in parser.feed(utf8.encode('${lines.join('\n')}\n')))
+          ?acc.addEvent(parsed),
+      ];
+      expect(events, hasLength(1));
+      final event = events.single as VmServiceEvent;
+      expect(event.uri, 'https://127.0.0.1:8181/tok/');
+      expect(event.tlsSha256, validPin);
+
+      // https/wss without tls_sha256 rejected.
+      for (final uri in [
+        'https://127.0.0.1:8181/tok/',
+        'wss://127.0.0.1:8181/tok/ws',
+      ]) {
+        final verdict = verdictOf(identity, [
+          journalBytes([
+            vectors.first.lines.first,
+            line({...record(identity, 'vm_service'), 'uri': uri}),
+          ]),
+        ]);
+        expect(verdict.outcome, Outcome.incomplete, reason: uri);
+        expect(verdict.reason, 'missing vm_service tls_sha256');
+      }
+
+      // http/ws with tls_sha256 rejected.
+      for (final uri in [
+        'http://127.0.0.1:8181/tok/',
+        'ws://127.0.0.1:8181/tok/ws',
+      ]) {
+        final verdict = verdictOf(identity, [
+          journalBytes([
+            vectors.first.lines.first,
+            line({
+              ...record(identity, 'vm_service'),
+              'uri': uri,
+              'tls_sha256': validPin,
+            }),
+          ]),
+        ]);
+        expect(verdict.outcome, Outcome.incomplete, reason: uri);
+        expect(verdict.reason, 'unexpected vm_service tls_sha256');
+      }
+
+      // Invalid tls_sha256 format rejected.
+      for (final badPin in [null, '', 'A' * 64, 'a' * 63, 42]) {
+        final verdict = verdictOf(identity, [
+          journalBytes([
+            vectors.first.lines.first,
+            line({
+              ...record(identity, 'vm_service'),
+              'uri': 'https://127.0.0.1:8181/tok/',
+              'tls_sha256': badPin,
+            }),
+          ]),
+        ]);
+        expect(verdict.outcome, Outcome.incomplete, reason: 'pin=$badPin');
+        expect(verdict.reason, 'invalid vm_service tls_sha256');
+      }
+    });
+  });
 }

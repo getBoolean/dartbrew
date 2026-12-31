@@ -59,7 +59,17 @@ final class _Run {
 
   /// The fake Azahar process, if one was started.
   final Process? azahar;
-  _Run(this.code, this.out, this.err, this.hostPort, this.azahar);
+
+  /// Lines captured from `ctr-runtime-run.cfg` when Azahar was launched.
+  final List<String>? cfgAtLaunch;
+  _Run(
+    this.code,
+    this.out,
+    this.err,
+    this.hostPort,
+    this.azahar,
+    this.cfgAtLaunch,
+  );
 }
 
 Future<int> _freeTcpPort() async {
@@ -89,6 +99,8 @@ Future<_Run> _run(
   final out = StringBuffer();
   final err = StringBuffer();
   Process? azahar;
+  List<String>? cfgAtLaunch;
+  final sdmcFromEnv = environment['DARTBREW_AZAHAR_SDMC'];
   final runner = CommandRunner<int>('dartbrew', '')
     ..addCommand(
       runCommand(
@@ -101,6 +113,15 @@ Future<_Run> _run(
               environment,
               mode = ProcessStartMode.normal,
             }) async {
+              if (p.basename(executable) == 'azahar.dart' &&
+                  sdmcFromEnv != null) {
+                final cfgFile = File(
+                  p.join(sdmcFromEnv, 'ctr-runtime-run.cfg'),
+                );
+                if (cfgFile.existsSync()) {
+                  cfgAtLaunch = cfgFile.readAsLinesSync();
+                }
+              }
               final process = await startBuildStub(
                 executable,
                 arguments,
@@ -130,7 +151,14 @@ Future<_Run> _run(
     'azahar',
     ...args,
   ]);
-  return _Run(code, out.toString(), err.toString(), hostPort, azahar);
+  return _Run(
+    code,
+    out.toString(),
+    err.toString(),
+    hostPort,
+    azahar,
+    cfgAtLaunch,
+  );
 }
 
 /// Expects [process] to have been terminated rather than left running.
@@ -514,7 +542,9 @@ void main() {
     expect(r.out, 'hello:42\n');
     expect(r.err, contains('in Azahar'));
     await _expectClosed(r.azahar);
-    final cfg = File(p.join(sdmc, 'ctr-runtime-run.cfg')).readAsLinesSync();
+    // AzaharDevice.dispose() removes ctr-runtime-run.cfg after the run.
+    expect(File(p.join(sdmc, 'ctr-runtime-run.cfg')).existsSync(), isFalse);
+    final cfg = r.cfgAtLaunch ?? fail('ctr-runtime-run.cfg was not captured');
     expect(cfg.map((l) => l.split('=').first), [
       'schema',
       'run_id',
@@ -525,10 +555,12 @@ void main() {
       'build_id',
       'environment',
       'host',
+      'host_tls',
     ]);
     expect(cfg.first, 'schema=2');
     expect(cfg[7], 'environment=azahar');
-    expect(cfg.last, 'host=127.0.0.1:${r.hostPort}');
+    expect(cfg[8], 'host=127.0.0.1:${r.hostPort}');
+    expect(cfg[9], matches(RegExp(r'^host_tls=[0-9a-f]{64}$')));
     expect(cfg[3], 'mode=aot');
     final runId = cfg[1].split('=').last;
     expect(azahar.appArgument, p.join(sdmc, 'dartbrew-azahar', '$runId.3dsx'));
@@ -693,6 +725,7 @@ void main() {
         device.launch(app, badId, 17491),
         throwsA(isA<DartbrewException>()),
       );
+      expect(File(p.join(sdmc, 'ctr-runtime-run.cfg')).existsSync(), isFalse);
 
       final goodId = RunIdentity(
         schema: 2,
@@ -758,6 +791,10 @@ void main() {
         ).launch(app, goodId, 17491),
         throwsA(isA<DartbrewException>()),
       );
+      expect(
+        File(p.join(symAppSdmc, 'ctr-runtime-run.cfg')).existsSync(),
+        isFalse,
+      );
 
       final symCfgSdmc = _mkdir(p.join(dir.path, 'sym-cfg-sdmc'));
       final symCfgPath = p.join(symCfgSdmc, 'ctr-runtime-run.cfg');
@@ -785,6 +822,10 @@ void main() {
             sdmc: symLogSdmc,
           ).launch(app, goodId, 17491),
           throwsA(isA<DartbrewException>()),
+        );
+        expect(
+          File(p.join(symLogSdmc, 'ctr-runtime-run.cfg')).existsSync(),
+          isFalse,
         );
       }
     });
@@ -832,6 +873,7 @@ void main() {
       await sub.cancel();
       if (!exitCompleter.isCompleted) exitCompleter.complete(0);
       await device.dispose();
+      expect(File(p.join(sdmc, 'ctr-runtime-run.cfg')).existsSync(), isFalse);
       expect(String.fromCharCodes(chunks), 'short\n');
     });
   });

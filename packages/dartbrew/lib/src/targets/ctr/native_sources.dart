@@ -91,6 +91,7 @@ Future<CompiledNativeSources> compileProjectNativeSources({
   required Future<String> Function(String toolName, List<String> arguments)
   runToolOutput,
   List<String> extraIncludeDirs = const [],
+  List<StagedSharedLibrary> extraSharedLibraries = const [],
   String? failureAdvice,
 }) async {
   if (config.sources.isEmpty && config.sharedLibraries.isEmpty) {
@@ -176,8 +177,54 @@ Future<CompiledNativeSources> compileProjectNativeSources({
   }
 
   final sharedLibs = <StagedSharedLibrary>[];
-  for (var s = 0; s < config.sharedLibraries.length; s++) {
-    final spec = config.sharedLibraries[s];
+  Directory? depsDir;
+  final extraNames = <String>{};
+  if (extraSharedLibraries.isNotEmpty) {
+    final depsPath = p.join(outDir.path, 'deps');
+    final existingType = FileSystemEntity.typeSync(
+      depsPath,
+      followLinks: false,
+    );
+    if (existingType == FileSystemEntityType.directory) {
+      Directory(depsPath).deleteSync(recursive: true);
+    } else if (existingType != FileSystemEntityType.notFound) {
+      throw FormatException(
+        'Expected shared library dependency directory or absent path: '
+        '$depsPath',
+      );
+    }
+    depsDir = Directory(depsPath)..createSync(recursive: true);
+    final seenExtraLower = <String>{};
+    for (final lib in extraSharedLibraries) {
+      if (!isValidCtrSharedLibraryName(lib.fileName) ||
+          isBannedHostSharedLibrary(lib.fileName)) {
+        throw FormatException(
+          'Invalid extra shared library name "${lib.fileName}".',
+        );
+      }
+      if (!seenExtraLower.add(lib.fileName.toLowerCase())) {
+        throw FormatException(
+          'Duplicate extra shared library name "${lib.fileName}" '
+          '(case-insensitive).',
+        );
+      }
+      if (FileSystemEntity.typeSync(lib.file.path, followLinks: false) !=
+          FileSystemEntityType.file) {
+        throw FormatException(
+          'Extra shared library "${lib.fileName}" is missing or not a regular '
+          'file: ${lib.file.path}',
+        );
+      }
+      lib.file.copySync(p.join(depsDir.path, lib.fileName));
+      extraNames.add(lib.fileName);
+    }
+  }
+  final orderedSpecs = _topologicallySortSharedLibraries(
+    config.sharedLibraries,
+    extraNames,
+  );
+  for (var s = 0; s < orderedSpecs.length; s++) {
+    final spec = orderedSpecs[s];
     final shlibDir = Directory(p.join(outDir.path, 'shlib_$s'))
       ..createSync(recursive: true);
     final shlibObjs = <String>[];
@@ -219,7 +266,30 @@ Future<CompiledNativeSources> compileProjectNativeSources({
     final soFile = File(p.join(outDir.path, spec.fileName));
     await run(
       'gcc',
-      [...toolchain.sharedLibraryLinkFlags, ...shlibObjs, '-o', soFile.path],
+      [
+        ...toolchain.sharedLibraryLinkFlags,
+        '-Wl,-soname,${spec.fileName}',
+        ...shlibObjs,
+        if (spec.dependsOn.isNotEmpty) ...[
+          '-L${outDir.path}',
+          '-Xlinker',
+          '-rpath-link',
+          '-Xlinker',
+          outDir.path,
+          if (depsDir != null) ...[
+            '-L${depsDir.path}',
+            '-Xlinker',
+            '-rpath-link',
+            '-Xlinker',
+            depsDir.path,
+          ],
+          '-Wl,--allow-shlib-undefined',
+          '-Wl,--no-as-needed',
+          for (final dep in spec.dependsOn) '-l:$dep',
+        ],
+        '-o',
+        soFile.path,
+      ],
       'link-shlib-$s',
       executable: toolchain.devkitPro.tool('gcc'),
       failureAdvice: failureAdvice,
@@ -254,6 +324,80 @@ Future<CompiledNativeSources> compileProjectNativeSources({
     dependencies: List.unmodifiable(dependencies.toList()..sort()),
     hasCompleteDependencies: hasCompleteDependencies,
   );
+}
+
+List<SharedLibrarySpec> _topologicallySortSharedLibraries(
+  List<SharedLibrarySpec> specs,
+  Set<String> extraNames,
+) {
+  if (specs.isEmpty) return const [];
+  final byName = {for (final spec in specs) spec.fileName: spec};
+  final inDegree = <String, int>{for (final spec in specs) spec.fileName: 0};
+  final dependents = <String, List<String>>{
+    for (final spec in specs) spec.fileName: <String>[],
+  };
+
+  for (final spec in specs) {
+    final seenDeps = <String>{};
+    for (final dep in spec.dependsOn) {
+      if (!seenDeps.add(dep)) continue;
+      if (byName.containsKey(dep)) {
+        inDegree[spec.fileName] = inDegree[spec.fileName]! + 1;
+        dependents[dep]!.add(spec.fileName);
+      } else if (!extraNames.contains(dep)) {
+        throw FormatException(
+          'Shared library "${spec.fileName}" depends on "$dep", which is not '
+          'declared in this project or provided by build hooks.',
+        );
+      }
+    }
+  }
+
+  final ready = [
+    for (final spec in specs)
+      if (inDegree[spec.fileName] == 0) spec.fileName,
+  ]..sort();
+  final ordered = <SharedLibrarySpec>[];
+  while (ready.isNotEmpty) {
+    final current = ready.removeAt(0);
+    ordered.add(byName[current]!);
+    for (final dependent in dependents[current]!) {
+      final remaining = inDegree[dependent]! - 1;
+      inDegree[dependent] = remaining;
+      if (remaining == 0) {
+        ready.add(dependent);
+        ready.sort();
+      }
+    }
+  }
+
+  if (ordered.length != specs.length) {
+    final color = <String, int>{};
+    final stack = <String>[];
+    void findCycle(String name) {
+      color[name] = 1;
+      stack.add(name);
+      for (final dep in byName[name]!.dependsOn) {
+        if (!byName.containsKey(dep)) continue;
+        final state = color[dep] ?? 0;
+        if (state == 1) {
+          final cycle = [...stack.sublist(stack.indexOf(dep)), dep];
+          throw FormatException(
+            'Cyclic shared library dependency: ${cycle.join(' -> ')}.',
+          );
+        }
+        if (state == 0) findCycle(dep);
+      }
+      stack.removeLast();
+      color[name] = 2;
+    }
+
+    for (final spec in specs) {
+      if ((color[spec.fileName] ?? 0) == 0) findCycle(spec.fileName);
+    }
+    throw const FormatException('Cyclic shared library dependency detected.');
+  }
+  return ordered;
 }
 
 bool _isCppSource(String path) => switch (p.extension(path).toLowerCase()) {

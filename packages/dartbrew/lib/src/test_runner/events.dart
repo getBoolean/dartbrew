@@ -9,6 +9,11 @@ const testEventMarker = 'DARTBREW_TEST ';
 /// run never reached. It is never passed on to the JSON reporter.
 const planEventType = 'dartbrew.plan';
 
+/// The device-only event emitted when a test begins a retry attempt after an
+/// error under the same test ID, so the host clears buffered errors from the
+/// failed attempt. It is never passed on to the JSON reporter.
+const retryEventType = 'dartbrew.retry';
+
 /// One piece of a test program's output.
 sealed class TestOutput {
   const TestOutput();

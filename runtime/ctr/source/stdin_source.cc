@@ -16,4 +16,10 @@ intptr_t StdinSource::Read(uint8_t* buffer, intptr_t length) {
   start_ += count;
   return static_cast<intptr_t>(count);
 }
+void StdinSource::Reset() {
+  Lock lock(reading_);
+  start_ = 0;
+  end_ = 0;
+  source_.ResetReading();
+}
 }  // namespace ctr

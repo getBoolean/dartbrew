@@ -287,6 +287,48 @@ static bool DecodeArgs(std::string_view encoded, std::vector<std::string>* out) 
   std::string decoded;
   return DecodeBase64Url(encoded, &decoded) && DecodeJsonStringArray(decoded, out);
 }
+static bool ResolveHybridPeerArg(RunConfig* run) {
+  if (!run || run->args.empty()) return true;
+  std::string& last = run->args.back();
+  static constexpr std::string_view kPeerPrefix = "--dartbrew-hybrid=peer:";
+  if (last.size() <= kPeerPrefix.size() ||
+      last.compare(0, kPeerPrefix.size(), kPeerPrefix) != 0 ||
+      last.find('\0') != std::string::npos) {
+    return true;
+  }
+  const size_t port_start = kPeerPrefix.size();
+  const size_t port_end = last.find(':', port_start);
+  if (port_end == std::string::npos || port_end == port_start ||
+      last[port_start] == '0') {
+    return true;
+  }
+  uint16_t port = 0;
+  if (!Port(last.substr(port_start, port_end - port_start).c_str(), &port)) {
+    return true;
+  }
+  const size_t token_start = port_end + 1;
+  if (last.size() < token_start + 64 ||
+      !Hex(last.substr(token_start, 64), 64)) {
+    return true;
+  }
+  const size_t after_token = token_start + 64;
+  if (after_token != last.size()) {
+    if (last.size() != after_token + 1 + 64 || last[after_token] != ':' ||
+        !Hex(last.substr(after_token + 1, 64), 64)) {
+      return true;
+    }
+  }
+  if (!run->host ||
+      (run->address[0] | run->address[1] | run->address[2] | run->address[3]) ==
+          0) {
+    return false;
+  }
+  char ip[16];
+  snprintf(ip, sizeof(ip), "%u.%u.%u.%u", run->address[0], run->address[1],
+           run->address[2], run->address[3]);
+  last.replace(18, 4, ip);
+  return true;
+}
 bool ReadConfig(FILE* config, RunConfig* run) {
   *run = RunConfig();
   if (!config) return false;
@@ -301,10 +343,15 @@ bool ReadConfig(FILE* config, RunConfig* run) {
     bool seen_args = false;
     for (;;) {
       const LineStatus status = ReadLine(config, &line);
-      if (status == LineStatus::eof) return true;
+      if (status == LineStatus::eof) return ResolveHybridPeerArg(run);
       if (status == LineStatus::error) return false;
       if (!run->host && !seen_args && line.rfind("host=", 0) == 0) {
         if (!Host(line.c_str() + 5, run)) return false;
+      } else if (run->host && run->host_tls_sha256.empty() && !seen_args &&
+                 line.rfind("host_tls=", 0) == 0) {
+        const std::string value = line.substr(9);
+        if (!Hex(value, 64)) return false;
+        run->host_tls_sha256 = value;
       } else if (!seen_args && line.rfind("args=", 0) == 0) {
         if (!DecodeArgs(std::string_view(line).substr(5), &run->args)) return false;
         seen_args = true;
@@ -313,13 +360,21 @@ bool ReadConfig(FILE* config, RunConfig* run) {
       }
     }
   }
-  return ReadLine(config, &line) == LineStatus::eof;
+  return ReadLine(config, &line) == LineStatus::eof &&
+         ResolveHybridPeerArg(run);
 }
 ArgIdentity ReadArgs(int argc, char** argv, const BuildIdentity& build,
                      const uint8_t link_host[4], RunConfig* run) {
   *run = RunConfig();
-  static const char kRun[] = "--ctr-run=", kPort[] = "--ctr-host-port=", kArgs[] = "--ctr-args=";
+  static const char kRun[] = "--ctr-run=", kPort[] = "--ctr-host-port=",
+                    kHostTls[] = "--ctr-host-tls=",
+                    kArgs[] = "--ctr-args=",
+                    kVmService[] = "--ctr-vm-service=",
+                    kStayResident[] = "--ctr-stay-resident";
   bool seen[kIdentityCount] = {}, any = false, port = false, has_args = false;
+  bool has_host_tls = false;
+  bool vm_service_enabled = false, vm_service_stay = false;
+  uint16_t vm_service_port = 0;
   for (int i = 1; i < argc; ++i) {
     const char* token = argv[i];
     if (strncmp(token, "--ctr-", 6)) continue;
@@ -329,11 +384,34 @@ ArgIdentity ReadArgs(int argc, char** argv, const BuildIdentity& build,
       port = true;
       continue;
     }
+    if (!strncmp(token, kHostTls, sizeof(kHostTls) - 1)) {
+      const std::string value = token + sizeof(kHostTls) - 1;
+      if (has_host_tls || !Hex(value, 64)) return ArgIdentity::invalid;
+      has_host_tls = true;
+      run->host_tls_sha256 = value;
+      continue;
+    }
     if (!strncmp(token, kArgs, sizeof(kArgs) - 1)) {
       if (has_args || !DecodeArgs(token + sizeof(kArgs) - 1, &run->args)) {
         return ArgIdentity::invalid;
       }
       has_args = true;
+      continue;
+    }
+    if (!strncmp(token, kVmService, sizeof(kVmService) - 1)) {
+      const char* value = token + sizeof(kVmService) - 1;
+      unsigned long parsed = 0;
+      if (vm_service_enabled ||
+          !Number(value, value + strlen(value), 5, 65535, 0, &parsed)) {
+        return ArgIdentity::invalid;
+      }
+      vm_service_enabled = true;
+      vm_service_port = static_cast<uint16_t>(parsed);
+      continue;
+    }
+    if (!strcmp(token, kStayResident)) {
+      if (vm_service_stay) return ArgIdentity::invalid;
+      vm_service_stay = true;
       continue;
     }
     if (strncmp(token, kRun, sizeof(kRun) - 1)) return ArgIdentity::invalid;
@@ -361,6 +439,14 @@ ArgIdentity ReadArgs(int argc, char** argv, const BuildIdentity& build,
   } else {
     run->port = 0;
   }
+  if (!run->host_tls_sha256.empty() && !run->host) return ArgIdentity::invalid;
+  if (vm_service_stay && !vm_service_enabled) return ArgIdentity::invalid;
+  if (vm_service_enabled) {
+    if (run->mode == "aot" || !run->host) return ArgIdentity::invalid;
+    run->vm_service = {true, vm_service_port, vm_service_stay,
+                       !run->host_tls_sha256.empty()};
+  }
+  if (!ResolveHybridPeerArg(run)) return ArgIdentity::invalid;
   return ArgIdentity::ok;
 }
 // Strict dotted-decimal IPv4 without leading zeros or trailing characters.
@@ -419,6 +505,10 @@ void Report::EmitLocked(const std::string& record) {
   }
   if (sink_ && !sink_->Write(line.data(), line.size())) sink_ = nullptr;
 }
+void Report::EmitSinkOnlyLocked(const std::string& record) {
+  const std::string line = "CTR_RUNTIME " + record + "\n";
+  if (sink_ && !sink_->Write(line.data(), line.size())) sink_ = nullptr;
+}
 void Report::Attach(Sink* sink) {
   Lock lock(mutex_);
   sink_ = sink;
@@ -426,6 +516,25 @@ void Report::Attach(Sink* sink) {
 void Report::Keepalive() {
   Lock lock(mutex_);
   if (sink_ && !sink_->Write("\n", 1)) sink_ = nullptr;
+}
+void Report::VmService(std::string_view uri, std::string_view tls_sha256) {
+  Lock lock(mutex_);
+  if (!active_ || ended_) return;
+  FlushStdioLocked();
+  std::string record = "{\"event\":\"vm_service\",\"run_id\":" + Quote(run_) +
+                       ",\"uri\":" + Quote(uri);
+  if (!tls_sha256.empty()) {
+    record += ",\"tls_sha256\":" + Quote(tls_sha256);
+  }
+  record += "}";
+  EmitSinkOnlyLocked(record);
+}
+void Report::IsolateState(std::string_view state) {
+  Lock lock(mutex_);
+  if (!active_ || ended_) return;
+  FlushStdioLocked();
+  EmitSinkOnlyLocked("{\"event\":\"isolate_state\",\"run_id\":" + Quote(run_) +
+                     ",\"state\":" + Quote(state) + "}");
 }
 bool Report::Begin(const RunConfig& run, FILE* journal, const BuildIdentity& build,
                    const std::string& notice, bool external_kernel) {

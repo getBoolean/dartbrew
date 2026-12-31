@@ -349,6 +349,7 @@ final class _SdkAssembler {
           name != platform &&
           !name.startsWith('$sourceRoot/') &&
           !name.startsWith('hook-sources/') &&
+          !name.startsWith('ctr-sdk-lib/') &&
           !name.startsWith('source-notices/')) {
         throw FormatException('Unexpected runtime bundle member $name');
       }

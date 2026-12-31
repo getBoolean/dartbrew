@@ -8,6 +8,7 @@ import '../../sdk/devkitpro.dart';
 import '../../sdk/sdk.dart' show fileDigest;
 import 'elf_audit.dart';
 import 'native_config.dart' show ctrSymbolNamePattern;
+import 'native_sources.dart' show StagedSharedLibrary;
 
 /// Fixed process C runtime symbols exported unconditionally by
 /// `ResolveProcessSymbol` in `runtime/ctr/source/loader.cc`.
@@ -185,22 +186,37 @@ Future<Set<String>> collectDefinedSymbols(
   return symbols;
 }
 
-/// Queries `arm-none-eabi-nm` for undefined symbols of [sharedLibraryPaths].
-Future<Set<String>> collectUndefinedSymbols(
-  Iterable<String> sharedLibraryPaths,
+/// Queries `arm-none-eabi-nm` for dynamic global symbols defined by [path].
+Future<Set<String>> collectDynamicDefinedSymbols(
+  String path,
   Future<String> Function(String toolName, List<String> arguments) runTool,
 ) async {
-  final symbols = <String>{};
-  for (final path in sharedLibraryPaths) {
-    final output = await runTool('nm', ['-u', path]);
-    symbols.addAll(parseUndefinedElfSymbols(output));
-  }
-  return symbols;
+  final output = await runTool('nm', [
+    '-D',
+    '-g',
+    '--defined-only',
+    '--format=posix',
+    path,
+  ]);
+  return parseDefinedElfSymbols(output);
+}
+
+/// Queries `arm-none-eabi-nm` for dynamic undefined symbols of [path].
+Future<Set<String>> collectDynamicUndefinedSymbols(
+  String path,
+  Future<String> Function(String toolName, List<String> arguments) runTool,
+) async {
+  final output = await runTool('nm', ['-D', '-u', path]);
+  return parseUndefinedElfSymbols(output);
 }
 
 /// Builds the CTR exported symbol table (`exports.S` -> `exports.o`) when
 /// [projectAndHookElfs], [explicitExports], [kernelNativeSymbols], or
-/// [sharedLibraryPaths] require native symbol resolution.
+/// [sharedLibraries] require native symbol resolution.
+///
+/// Subtracts symbols provided by transitive `DT_NEEDED` companion `.so`s from
+/// each shared library's dynamic undefined imports so companion-to-companion
+/// symbols are not unnecessarily exported from the application binary.
 ///
 /// Reuses [projectDefined] inside `availableLinkSymbols` to avoid scanning
 /// project objects and hook archives twice.
@@ -208,7 +224,8 @@ Future<({String? objectPath, String? assemblySha256})> buildCtrExportTable({
   required List<String> projectAndHookElfs,
   required List<String> explicitExports,
   required Set<String> kernelNativeSymbols,
-  required List<String> sharedLibraryPaths,
+  required List<StagedSharedLibrary> sharedLibraries,
+  Map<String, List<String>> sharedLibraryDeps = const {},
   required String runtimeArchive,
   required String ioArchive,
   required DevkitPro devkitPro,
@@ -222,10 +239,38 @@ Future<({String? objectPath, String? assemblySha256})> buildCtrExportTable({
     projectAndHookElfs,
     runToolOutput,
   );
-  final shlibImports = await collectUndefinedSymbols(
-    sharedLibraryPaths,
-    runToolOutput,
-  );
+  final byName = {for (final lib in sharedLibraries) lib.fileName: lib};
+  final dynamicDefinedCache = <String, Set<String>>{};
+  Future<Set<String>> dynamicDefinedFor(String fileName) async {
+    final cached = dynamicDefinedCache[fileName];
+    if (cached != null) return cached;
+    final lib = byName[fileName];
+    if (lib == null) return const {};
+    final defined = await collectDynamicDefinedSymbols(
+      lib.file.path,
+      runToolOutput,
+    );
+    dynamicDefinedCache[fileName] = defined;
+    return defined;
+  }
+
+  final shlibImports = <String>{};
+  for (final lib in sharedLibraries) {
+    final undefs = await collectDynamicUndefinedSymbols(
+      lib.file.path,
+      runToolOutput,
+    );
+    final providedByDeps = <String>{};
+    final visited = <String>{lib.fileName};
+    final pending = <String>[...?sharedLibraryDeps[lib.fileName]];
+    while (pending.isNotEmpty) {
+      final dep = pending.removeLast();
+      if (!visited.add(dep)) continue;
+      providedByDeps.addAll(await dynamicDefinedFor(dep));
+      pending.addAll(sharedLibraryDeps[dep] ?? const []);
+    }
+    shlibImports.addAll(undefs.difference(providedByDeps));
+  }
   final systemArchives = <String>[
     runtimeArchive,
     ioArchive,
@@ -246,7 +291,7 @@ Future<({String? objectPath, String? assemblySha256})> buildCtrExportTable({
     kernelNativeSymbols: kernelNativeSymbols,
     sharedLibraryImports: shlibImports,
     availableLinkSymbols: availableSymbols,
-    includeBaseline: sharedLibraryPaths.isNotEmpty,
+    includeBaseline: sharedLibraries.isNotEmpty,
   );
   if (exportedSymbols.isEmpty) {
     return (objectPath: null, assemblySha256: null);

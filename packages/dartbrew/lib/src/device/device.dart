@@ -1,12 +1,16 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 
 import '../errors.dart';
+import '../hot_reload/vm_service_uri.dart';
 import 'run_identity.dart';
 import 'stream.dart';
+import 'tls_session.dart';
 import 'verdict.dart';
 
 /// A device that `run` and `test` start an app on: a console or an emulator.
@@ -78,7 +82,236 @@ final class RunResult {
   /// [exitFor]).
   final RunExit exit;
 
-  const RunResult(this.verdict, this.exit, this.streamEnd);
+  /// Whether device teardown (such as a paired-link return receipt) succeeded.
+  final bool returnConfirmed;
+
+  /// Teardown error message when [returnConfirmed] is `false`.
+  final String? cleanupError;
+
+  const RunResult(
+    this.verdict,
+    this.exit,
+    this.streamEnd, {
+    this.returnConfirmed = true,
+    this.cleanupError,
+  });
+}
+
+/// Bidirectional byte connection over an accepted host-listener peer
+/// (plaintext [RawSocket] or TLS [RawSecureSocket]).
+abstract interface class PeerConnection {
+  /// Incoming bytes from the peer; closes after peer EOF or [destroy].
+  Stream<Uint8List> get stream;
+
+  /// Enqueues raw [bytes] for delivery to the peer.
+  void add(List<int> bytes);
+
+  /// Encodes [text] as UTF-8 and enqueues it for delivery to the peer.
+  void write(String text);
+
+  /// Closes the write side once queued bytes finish flushing.
+  void closeWrite();
+
+  /// Immediately aborts the underlying socket and closes [stream]. Idempotent.
+  void destroy();
+}
+
+/// [PeerConnection] backed by a [RawSocket] (including [RawSecureSocket]).
+final class RawPeerConnection implements PeerConnection {
+  final RawSocket _raw;
+  final _writeQueue = Queue<Uint8List>();
+  late final StreamController<Uint8List> _controller;
+  StreamSubscription<RawSocketEvent>? _subscription;
+  var _wantCloseWrite = false;
+  var _writeClosed = false;
+  var _readClosed = false;
+  var _destroyed = false;
+
+  RawPeerConnection(this._raw) {
+    try {
+      _raw.writeEventsEnabled = false;
+    } on Object {
+      // Underlying socket may already be closed.
+    }
+    _controller = StreamController<Uint8List>(
+      onListen: _start,
+      onPause: () {
+        if (_destroyed) return;
+        try {
+          _raw.readEventsEnabled = false;
+        } on Object {
+          // Underlying socket may already be closed.
+        }
+      },
+      onResume: () {
+        if (_destroyed) return;
+        try {
+          _raw.readEventsEnabled = true;
+        } on Object {
+          // Underlying socket may already be closed.
+        }
+        scheduleMicrotask(_drainRead);
+      },
+      onCancel: destroy,
+    );
+  }
+
+  @override
+  Stream<Uint8List> get stream => _controller.stream;
+
+  void _start() {
+    if (_destroyed) return;
+    _subscription = _raw.listen(
+      _onEvent,
+      onError: (Object error, StackTrace stack) {
+        if (!_controller.isClosed) _controller.addError(error, stack);
+        destroy();
+      },
+      onDone: destroy,
+      cancelOnError: true,
+    );
+    scheduleMicrotask(_drainRead);
+  }
+
+  void _onEvent(RawSocketEvent event) {
+    if (_destroyed) return;
+    switch (event) {
+      case RawSocketEvent.read:
+        _drainRead();
+      case RawSocketEvent.readClosed:
+        _readClosed = true;
+        _drainRead();
+      case RawSocketEvent.write:
+        _flushWrite();
+      case RawSocketEvent.closed:
+        _readClosed = true;
+        _drainRead();
+        destroy();
+    }
+  }
+
+  void _drainRead() {
+    if (_destroyed ||
+        !_controller.hasListener ||
+        _controller.isPaused ||
+        _controller.isClosed) {
+      return;
+    }
+    var drained = false;
+    while (!_destroyed &&
+        _controller.hasListener &&
+        !_controller.isPaused &&
+        !_controller.isClosed) {
+      final Uint8List? chunk;
+      try {
+        if (_raw.available() <= 0) {
+          drained = true;
+          break;
+        }
+        chunk = _raw.read();
+      } on Object {
+        destroy();
+        return;
+      }
+      if (chunk == null) {
+        drained = true;
+        break;
+      }
+      if (chunk.isNotEmpty && !_controller.isClosed) {
+        _controller.add(chunk);
+      }
+    }
+    if (drained && _readClosed && !_destroyed && !_controller.isClosed) {
+      unawaited(_controller.close());
+    }
+  }
+
+  void _flushWrite() {
+    if (_destroyed) return;
+    try {
+      while (_writeQueue.isNotEmpty && !_destroyed) {
+        final head = _writeQueue.first;
+        final written = _raw.write(head);
+        if (written <= 0) {
+          _raw.writeEventsEnabled = true;
+          return;
+        }
+        if (written < head.length) {
+          _writeQueue.removeFirst();
+          _writeQueue.addFirst(Uint8List.sublistView(head, written));
+          _raw.writeEventsEnabled = true;
+          return;
+        }
+        _writeQueue.removeFirst();
+      }
+      _raw.writeEventsEnabled = false;
+      if (_wantCloseWrite && !_writeClosed && !_destroyed) {
+        _writeClosed = true;
+        _raw.shutdown(SocketDirection.send);
+      }
+    } on Object {
+      destroy();
+    }
+  }
+
+  @override
+  void add(List<int> bytes) {
+    if (_destroyed || _wantCloseWrite || bytes.isEmpty) return;
+    _writeQueue.add(Uint8List.fromList(bytes));
+    _flushWrite();
+  }
+
+  @override
+  void write(String text) {
+    if (text.isEmpty) return;
+    add(utf8.encode(text));
+  }
+
+  @override
+  void closeWrite() {
+    if (_destroyed || _wantCloseWrite) return;
+    _wantCloseWrite = true;
+    _flushWrite();
+  }
+
+  @override
+  void destroy() {
+    if (_destroyed) return;
+    _destroyed = true;
+    _writeQueue.clear();
+    final sub = _subscription;
+    _subscription = null;
+    if (sub != null) {
+      unawaited(sub.cancel().catchError((Object _) {}));
+    }
+    unawaited(_raw.close().catchError((Object _) => _raw));
+    if (!_controller.isClosed) {
+      unawaited(_controller.close());
+    }
+  }
+}
+
+/// Authenticates and accepts secondary connections on the run's host
+/// listener without disturbing the primary runtime stream.
+abstract interface class SecondarySocketAcceptor {
+  /// Maximum bytes allowed on the first handshake line (excluding `\n`).
+  int get maxAuthLineBytes;
+
+  /// Deadline for completing the first handshake line.
+  Duration get authTimeout;
+
+  /// Returns `true` when [line] authenticates this secondary connection.
+  bool authenticate(String line);
+
+  /// Takes ownership of the authenticated [connection].
+  ///
+  /// [remainder] holds bytes received in the same chunk immediately after the
+  /// handshake line's `\n`, and [data] delivers all subsequent chunks.
+  void accept(
+    PeerConnection connection,
+    List<int> remainder,
+    Stream<Uint8List> data,
+  );
 }
 
 /// Launches [app] on [device] and streams its records from the first
@@ -109,11 +342,15 @@ Future<RunResult> runOnDevice({
   required RunDevice device,
   required File app,
   required RunIdentity identity,
-  required ServerSocket listener,
+  required RawServerSocket listener,
   RunDeadlines deadlines = const RunDeadlines(),
   void Function(String text)? onOutput,
   void Function(String text)? onError,
   void Function(String text)? onCleanupError,
+  void Function(VmServiceUri uri)? onVmService,
+  void Function(IsolateLifecycleState state)? onIsolateState,
+  SecondarySocketAcceptor? secondaryAcceptor,
+  TlsSession? tlsSession,
   Stream<List<int>> Function()? input,
   Future<void>? cancelled,
 }) async {
@@ -126,6 +363,10 @@ Future<RunResult> runOnDevice({
       deadlines: deadlines,
       onOutput: onOutput,
       onError: onError,
+      onVmService: onVmService,
+      onIsolateState: onIsolateState,
+      secondaryAcceptor: secondaryAcceptor,
+      tlsSession: tlsSession,
       input: input,
     ).run(app, cancelled: cancelled);
   } finally {
@@ -148,6 +389,8 @@ Future<RunResult> runOnDevice({
           Verdict(Outcome.incomplete, reason, observed.verdict.output),
           RunExit(1, reason),
           observed.streamEnd,
+          returnConfirmed: false,
+          cleanupError: error.message,
         );
       }
     }
@@ -156,13 +399,24 @@ Future<RunResult> runOnDevice({
 }
 
 final class _PendingPeer {
-  final Socket socket;
+  final PeerConnection connection;
   final RuntimeLineParser parser;
-  late final StreamSubscription<List<int>> subscription;
+  late final StreamSubscription<Uint8List> subscription;
   Timer? preAuthTimer;
   var bytesRead = 0;
+  final firstLine = <int>[];
+  var firstLineDone = false;
 
-  _PendingPeer(this.socket, this.parser);
+  _PendingPeer(this.connection, this.parser);
+}
+
+final class _PendingSecondary {
+  final PeerConnection connection;
+  late final StreamSubscription<Uint8List> subscription;
+  Timer? authTimer;
+  final line = <int>[];
+
+  _PendingSecondary(this.connection);
 }
 
 /// A bounded digest of the complete records already delivered to the user.
@@ -183,15 +437,22 @@ final class _RecordPrefix {
 
 final class _DeviceSession {
   static const _maxPendingPeers = 8;
+  static const _maxPendingTls = 16;
+  static const _maxPendingSecondary = 8;
   static const _maxPreAuthBytes = RuntimeLineParser.maxLineLength;
   static const _maxPreAuthTimeout = Duration(seconds: 3);
+  static const _maxTlsHandshakeTimeout = Duration(seconds: 5);
 
   final RunDevice device;
   final RunIdentity identity;
-  final ServerSocket listener;
+  final RawServerSocket listener;
   final RunDeadlines deadlines;
   final void Function(String text)? onOutput;
   final void Function(String text)? onError;
+  final void Function(VmServiceUri uri)? onVmService;
+  final void Function(IsolateLifecycleState state)? onIsolateState;
+  final SecondarySocketAcceptor? secondaryAcceptor;
+  final TlsSession? tlsSession;
   final Stream<List<int>> Function()? input;
 
   final VerdictAccumulator _accumulator;
@@ -199,11 +460,13 @@ final class _DeviceSession {
   final _delivered = _RecordPrefix();
   bool _recovering = false;
   bool _launched = false;
-  final _pending = <Socket, _PendingPeer>{};
+  final _pending = <PeerConnection, _PendingPeer>{};
+  final _pendingTls = <RawSocket>{};
+  final _pendingSecondary = <PeerConnection, _PendingSecondary>{};
 
   RuntimeLineParser? _parser;
-  Socket? _connection;
-  StreamSubscription<Socket>? _accepting;
+  PeerConnection? _connection;
+  StreamSubscription<RawSocket>? _accepting;
   StreamSubscription<List<int>>? _forwarding;
   StreamSubscription<List<int>>? _journal;
   Timer? _connect;
@@ -218,6 +481,10 @@ final class _DeviceSession {
     required this.deadlines,
     this.onOutput,
     this.onError,
+    this.onVmService,
+    this.onIsolateState,
+    this.secondaryAcceptor,
+    this.tlsSession,
     this.input,
   }) : _accumulator = VerdictAccumulator(identity);
 
@@ -257,50 +524,146 @@ final class _DeviceSession {
 
   void _feed(List<RuntimeLine> lines) {
     for (final line in lines) {
-      final record = _accumulator.addRecord(line);
+      final event = _accumulator.addEvent(line);
+      final isControlEvent =
+          event is VmServiceEvent || event is IsolateStateEvent;
       if (_parser != null &&
           device is JournalingDevice &&
           _accumulator.hasBegun &&
-          line is RuntimeRecord) {
+          _accumulator.error == null &&
+          line is RuntimeRecord &&
+          !isControlEvent) {
         _delivered.add(line);
       }
-      if (record == null) continue;
-      if (record.stream == OutputStream.stderr && onError != null) {
-        onError!(record.text);
-      } else {
-        onOutput?.call(record.text);
+      switch (event) {
+        case null:
+          break;
+        case OutputEvent(:final record):
+          if (record.stream == OutputStream.stderr && onError != null) {
+            onError!(record.text);
+          } else {
+            onOutput?.call(record.text);
+          }
+        case VmServiceEvent(:final uri, :final tlsSha256):
+          if (identity.hostTlsSha256 != null && tlsSha256 == null) {
+            _accumulator.reject('vm_service missing tls_sha256 for TLS run');
+            return;
+          }
+          final parsed = VmServiceUri.tryParse(
+            uri,
+            peerMatcher: device.acceptsPeer,
+            tlsFingerprint: tlsSha256,
+          );
+          if (parsed == null) {
+            _accumulator.reject('invalid vm_service uri');
+            return;
+          }
+          onVmService?.call(parsed);
+        case IsolateStateEvent(:final state):
+          onIsolateState?.call(state);
       }
     }
   }
 
-  void _onSocket(Socket socket) {
+  void _onSocket(RawSocket raw) {
     bool expected;
     try {
-      expected = device.acceptsPeer(socket.remoteAddress);
+      expected = device.acceptsPeer(raw.remoteAddress);
     } on SocketException {
       expected = false; // The peer is already gone.
     }
-    if (!expected ||
-        _connection != null ||
-        _journal != null ||
-        _recovering ||
-        _ended.isCompleted) {
-      socket.destroy();
+    if (!expected || _journal != null || _recovering || _ended.isCompleted) {
+      unawaited(raw.close().catchError((Object _) => raw));
+      return;
+    }
+    final session = tlsSession;
+    if (session != null) {
+      _upgradeTlsPeer(raw, session);
+      return;
+    }
+    _acceptConnection(RawPeerConnection(raw));
+  }
+
+  void _upgradeTlsPeer(RawSocket raw, TlsSession session) {
+    if (_pendingTls.length >= _maxPendingTls) {
+      final oldest = _pendingTls.first;
+      _pendingTls.remove(oldest);
+      unawaited(oldest.close().catchError((Object _) => oldest));
+    }
+    _pendingTls.add(raw);
+    final handshakeTimeout = deadlines.connect < _maxTlsHandshakeTimeout
+        ? deadlines.connect
+        : _maxTlsHandshakeTimeout;
+    final handshake = RawSecureSocket.secureServer(
+      raw,
+      session.serverSecurityContext(),
+    );
+    unawaited(
+      handshake
+          .timeout(
+            handshakeTimeout,
+            onTimeout: () {
+              unawaited(
+                handshake.then(
+                  (lateSocket) => unawaited(
+                    lateSocket.close().catchError((Object _) => lateSocket),
+                  ),
+                  onError: (Object _) {},
+                ),
+              );
+              throw TimeoutException(
+                'TLS handshake timed out',
+                handshakeTimeout,
+              );
+            },
+          )
+          .then(
+            (upgraded) {
+              if (!_pendingTls.remove(raw) ||
+                  _journal != null ||
+                  _recovering ||
+                  _ended.isCompleted) {
+                unawaited(upgraded.close().catchError((Object _) => upgraded));
+                unawaited(raw.close().catchError((Object _) => raw));
+                return;
+              }
+              _acceptConnection(RawPeerConnection(upgraded));
+            },
+            onError: (Object _) {
+              _pendingTls.remove(raw);
+              unawaited(raw.close().catchError((Object _) => raw));
+            },
+          ),
+    );
+  }
+
+  void _acceptConnection(PeerConnection connection) {
+    if (_journal != null || _recovering || _ended.isCompleted) {
+      connection.destroy();
+      return;
+    }
+    if (_connection != null) {
+      final acceptor = secondaryAcceptor;
+      if (acceptor == null) {
+        connection.destroy();
+        return;
+      }
+      _acceptSecondary(connection, acceptor);
       return;
     }
     if (_pending.length >= _maxPendingPeers) {
       _dropPending(_pending.keys.first);
     }
     final peer = _PendingPeer(
-      socket,
+      connection,
       RuntimeLineParser(expectedRunId: identity.runId),
     );
-    _pending[socket] = peer;
+    _pending[connection] = peer;
     final preAuthDuration = deadlines.connect < _maxPreAuthTimeout
         ? deadlines.connect
         : _maxPreAuthTimeout;
-    peer.preAuthTimer = Timer(preAuthDuration, () => _dropPending(socket));
-    peer.subscription = socket.listen(
+    peer.preAuthTimer = Timer(preAuthDuration, () => _dropPending(connection));
+    peer.subscription = connection.stream.listen(
       (chunk) => _onChunk(peer, chunk),
       onDone: () => _onPeerClosed(peer),
       onError: (Object _) => _onPeerClosed(peer),
@@ -308,13 +671,155 @@ final class _DeviceSession {
     );
   }
 
-  void _onChunk(_PendingPeer peer, List<int> chunk) {
+  void _acceptSecondary(
+    PeerConnection connection,
+    SecondarySocketAcceptor acceptor,
+  ) {
+    if (_pendingSecondary.length >= _maxPendingSecondary) {
+      _dropPendingSecondary(_pendingSecondary.keys.first);
+    }
+    final pending = _PendingSecondary(connection);
+    _pendingSecondary[connection] = pending;
+    pending.authTimer = Timer(
+      acceptor.authTimeout,
+      () => _dropPendingSecondary(connection),
+    );
+    pending.subscription = connection.stream.listen(
+      (chunk) => _onSecondaryChunk(pending, acceptor, chunk),
+      onDone: () => _dropPendingSecondary(connection),
+      onError: (Object _) => _dropPendingSecondary(connection),
+      cancelOnError: true,
+    );
+  }
+
+  void _onSecondaryChunk(
+    _PendingSecondary pending,
+    SecondarySocketAcceptor acceptor,
+    Uint8List chunk,
+  ) {
+    if (_ended.isCompleted || _recovering) {
+      _dropPendingSecondary(pending.connection);
+      return;
+    }
+    final newline = chunk.indexOf(0x0a);
+    if (newline < 0) {
+      if (pending.line.length + chunk.length > acceptor.maxAuthLineBytes) {
+        _dropPendingSecondary(pending.connection);
+        return;
+      }
+      pending.line.addAll(chunk);
+      return;
+    }
+    if (pending.line.length + newline > acceptor.maxAuthLineBytes) {
+      _dropPendingSecondary(pending.connection);
+      return;
+    }
+    pending.line.addAll(chunk.sublist(0, newline));
+    if (pending.line.isNotEmpty && pending.line.last == 0x0d) {
+      pending.line.removeLast();
+    }
+    final String authLine;
+    try {
+      authLine = utf8.decode(pending.line);
+    } on FormatException {
+      _dropPendingSecondary(pending.connection);
+      return;
+    }
+    if (!acceptor.authenticate(authLine)) {
+      _dropPendingSecondary(pending.connection);
+      return;
+    }
+    pending.authTimer?.cancel();
+    _pendingSecondary.remove(pending.connection);
+    final remainder = newline + 1 < chunk.length
+        ? chunk.sublist(newline + 1)
+        : const <int>[];
+    _handoffSecondary(
+      pending.connection,
+      pending.subscription,
+      acceptor,
+      remainder,
+    );
+  }
+
+  void _handoffSecondary(
+    PeerConnection connection,
+    StreamSubscription<Uint8List> subscription,
+    SecondarySocketAcceptor acceptor,
+    List<int> remainder,
+  ) {
+    late final StreamController<Uint8List> controller;
+    controller = StreamController<Uint8List>(
+      onPause: subscription.pause,
+      onResume: subscription.resume,
+      onCancel: () {
+        connection.destroy();
+        return subscription.cancel();
+      },
+    );
+    subscription
+      ..onData((chunk) {
+        if (!controller.isClosed) controller.add(chunk);
+      })
+      ..onDone(() {
+        if (!controller.isClosed) controller.close().ignore();
+      })
+      ..onError((Object error, StackTrace stack) {
+        if (!controller.isClosed) controller.addError(error, stack);
+      });
+    acceptor.accept(connection, remainder, controller.stream);
+  }
+
+  void _onChunk(_PendingPeer peer, Uint8List chunk) {
     if (_ended.isCompleted || _recovering) return;
-    if (_connection == peer.socket) {
+    if (_connection == peer.connection) {
       _resetIdle();
       _feed(_parser!.feed(chunk));
       if (_accumulator.error != null) _end(StreamEnd.closed);
       return;
+    }
+    final acceptor = secondaryAcceptor;
+    if (acceptor != null && !peer.firstLineDone) {
+      final newline = chunk.indexOf(0x0a);
+      if (newline < 0) {
+        if (peer.firstLine.length + chunk.length <= acceptor.maxAuthLineBytes) {
+          peer.firstLine.addAll(chunk);
+        } else {
+          peer.firstLineDone = true;
+          peer.firstLine.clear();
+        }
+      } else {
+        peer.firstLineDone = true;
+        if (peer.firstLine.length + newline <= acceptor.maxAuthLineBytes) {
+          peer.firstLine.addAll(chunk.sublist(0, newline));
+          if (peer.firstLine.isNotEmpty && peer.firstLine.last == 0x0d) {
+            peer.firstLine.removeLast();
+          }
+          String? first;
+          try {
+            first = utf8.decode(peer.firstLine);
+          } on FormatException {
+            first = null;
+          }
+          peer.firstLine.clear();
+          if (first != null && acceptor.authenticate(first)) {
+            peer.preAuthTimer?.cancel();
+            _pending.remove(peer.connection);
+            final remainder = newline + 1 < chunk.length
+                ? chunk.sublist(newline + 1)
+                : const <int>[];
+            _handoffSecondary(
+              peer.connection,
+              peer.subscription,
+              acceptor,
+              remainder,
+            );
+            return;
+          }
+        } else {
+          peer.firstLine.clear();
+        }
+      }
     }
     peer.bytesRead += chunk.length;
     final lines = peer.parser.feed(chunk);
@@ -322,7 +827,7 @@ final class _DeviceSession {
       (line) => line is RuntimeRecord && _accumulator.acceptsBegin(line),
     );
     if (!authenticates) {
-      if (peer.bytesRead > _maxPreAuthBytes) _dropPending(peer.socket);
+      if (peer.bytesRead > _maxPreAuthBytes) _dropPending(peer.connection);
       return;
     }
     _promote(peer, lines);
@@ -330,10 +835,15 @@ final class _DeviceSession {
 
   void _promote(_PendingPeer peer, List<RuntimeLine> lines) {
     peer.preAuthTimer?.cancel();
-    _pending.remove(peer.socket);
-    _dropAllPending();
+    _pending.remove(peer.connection);
+    final acceptor = secondaryAcceptor;
+    if (acceptor == null) {
+      _dropAllPending();
+    } else {
+      _migratePendingToSecondary(acceptor);
+    }
     _connect?.cancel();
-    _connection = peer.socket;
+    _connection = peer.connection;
     _parser = peer.parser;
     _resetIdle();
     _feed(lines);
@@ -342,7 +852,33 @@ final class _DeviceSession {
       return;
     }
     if (_accumulator.hasBegun && !_ended.isCompleted) {
-      _attachInput(peer.socket);
+      _attachInput(peer.connection);
+    }
+  }
+
+  void _migratePendingToSecondary(SecondarySocketAcceptor acceptor) {
+    for (final other in _pending.values.toList()) {
+      _pending.remove(other.connection);
+      other.preAuthTimer?.cancel();
+      if (other.firstLineDone ||
+          _pendingSecondary.length >= _maxPendingSecondary) {
+        other.subscription.cancel().ignore();
+        other.connection.destroy();
+        continue;
+      }
+      final migrated = _PendingSecondary(other.connection)
+        ..subscription = other.subscription
+        ..line.addAll(other.firstLine);
+      other.firstLine.clear();
+      _pendingSecondary[other.connection] = migrated;
+      migrated.subscription
+        ..onData((chunk) => _onSecondaryChunk(migrated, acceptor, chunk))
+        ..onDone(() => _dropPendingSecondary(other.connection))
+        ..onError((Object _) => _dropPendingSecondary(other.connection));
+      migrated.authTimer = Timer(
+        acceptor.authTimeout,
+        () => _dropPendingSecondary(other.connection),
+      );
     }
   }
 
@@ -366,28 +902,45 @@ final class _DeviceSession {
   }
 
   void _onPeerClosed(_PendingPeer peer) {
-    if (_connection == peer.socket) {
+    if (_connection == peer.connection) {
       _connectionLost(StreamEnd.closed);
     } else {
-      _dropPending(peer.socket);
+      _dropPending(peer.connection);
     }
   }
 
-  void _dropPending(Socket socket) {
-    final peer = _pending.remove(socket);
+  void _dropPending(PeerConnection connection) {
+    final peer = _pending.remove(connection);
     if (peer == null) return;
     peer.preAuthTimer?.cancel();
     peer.subscription.cancel().ignore();
-    socket.destroy();
+    connection.destroy();
+  }
+
+  void _dropPendingSecondary(PeerConnection connection) {
+    final peer = _pendingSecondary.remove(connection);
+    if (peer == null) return;
+    peer.authTimer?.cancel();
+    peer.subscription.cancel().ignore();
+    connection.destroy();
   }
 
   void _dropAllPending() {
     for (final peer in _pending.values.toList()) {
       peer.preAuthTimer?.cancel();
       peer.subscription.cancel().ignore();
-      peer.socket.destroy();
+      peer.connection.destroy();
     }
     _pending.clear();
+  }
+
+  void _dropAllPendingSecondary() {
+    for (final peer in _pendingSecondary.values.toList()) {
+      peer.authTimer?.cancel();
+      peer.subscription.cancel().ignore();
+      peer.connection.destroy();
+    }
+    _pendingSecondary.clear();
   }
 
   void _resetIdle() {
@@ -395,22 +948,19 @@ final class _DeviceSession {
     _idle = Timer(deadlines.idle, () => _connectionLost(StreamEnd.idleTimeout));
   }
 
-  void _attachInput(Socket socket) {
+  void _attachInput(PeerConnection connection) {
     final openInput = input;
     if (openInput == null) return;
     void endInput() {
-      if (!_ended.isCompleted) socket.close().ignore();
+      if (!_ended.isCompleted) connection.closeWrite();
     }
 
-    // A failed write (the console dropped off Wi-Fi) also ends the reading
-    // side, which reports the lost connection; it must not surface here.
-    socket.done.ignore();
     try {
       _forwarding = openInput().listen(
         (chunk) {
           if (_ended.isCompleted) return;
           try {
-            socket.add(chunk);
+            connection.add(chunk);
           } on Object {
             endInput();
           }
@@ -451,6 +1001,10 @@ final class _DeviceSession {
         if (line is! RuntimeRecord) {
           _end(StreamEnd.closed);
           return;
+        }
+        if (line.fields['event'] == 'vm_service' ||
+            line.fields['event'] == 'isolate_state') {
+          continue;
         }
         prefix.add(line);
         if (prefix.count == _delivered.count &&
@@ -495,6 +1049,11 @@ final class _DeviceSession {
     _idle?.cancel();
     _journalSilent?.cancel();
     _dropAllPending();
+    _dropAllPendingSecondary();
+    for (final raw in _pendingTls.toList()) {
+      unawaited(raw.close().catchError((Object _) => raw));
+    }
+    _pendingTls.clear();
     await _journal?.cancel();
     await _forwarding?.cancel();
     await _accepting?.cancel();

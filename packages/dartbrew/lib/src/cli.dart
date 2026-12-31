@@ -3,16 +3,22 @@ import 'dart:io';
 import 'package:args/args.dart';
 import 'package:args/command_runner.dart';
 
+import 'commands/analyze.dart';
+import 'commands/attach.dart';
 import 'commands/compile.dart';
 import 'commands/create.dart';
 import 'commands/devices.dart';
+import 'commands/devtools.dart';
 import 'commands/doctor.dart';
 import 'commands/ffigen.dart';
+import 'commands/logs.dart';
 import 'commands/passthrough.dart';
 import 'commands/run.dart';
 import 'commands/test.dart';
 import 'errors.dart';
+import 'hot_reload/debug_log_formatter.dart' show sanitizeTerminalText;
 import 'sdk/sdk.dart';
+import 'targets/ctr/frontend_session.dart' show FrontendSessionException;
 
 /// The version injected at compile time with `-DDARTBREW_VERSION=<version>`.
 const version = String.fromEnvironment(
@@ -63,7 +69,11 @@ CommandRunner<int> createRunner({StringSink? out}) {
       ),
     )
     ..addCommand(devicesCommand())
+    ..addCommand(devtoolsCommand())
+    ..addCommand(logsCommand())
+    ..addCommand(attachCommand())
     ..addCommand(ffigenCommand())
+    ..addCommand(analyzeCommand())
     ..addCommand(DoctorCommand());
   passthroughCommands().forEach(runner.addCommand);
   return runner;
@@ -75,13 +85,11 @@ CommandRunner<int> createRunner({StringSink? out}) {
 /// [DartbrewException] with its own code, and a failed child process with
 /// its own code (70 when it has none).
 Future<int> runCli(List<String> arguments) async {
-  final unsupported = unsupportedInvocationMessage(arguments);
-  if (unsupported != null) {
-    stderr.writeln(unsupported);
-    return 64;
-  }
   try {
-    return await createRunner().run(forwardHelpArguments(arguments)) ?? 0;
+    final rewritten = rewriteDirectFileInvocation(
+      forwardHelpArguments(arguments),
+    );
+    return await createRunner().run(rewritten) ?? 0;
   } on UsageException catch (error) {
     stderr.writeln('${error.message}\n${error.usage}');
     return 64;
@@ -92,8 +100,16 @@ Future<int> runCli(List<String> arguments) async {
     stderr.writeln(error);
     return 78;
   } on DartbrewException catch (error) {
-    stderr.writeln(error.message);
+    stderr.writeln(
+      stderr.hasTerminal ? sanitizeTerminalText(error.message) : error.message,
+    );
     return error.exitCode;
+  } on FrontendSessionException catch (error) {
+    final detail = error.stderr.trim();
+    final raw = detail.isEmpty ? error.message : '${error.message}\n$detail';
+    stderr.writeln(stderr.hasTerminal ? sanitizeTerminalText(raw) : raw);
+    final code = error.exitCode;
+    return code != null && code > 0 ? code : 1;
   } on ProcessException catch (error) {
     stderr.writeln(error.message);
     return error.errorCode > 0 ? error.errorCode : 70;

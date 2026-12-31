@@ -49,6 +49,23 @@ String? _readSafePubspec(File file, {required bool rejectUnsafe}) {
   return (file: file, root: root, dartbrew: overrides);
 }
 
+/// Returns whether `dartbrew.bundle_package_config` is enabled in [project]'s
+/// `pubspec.yaml`, defaulting to `false` when absent.
+///
+/// Throws a [FormatException] when `bundle_package_config` is present with a
+/// non-boolean value or when `pubspec.yaml` fails validation.
+bool readBundlePackageConfig(String project) {
+  final (:file, root: _, :dartbrew) = readDartbrewPubspec(project);
+  if (!dartbrew.containsKey('bundle_package_config')) return false;
+  final raw = dartbrew['bundle_package_config'];
+  if (raw is! bool) {
+    throw FormatException(
+      '`dartbrew.bundle_package_config` in ${file.path} must be a boolean.',
+    );
+  }
+  return raw;
+}
+
 /// The string `name` of [project]'s `pubspec.yaml`, or null when it has none.
 ///
 /// A pubspec that is not a regular file, is oversized, or is not valid YAML

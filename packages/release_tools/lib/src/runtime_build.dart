@@ -11,6 +11,510 @@ import 'precompiler.dart';
 import 'sdk_build.dart';
 import 'sqlite_source.dart';
 
+/// SDK library keys retained in the CTR analyzer's filtered `libraries.dart`.
+const ctrAnalyzerSdkLibraries = <String>{
+  'async',
+  'cli',
+  'collection',
+  'convert',
+  'core',
+  'developer',
+  'ffi',
+  '_http',
+  '_internal',
+  'io',
+  'isolate',
+  'math',
+  'nativewrappers',
+  'typed_data',
+  '_vm',
+  'vmservice_io',
+};
+
+const _ctrSdkLibExtraFiles = ['html/dartium/nativewrappers.dart'];
+
+const _ctrSdkLibSubdirs = [
+  'async',
+  'cli',
+  'collection',
+  'convert',
+  'core',
+  'developer',
+  'ffi',
+  '_http',
+  'internal',
+  'io',
+  'isolate',
+  'math',
+  'typed_data',
+  '_vm',
+  'vmservice',
+];
+
+const _ctrSdkLibInternalFiles = ['allowed_experiments.json', 'fix_data.yaml'];
+
+const _ctrSdkLibInternalSubdirs = [
+  'ctr',
+  'sdk_library_metadata',
+  'vm',
+  'vm_shared',
+];
+
+const _ctrSdkLibAllowedExtensions = {'.dart', '.json', '.yaml'};
+
+const _ctrSdkLibrariesAsset =
+    'ctr-sdk-lib/lib/_internal/sdk_library_metadata/lib/libraries.dart';
+
+/// Filters `sdk/lib/_internal/sdk_library_metadata/lib/libraries.dart` so its
+/// `libraries` map contains only [ctrAnalyzerSdkLibraries].
+///
+/// Throws a [FormatException] if the map structure is missing or malformed, if
+/// a required library is absent, if a duplicate key appears, or if an excluded
+/// library remains in the output.
+String filterCtrSdkLibrariesDart(String source) {
+  final parsed = _parseLibrariesMap(source);
+  final foundKeys = {for (final entry in parsed.entries) entry.key};
+  final missing = ctrAnalyzerSdkLibraries.difference(foundKeys).toList()
+    ..sort();
+  if (missing.isNotEmpty) {
+    throw FormatException(
+      'Missing required CTR SDK libraries in libraries.dart: '
+      '${missing.join(', ')}',
+    );
+  }
+  final retained = parsed.entries
+      .where((entry) => ctrAnalyzerSdkLibraries.contains(entry.key))
+      .toList();
+  final buffer = StringBuffer()
+    ..write(source.substring(0, parsed.openBrace + 1))
+    ..writeln();
+  for (final entry in retained) {
+    buffer
+      ..write('  ')
+      ..write(entry.text)
+      ..writeln(',');
+  }
+  buffer.write(source.substring(parsed.closeBrace));
+  final output = buffer.toString();
+
+  final verified = _parseLibrariesMap(output);
+  final verifiedKeys = {for (final entry in verified.entries) entry.key};
+  final unexpected = verifiedKeys.difference(ctrAnalyzerSdkLibraries).toList()
+    ..sort();
+  if (unexpected.isNotEmpty) {
+    throw FormatException(
+      'Excluded libraries remained after filtering libraries.dart: '
+      '${unexpected.join(', ')}',
+    );
+  }
+  final missingAfter = ctrAnalyzerSdkLibraries.difference(verifiedKeys).toList()
+    ..sort();
+  if (missingAfter.isNotEmpty) {
+    throw FormatException(
+      'Required CTR SDK libraries lost after filtering libraries.dart: '
+      '${missingAfter.join(', ')}',
+    );
+  }
+  return output;
+}
+
+/// Stages the subset of Dart SDK libraries required by `dartbrew analyze`
+/// into `ctr-sdk-lib/` inside [bundle], recording each file's SHA-256 digest
+/// in [shipped].
+Future<void> stageCtrSdkLib({
+  required Directory sourceSdk,
+  required String dartVersion,
+  required Directory bundle,
+  required Map<String, String> shipped,
+}) async {
+  if (dartVersion.trim().isEmpty || dartVersion.contains(RegExp(r'[\r\n]'))) {
+    throw FormatException(
+      'Invalid dartVersion for ctr-sdk-lib/version: ${jsonEncode(dartVersion)}',
+    );
+  }
+
+  final versionFile = File(p.join(bundle.path, 'ctr-sdk-lib', 'version'));
+  await versionFile.parent.create(recursive: true);
+  await versionFile.writeAsString('$dartVersion\n');
+  shipped['ctr-sdk-lib/version'] = await fileDigest(versionFile);
+
+  final sdkDir = p.join(sourceSdk.path, 'sdk');
+  final libDir = p.join(sdkDir, 'lib');
+  final internalDir = p.join(libDir, '_internal');
+  for (final ancestor in [sdkDir, libDir, internalDir]) {
+    _assertNotSymbolicLink(ancestor);
+  }
+
+  String? filteredLibrariesText;
+
+  Future<void> stageDirectory(Directory sourceDir, String destPrefix) async {
+    _assertNotSymbolicLink(sourceDir.path);
+    if (!sourceDir.existsSync()) {
+      throw FileSystemException(
+        'Missing required SDK library directory',
+        sourceDir.path,
+      );
+    }
+    final entities = sourceDir.listSync(recursive: true, followLinks: false)
+      ..sort((a, b) => a.path.compareTo(b.path));
+    for (final entity in entities) {
+      final type = FileSystemEntity.typeSync(entity.path, followLinks: false);
+      if (type == FileSystemEntityType.link) {
+        throw FormatException(
+          'Refusing symbolic link while staging ctr-sdk-lib: ${entity.path}',
+        );
+      }
+      if (type != FileSystemEntityType.file) continue;
+      final extension = p.extension(entity.path).toLowerCase();
+      if (!_ctrSdkLibAllowedExtensions.contains(extension)) continue;
+      final rel = p
+          .split(p.relative(entity.path, from: sourceDir.path))
+          .join('/');
+      final asset = '$destPrefix/$rel';
+      final destination = File(p.joinAll([bundle.path, ...asset.split('/')]));
+      await destination.parent.create(recursive: true);
+      if (asset == _ctrSdkLibrariesAsset) {
+        final filtered = filterCtrSdkLibrariesDart(
+          await File(entity.path).readAsString(),
+        );
+        await destination.writeAsString(filtered);
+        filteredLibrariesText = filtered;
+      } else {
+        await File(entity.path).copy(destination.path);
+      }
+      shipped[asset] = await fileDigest(destination);
+    }
+  }
+
+  for (final subdir in _ctrSdkLibSubdirs) {
+    await stageDirectory(
+      Directory(p.join(libDir, subdir)),
+      'ctr-sdk-lib/lib/$subdir',
+    );
+  }
+  for (final name in _ctrSdkLibInternalFiles) {
+    final sourcePath = p.join(internalDir, name);
+    _assertNotSymbolicLink(sourcePath);
+    final type = FileSystemEntity.typeSync(sourcePath, followLinks: false);
+    if (type != FileSystemEntityType.file) {
+      throw FileSystemException(
+        'Missing required SDK _internal file',
+        sourcePath,
+      );
+    }
+    final asset = 'ctr-sdk-lib/lib/_internal/$name';
+    final destination = File(p.joinAll([bundle.path, ...asset.split('/')]));
+    await destination.parent.create(recursive: true);
+    await File(sourcePath).copy(destination.path);
+    shipped[asset] = await fileDigest(destination);
+  }
+  for (final rel in _ctrSdkLibExtraFiles) {
+    final parts = rel.split('/');
+    var current = libDir;
+    for (final segment in parts.take(parts.length - 1)) {
+      current = p.join(current, segment);
+      _assertNotSymbolicLink(current);
+    }
+    final sourcePath = p.join(current, parts.last);
+    _assertNotSymbolicLink(sourcePath);
+    final type = FileSystemEntity.typeSync(sourcePath, followLinks: false);
+    if (type != FileSystemEntityType.file) {
+      throw FileSystemException(
+        'Missing required SDK library file',
+        sourcePath,
+      );
+    }
+    final asset = 'ctr-sdk-lib/lib/$rel';
+    final destination = File(p.joinAll([bundle.path, ...asset.split('/')]));
+    await destination.parent.create(recursive: true);
+    await File(sourcePath).copy(destination.path);
+    shipped[asset] = await fileDigest(destination);
+  }
+  for (final subdir in _ctrSdkLibInternalSubdirs) {
+    await stageDirectory(
+      Directory(p.join(internalDir, subdir)),
+      'ctr-sdk-lib/lib/_internal/$subdir',
+    );
+  }
+  final filtered = filteredLibrariesText;
+  if (filtered == null) {
+    throw const FormatException(
+      'Missing sdk/lib/_internal/sdk_library_metadata/lib/libraries.dart',
+    );
+  }
+  for (final entry in _parseLibrariesMap(filtered).entries) {
+    final libraryPath = _extractLibraryInfoPath(entry.key, entry.text);
+    final expectedAsset = 'ctr-sdk-lib/lib/$libraryPath';
+    if (!shipped.containsKey(expectedAsset)) {
+      throw FormatException(
+        'Retained CTR SDK library "${entry.key}" references missing backing '
+        'file "$expectedAsset"',
+      );
+    }
+  }
+}
+
+final _libraryInfoCtorPattern = RegExp(r'(?:const\s+)?LibraryInfo\s*\(');
+
+String _extractLibraryInfoPath(String libraryKey, String entryText) {
+  final colon = entryText.indexOf(':');
+  if (colon < 0) {
+    throw FormatException(
+      'Malformed LibraryInfo entry for "$libraryKey" in libraries.dart',
+    );
+  }
+  var i = _skipTrivia(entryText, colon + 1);
+  final match = _libraryInfoCtorPattern.matchAsPrefix(entryText, i);
+  if (match == null) {
+    throw FormatException(
+      'Expected LibraryInfo constructor for "$libraryKey" in libraries.dart',
+    );
+  }
+  i = _skipTrivia(entryText, match.end);
+  final isRaw = _isRawStringPrefix(entryText, i);
+  if (isRaw) i++;
+  final end = _scanStringLiteral(entryText, i, precedingIsRaw: isRaw);
+  if (end == null) {
+    throw FormatException(
+      'Expected string library path for "$libraryKey" in libraries.dart',
+    );
+  }
+  final path = _decodeStringLiteral(entryText.substring(i, end));
+  if (path.isEmpty) {
+    throw FormatException(
+      'Empty library path for "$libraryKey" in libraries.dart',
+    );
+  }
+  return path;
+}
+
+void _assertNotSymbolicLink(String path) {
+  if (FileSystemEntity.typeSync(path, followLinks: false) ==
+      FileSystemEntityType.link) {
+    throw FormatException(
+      'Refusing symbolic link while staging ctr-sdk-lib: $path',
+    );
+  }
+}
+
+final _librariesHeaderPattern = RegExp(
+  r'const\s+Map<String,\s*LibraryInfo>\s+libraries\s*=\s*(?:const\s*)?\{',
+);
+
+({int openBrace, int closeBrace, List<({String key, String text})> entries})
+_parseLibrariesMap(String source) {
+  final openBrace = _findLibrariesOpenBrace(source);
+  final entries = <({String key, String text})>[];
+  final seen = <String>{};
+  var i = openBrace + 1;
+
+  while (true) {
+    i = _skipTrivia(source, i);
+    if (i >= source.length) {
+      throw const FormatException(
+        'Unterminated libraries map in libraries.dart',
+      );
+    }
+    if (source[i] == '}') {
+      return (openBrace: openBrace, closeBrace: i, entries: entries);
+    }
+    final entryStart = i;
+    final keyEnd = _scanStringLiteral(source, i, precedingIsRaw: false);
+    if (keyEnd == null) {
+      throw FormatException(
+        'Expected string library key in libraries.dart at offset $i',
+      );
+    }
+    final key = _decodeStringLiteral(source.substring(i, keyEnd));
+    if (!seen.add(key)) {
+      throw FormatException('Duplicate library key "$key" in libraries.dart');
+    }
+    i = _skipTrivia(source, keyEnd);
+    if (i >= source.length || source[i] != ':') {
+      throw FormatException(
+        'Expected ":" after library key "$key" in libraries.dart',
+      );
+    }
+    i += 1;
+
+    var parenDepth = 0;
+    var bracketDepth = 0;
+    var braceDepth = 0;
+    int? entryEnd;
+    while (i < source.length) {
+      i = _skipTrivia(source, i);
+      if (i >= source.length) break;
+      final ch = source[i];
+      if (ch == '"' || ch == "'") {
+        final isRaw = _isRawStringPrefix(source, i);
+        final end = _scanStringLiteral(source, i, precedingIsRaw: isRaw);
+        if (end == null) {
+          throw FormatException(
+            'Unterminated string literal inside "$key" in libraries.dart',
+          );
+        }
+        i = end;
+        continue;
+      }
+      if (ch == '(') {
+        parenDepth++;
+        i++;
+      } else if (ch == ')') {
+        parenDepth--;
+        i++;
+      } else if (ch == '[') {
+        bracketDepth++;
+        i++;
+      } else if (ch == ']') {
+        bracketDepth--;
+        i++;
+      } else if (ch == '{') {
+        braceDepth++;
+        i++;
+      } else if (ch == '}') {
+        if (parenDepth == 0 && bracketDepth == 0 && braceDepth == 0) {
+          entryEnd = i;
+          break;
+        }
+        braceDepth--;
+        i++;
+      } else if (ch == ',' &&
+          parenDepth == 0 &&
+          bracketDepth == 0 &&
+          braceDepth == 0) {
+        entryEnd = i;
+        i++;
+        break;
+      } else {
+        i++;
+      }
+    }
+    if (entryEnd == null) {
+      throw FormatException('Unterminated entry "$key" in libraries.dart');
+    }
+    final text = source.substring(entryStart, entryEnd).trimRight();
+    entries.add((key: key, text: text));
+  }
+}
+
+int _findLibrariesOpenBrace(String source) {
+  var i = 0;
+  while (i < source.length) {
+    i = _skipTrivia(source, i);
+    if (i >= source.length) break;
+    final ch = source[i];
+    if (ch == '"' || ch == "'") {
+      final isRaw = _isRawStringPrefix(source, i);
+      final end = _scanStringLiteral(source, i, precedingIsRaw: isRaw);
+      if (end == null) {
+        throw const FormatException(
+          'Unterminated string literal in libraries.dart',
+        );
+      }
+      i = end;
+      continue;
+    }
+    if (ch == 'c' && source.startsWith('const', i)) {
+      final match = _librariesHeaderPattern.matchAsPrefix(source, i);
+      if (match != null) return match.end - 1;
+    }
+    i++;
+  }
+  throw const FormatException(
+    'Could not locate "const Map<String, LibraryInfo> libraries" map in '
+    'libraries.dart',
+  );
+}
+
+int _skipTrivia(String source, int start) {
+  var i = start;
+  while (i < source.length) {
+    final code = source.codeUnitAt(i);
+    if (code == 0x20 || code == 0x09 || code == 0x0A || code == 0x0D) {
+      i++;
+      continue;
+    }
+    if (code == 0x2F && i + 1 < source.length) {
+      final next = source.codeUnitAt(i + 1);
+      if (next == 0x2F) {
+        i += 2;
+        while (i < source.length && source.codeUnitAt(i) != 0x0A) {
+          i++;
+        }
+        continue;
+      }
+      if (next == 0x2A) {
+        i += 2;
+        var depth = 1;
+        while (i < source.length && depth > 0) {
+          if (i + 1 < source.length &&
+              source.codeUnitAt(i) == 0x2F &&
+              source.codeUnitAt(i + 1) == 0x2A) {
+            depth++;
+            i += 2;
+          } else if (i + 1 < source.length &&
+              source.codeUnitAt(i) == 0x2A &&
+              source.codeUnitAt(i + 1) == 0x2F) {
+            depth--;
+            i += 2;
+          } else {
+            i++;
+          }
+        }
+        if (depth != 0) {
+          throw const FormatException(
+            'Unterminated block comment in libraries.dart',
+          );
+        }
+        continue;
+      }
+    }
+    break;
+  }
+  return i;
+}
+
+bool _isRawStringPrefix(String source, int quoteIndex) {
+  if (quoteIndex <= 0 || source[quoteIndex - 1] != 'r') return false;
+  if (quoteIndex == 1) return true;
+  final prev = source.codeUnitAt(quoteIndex - 2);
+  final isIdent =
+      (prev >= 0x30 && prev <= 0x39) ||
+      (prev >= 0x41 && prev <= 0x5A) ||
+      (prev >= 0x61 && prev <= 0x7A) ||
+      prev == 0x5F ||
+      prev == 0x24;
+  return !isIdent;
+}
+
+int? _scanStringLiteral(
+  String source,
+  int start, {
+  required bool precedingIsRaw,
+}) {
+  final quote = source[start];
+  if (quote != '"' && quote != "'") return null;
+  final triple = quote * 3;
+  final isTriple = source.startsWith(triple, start);
+  final delimiter = isTriple ? triple : quote;
+  var i = start + delimiter.length;
+  while (i < source.length) {
+    if (!precedingIsRaw && source[i] == r'\') {
+      i += 2;
+      continue;
+    }
+    if (source.startsWith(delimiter, i)) return i + delimiter.length;
+    i++;
+  }
+  return null;
+}
+
+String _decodeStringLiteral(String literal) {
+  final quote = literal[0];
+  final delimiterLen = literal.startsWith(quote * 3) ? 3 : 1;
+  return literal.substring(delimiterLen, literal.length - delimiterLen);
+}
+
 /// Arguments passed to `compile_platform.dart` so `platform.dill` records
 /// portable `org-dartlang-sdk://` URIs instead of builder-host paths.
 List<String> platformCompileArguments({
@@ -300,6 +804,13 @@ final class _RuntimeBuilder {
       File(p.join(repository.path, 'LICENSE')),
       'source-notices/dartbrew.LICENSE',
       shipped,
+    );
+    await stageCtrSdkLib(
+      sourceSdk: Directory(sourcePath),
+      dartVersion:
+          (manifest['dart']! as Map<String, Object?>)['version']! as String,
+      bundle: bundle,
+      shipped: shipped,
     );
     final compilePlan = File(p.join(bundle.path, 'compile-plan.json'));
     compilePlan.writeAsStringSync(

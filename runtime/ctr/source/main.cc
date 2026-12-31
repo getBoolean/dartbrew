@@ -13,9 +13,11 @@
 #include "bin/dart_io_api.h"
 #include "bin/dartutils.h"
 #include "bin/socket.h"
+#include "ctr/runtime_hooks.h"
 #include "embedder.h"
 #include "input.h"
 #include "kernel_loader.h"
+#include "kernel_slice.h"
 #include "keyboard.h"
 #include "link.h"
 #include "loader.h"
@@ -24,6 +26,7 @@
 #include "ctr/thread_priorities.h"
 #include "stdin_source.h"
 #include "storage.h"
+#include "vm_service.h"
 #include "vm/os.h"
 #include "vm/os_thread.h"
 
@@ -51,6 +54,8 @@ struct Run {
   ctr::Completion completion;
   std::string script;
   std::vector<std::string> args;
+  ctr::RunOptions options;
+  ctr::StdinSource* input = nullptr;
   std::atomic<bool> done{false};
   std::atomic<bool> keepalives_done{false};
   LightEvent keepalives_stop{};
@@ -59,8 +64,17 @@ struct Run {
 void Execute(dart::uword parameter) {
   auto* run = reinterpret_cast<Run*>(parameter);
   run->join = dart::OSThread::GetCurrentThreadJoinId(dart::OSThread::Current());
-  ctr::Embedder application(ctr_program, run->runner, run->group, run->args);
-  run->completion = run->runner.Run(application, dart::bin::GetExitCode);
+  ctr::Embedder application(
+      ctr_program, run->runner, run->group, run->args,
+      run->options.vm_service_enabled,
+      [run] {
+        if (run->input) run->input->Reset();
+      },
+      [run] {
+        if (run->input) run->input->Stop();
+      });
+  run->completion =
+      run->runner.Run(application, dart::bin::GetExitCode, run->options);
   run->done.store(true, std::memory_order_release);
 }
 // dart:io's standard streams (SetCtrStdio) and exit() (SetExitHook) are plain
@@ -69,6 +83,7 @@ struct Hooks {
   ctr::Report* report = nullptr;
   ctr::StdinSource* input = nullptr;
   ctr::Runner* runner = nullptr;
+  bool vm_service_enabled = false;
 } hooks;
 bool WriteStdio(intptr_t fd, const uint8_t* buffer, intptr_t length) {
   hooks.report->Stdio(static_cast<int>(fd), reinterpret_cast<const char*>(buffer),
@@ -88,10 +103,15 @@ void StopBlockingIo() {
 }
 void Exited(int64_t code) {
   hooks.runner->Exit(code);
-  StopBlockingIo();
+  if (hooks.vm_service_enabled) {
+    hooks.input->Stop();
+  } else {
+    StopBlockingIo();
+  }
 }
 // CPU-bound workers share core 0 with the main loop. Keepalives must still
 // reach the host when those workers are busy or Dart is in a native call.
+constexpr size_t kKeepaliveStackBytes = 32 * 1024;
 void SendKeepalives(void* parameter) {
   auto* run = static_cast<Run*>(parameter);
   constexpr int64_t kKeepaliveIntervalNanos = 2000000000LL;
@@ -103,6 +123,7 @@ void SendKeepalives(void* parameter) {
     }
     run->report.Keepalive();
   }
+  DartCtrCleanupThreadTls();
 }
 bool Entropy(uint8_t* buffer, intptr_t length) {
   return dart::OS::GetEntropy(buffer, length);
@@ -155,7 +176,11 @@ int main(int argc, char** argv) {
     gfxExit();
     return 1;
   }
-  if (identified) run.args = identity.args;
+  if (identified) {
+    run.args = identity.args;
+    run.options = {identity.vm_service.enabled,
+                   identity.vm_service.stay_resident};
+  }
   // Start soc:U once per identified run before connecting the host link or
   // bootstrapping dart:io so SocketService remains the single owner of socInit
   // and its 0x1000-aligned buffer. Failure is non-fatal so non-network apps
@@ -163,11 +188,19 @@ int main(int argc, char** argv) {
   ctr::SocketService sockets;
   ctr::Link link;
   std::string link_error;
+  bool vm_service_link_failed = false;
   if (identified) {
     sockets.Start();
     if (identity.host &&
-        link.Open(sockets, identity.address, identity.port, &link_error)) {
+        link.Open(sockets, identity.address, identity.port, &link_error,
+                  identity.host_tls_sha256)) {
       run.report.Attach(&link);
+    }
+    if (identity.vm_service.enabled && !link.connected()) {
+      vm_service_link_failed = true;
+      identity.vm_service.enabled = false;
+      identity.vm_service.stay_resident = false;
+      run.options = {false, false};
     }
   }
   const bool external_kernel =
@@ -183,7 +216,9 @@ int main(int argc, char** argv) {
   // stdin comes from the host link when one is connected, and from the
   // software keyboard otherwise (R3).
   ctr::StdinSource standard_input(link.connected() ? static_cast<ctr::Source&>(link) : keyboard);
-  hooks = {&run.report, &standard_input, &run.runner};
+  run.input = &standard_input;
+  hooks = {&run.report, &standard_input, &run.runner,
+           identity.vm_service.enabled};
   if (began) {
     // Report::Begin validated the run ID. Azahar omits argv[0], so the CLI
     // stages the executable on the guest SD card under this run's ID.
@@ -227,6 +262,19 @@ int main(int argc, char** argv) {
     const bool precompiled = Dart_IsPrecompiledRuntime();
     bool mode = !strcmp(ctr_program.build.mode, precompiled ? "aot" : "jit");
     bool start = mode && input_ready && romfs_ready;
+    if (romfs_mounted && start) {
+      std::string pkg_error;
+      if (!ctr::LoadRomfsPackageConfig("", &run.group.package_config_uri,
+                                       &run.group.package_config_json,
+                                       &pkg_error)) {
+        run.report.Output(pkg_error.c_str());
+        start = false;
+      }
+    }
+    if (vm_service_link_failed) {
+      run.report.Output("VM service requires a connected host link");
+      start = false;
+    }
     if (external_kernel && start) {
       if (precompiled) {
         run.report.Output("External kernel is unsupported in AOT builds");
@@ -242,16 +290,18 @@ int main(int argc, char** argv) {
                                 : loaded.error.c_str());
           start = false;
         } else {
-          run.group.kernel = std::move(loaded.bytes);
-          run.group.kernel_size = loaded.size;
+          auto kernel = std::make_shared<ctr::KernelBuffer>();
+          kernel->bytes = std::move(loaded.bytes);
+          kernel->size = loaded.size;
+          run.group.kernel = std::move(kernel);
         }
       }
     }
     // Match the SDK launcher: AOT sets --precompilation, both modes forward
     // --enable_asserts when enabled, and both enforce bounded CTR heap limits
     // derived from available C heap so exhaustion throws OutOfMemoryError.
-    const ctr::HeapBudget heap_budget =
-        ctr::ComputeHeapBudget(QueryAvailableCHeapBytes(), precompiled);
+    const ctr::HeapBudget heap_budget = ctr::ComputeHeapBudget(
+        QueryAvailableCHeapBytes(), precompiled, identity.vm_service.enabled);
     const ctr::HeapFlagStrings heap_flags = ctr::FormatHeapFlags(heap_budget);
     std::vector<const char*> vm_flags;
     if (precompiled) vm_flags.push_back("--precompilation");
@@ -300,10 +350,38 @@ int main(int argc, char** argv) {
       ctr::InstallDynamicLibraryLoader(&dl_loader);
       run.group.report = &run.report;
       run.group.script = run.script.c_str();
+      ctr::VmServiceContext vm_service_ctx;
+      bool vm_service_installed = false;
+      if (identity.vm_service.enabled) {
+        bool restart_supported = false;
+        ctr::KernelSlices platform_slices;
+        if (!precompiled &&
+            ctr::SplitConcatenatedKernel(ctr_program.kernel,
+                                         ctr_program.kernel_size,
+                                         &platform_slices)) {
+          vm_service_ctx.platform_kernel = platform_slices.platform;
+          vm_service_ctx.platform_kernel_size = platform_slices.platform_size;
+          restart_supported =
+              external_kernel || platform_slices.subprogram_count >= 2;
+        }
+        vm_service_ctx.report = &run.report;
+        vm_service_ctx.runner = &run.runner;
+        vm_service_ctx.config = identity.vm_service;
+        vm_service_ctx.temp_root = kTempDart;
+        vm_service_ctx.restart_supported = restart_supported;
+        vm_service_ctx.on_interrupt_stdin = [&standard_input] {
+          standard_input.Stop();
+        };
+        vm_service_ctx.on_stop_blocking_io = StopBlockingIo;
+        ctr::InstallVmServiceContext(&vm_service_ctx);
+        ctr::RegisterVmServiceRootCallbacks(&vm_service_ctx);
+        vm_service_installed = true;
+      }
       Dart_InitializeParams params = {};
       params.version = DART_INITIALIZE_PARAMS_CURRENT_VERSION;
       params.create_group = ctr::Embedder::CreateIsolateGroup;
       params.initialize_isolate = ctr::Embedder::InitializeChildIsolate;
+      params.shutdown_isolate = ctr::Embedder::ShutdownChildIsolate;
       params.cleanup_isolate = ctr::Embedder::CleanupChildIsolate;
       params.cleanup_group = ctr::Embedder::CleanupGroup;
       // NativeRuntime writes heap snapshots through the embedder.
@@ -327,7 +405,7 @@ int main(int argc, char** argv) {
         } else {
           bool input_lost = false;
           LightEvent_Init(&run.keepalives_stop, RESET_STICKY);
-          keepalives = threadCreate(SendKeepalives, &run, 4 * 1024,
+          keepalives = threadCreate(SendKeepalives, &run, kKeepaliveStackBytes,
                                     dart::ctr::kServicePriority, 0, false);
           if (!keepalives) {
             run.report.Output("CTR keepalive thread could not start");
@@ -361,6 +439,10 @@ int main(int argc, char** argv) {
         // then shut down the VM (killing and joining remaining child isolates
         // while EventHandler, IOService, Report, and keepalives remain alive).
         run.group.BeginShutdown();
+        if (vm_service_installed) {
+          vm_service_ctx.shutting_down.store(true, std::memory_order_release);
+        }
+        run.runner.BeginShutdown();
         StopBlockingIo();
         error = Dart_Cleanup();
         if (error) { cleanup = false; run.report.Output(error); free(error); }
@@ -370,6 +452,10 @@ int main(int argc, char** argv) {
           threadJoin(keepalives, U64_MAX);
           threadFree(keepalives);
         }
+      }
+      if (vm_service_installed) {
+        ctr::UnregisterVmServiceRootCallbacks();
+        ctr::InstallVmServiceContext(nullptr);
       }
       ctr::InstallDynamicLibraryLoader(nullptr);
       dl_loader.UnloadAll();

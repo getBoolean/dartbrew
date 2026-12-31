@@ -303,9 +303,8 @@ void main() {
       expect(build.launchArtifact, isA<EmbeddedAppArtifact>());
       expect(build.elfSha256, isNotNull);
       expect(build.application.path, endsWith('.3dsx'));
-      expect(sdk.calls('kernel').length, 2);
-      expect(sdk.calls('kernel')[0], contains('--no-link-platform'));
-      expect(sdk.calls('kernel')[1], isNot(contains('--no-link-platform')));
+      expect(sdk.calls('kernel').length, 1);
+      expect(sdk.calls('kernel').single, contains('--no-link-platform'));
     },
   );
 
@@ -341,7 +340,7 @@ void main() {
         ),
       );
       expect(withAssets.launchArtifact, isA<EmbeddedAppArtifact>());
-      expect(sdk.calls('kernel').single, isNot(contains('--no-link-platform')));
+      expect(sdk.calls('kernel').single, contains('--no-link-platform'));
 
       // Without allowSplitJit, pure Dart stays embedded too.
       final plain = Directory(p.join(owner.path, 'plain'))..createSync();
@@ -680,9 +679,8 @@ void main() {
       expect(build.launchArtifact, isA<EmbeddedAppArtifact>());
       expect(build.elfSha256, isNotNull);
       expect(build.application.path, endsWith('.3dsx'));
-      expect(sdk.calls('kernel').length, 2);
-      expect(sdk.calls('kernel')[0], contains('--no-link-platform'));
-      expect(sdk.calls('kernel')[1], isNot(contains('--no-link-platform')));
+      expect(sdk.calls('kernel').length, 1);
+      expect(sdk.calls('kernel').single, contains('--no-link-platform'));
     },
   );
 
@@ -722,7 +720,7 @@ void main() {
       );
       expect(nativeBuild.launchArtifact, isA<EmbeddedAppArtifact>());
       expect(sdk.calls('kernel').length, 1);
-      expect(sdk.calls('kernel').single, isNot(contains('--no-link-platform')));
+      expect(sdk.calls('kernel').single, contains('--no-link-platform'));
 
       // 2. Non-empty hookResult.
       final hookOwner = testFolder('split-jit-hook-');
@@ -791,7 +789,7 @@ void main() {
       );
       expect(hookBuild.launchArtifact, isA<EmbeddedAppArtifact>());
       expect(sdk.calls('kernel').length, 2);
-      expect(sdk.calls('kernel')[1], isNot(contains('--no-link-platform')));
+      expect(sdk.calls('kernel')[1], contains('--no-link-platform'));
     },
   );
 

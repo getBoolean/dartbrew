@@ -75,9 +75,9 @@ void main() {
     ]);
   });
 
-  test('analyze exit code 3 is returned unchanged', () async {
-    final r = await run(['analyze'], exitCode: 3);
-    expect(r.code, 3);
+  test('analyze is no longer in passthroughNames', () {
+    expect(passthroughNames, isNot(contains('analyze')));
+    expect(forwardHelpArguments(['help', 'analyze']), ['help', 'analyze']);
   });
 
   test(
@@ -141,20 +141,44 @@ void main() {
     });
   }
 
-  test('a .dart file suggests dartbrew run', () {
-    final message = unsupportedInvocationMessage(['hello.dart']);
-    expect(message, contains('dartbrew run hello.dart'));
-    expect(
-      unsupportedInvocationMessage(['--sdk', '/x', 'hello.dart']),
-      contains('dartbrew run hello.dart'),
-    );
-    expect(
-      unsupportedInvocationMessage(['--sdk=/x', 'hello.dart']),
-      contains('dartbrew run hello.dart'),
-    );
-    expect(unsupportedInvocationMessage(['format', 'hello.dart']), isNull);
-    expect(unsupportedInvocationMessage(['--version']), isNull);
-    expect(unsupportedInvocationMessage([]), isNull);
+  test('direct .dart invocations rewrite to dartbrew run preserving flags and '
+      'trailing args', () {
+    expect(rewriteDirectFileInvocation(['hello.dart']), ['run', 'hello.dart']);
+    expect(rewriteDirectFileInvocation(['hello.dart', '--foo', 'bar']), [
+      'run',
+      'hello.dart',
+      '--foo',
+      'bar',
+    ]);
+    expect(rewriteDirectFileInvocation(['--sdk', '/x', 'hello.dart', 'arg1']), [
+      '--sdk',
+      '/x',
+      'run',
+      'hello.dart',
+      'arg1',
+    ]);
+    expect(rewriteDirectFileInvocation(['--sdk=/x', 'hello.dart', '-v']), [
+      '--sdk=/x',
+      'run',
+      'hello.dart',
+      '-v',
+    ]);
+    expect(rewriteDirectFileInvocation(['format', 'hello.dart']), [
+      'format',
+      'hello.dart',
+    ]);
+    expect(rewriteDirectFileInvocation(['help', 'devtools']), [
+      'help',
+      'devtools',
+    ]);
+    expect(rewriteDirectFileInvocation(['--version']), ['--version']);
+    expect(rewriteDirectFileInvocation(['frobnicate']), ['frobnicate']);
+    expect(rewriteDirectFileInvocation([]), isEmpty);
+    expect(rewriteDirectFileInvocation(['--sdk', '/x']), ['--sdk', '/x']);
+  });
+
+  test('devtools is no longer in unsupportedNames', () {
+    expect(unsupportedNames, isNot(contains('devtools')));
   });
 
   test('quick verification lets a modified host-dart file pass', () async {

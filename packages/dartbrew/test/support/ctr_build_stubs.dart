@@ -7,6 +7,31 @@ import 'package:path/path.dart' as p;
 import 'elf_fixture.dart';
 import 'fake_sdk.dart';
 
+final _stubProgramIdentities = <String, Map<String, String>>{};
+
+/// Returns the `ctr_fixture`/`ctr_mode`/`ctr_compatibility`/`ctr_build_id`
+/// fields parsed from the `program.S` built alongside stub [appName].
+Map<String, String> stubProgramIdentity(String appName) =>
+    _stubProgramIdentities[appName] ?? const {};
+
+Map<String, String> _parseProgramIdentity(File programAsm) {
+  final source = programAsm.readAsStringSync();
+  String? readLabel(String label) {
+    final match = RegExp(
+      '$label:\\r?\\n\\.asciz ("(?:[^"\\\\]|\\\\.)*")',
+    ).firstMatch(source);
+    if (match == null) return null;
+    return jsonDecode(match.group(1)!) as String;
+  }
+
+  return {
+    'fixture': ?readLabel('ctr_fixture'),
+    'mode': ?readLabel('ctr_mode'),
+    'compatibility': ?readLabel('ctr_compatibility'),
+    'build_id': ?readLabel('ctr_build_id'),
+  };
+}
+
 /// Wraps a stub process and writes the tool's output files once it exits,
 /// so later stages and the 3DSX encoder find them.
 class _Materializing implements Process {
@@ -59,7 +84,10 @@ Future<Process> startBuildStub(
     return _QueryResult('devkitARM r68-1\nlibctru 2.7.1-1');
   }
   if (tool == 'nm') {
-    if (arguments.first == '-u') return _QueryResult(' U __aeabi_dadd');
+    if (arguments.contains('-u')) return _QueryResult(' U __aeabi_dadd');
+    if (arguments.contains('-D') && arguments.contains('--defined-only')) {
+      return _QueryResult('');
+    }
     final symbols = arguments.last.endsWith('.a')
         ? ['__ieee754_pow', 'sin', '__ieee754_log']
         : [
@@ -81,6 +109,7 @@ Future<Process> startBuildStub(
     return _QueryResult(symbols.map((s) => '$s T 0').join('\n'));
   }
   if (tool == 'readelf') {
+    if (arguments.first.startsWith('-d')) return _QueryResult('');
     return _QueryResult(
       arguments.first == '-A'
           ? 'Tag_CPU_arch: v6K\nTag_FP_arch: VFPv2\nTag_ABI_VFP_args: VFP registers'
@@ -132,7 +161,23 @@ Future<Process> startBuildStub(
         case 'as':
           File(after('-o')).writeAsStringSync('object');
         case 'ld':
-          File(after('-o')).writeAsBytesSync(linkedElfFixture());
+          final outPath = after('-o');
+          final programAsm = File(p.join(p.dirname(outPath), 'program.S'));
+          if (programAsm.existsSync()) {
+            final identity = _parseProgramIdentity(programAsm);
+            _stubProgramIdentities[p.basename(outPath)] = identity;
+            _stubProgramIdentities[p.setExtension(
+                  p.basename(outPath),
+                  '.3dsx',
+                )] =
+                identity;
+            final fixture = identity['fixture'];
+            final mode = identity['mode'];
+            if (fixture != null && mode != null) {
+              _stubProgramIdentities['dartbrew-$fixture-$mode.3dsx'] = identity;
+            }
+          }
+          File(outPath).writeAsBytesSync(linkedElfFixture());
       }
       return code;
     }),

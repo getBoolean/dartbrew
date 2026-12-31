@@ -4,11 +4,16 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:frontend_server/starter.dart' as frontend_server;
 import 'package:kernel/ast.dart';
 import 'package:kernel/binary/ast_from_binary.dart';
 import 'package:vm/kernel_front_end.dart'
     show createCompilerArgParser, runCompiler;
+import 'package:vm/modular/target/install.dart' show installAdditionalTargets;
 
+const _frontendServerFlag = '--frontend-server';
+const _inspectKernelFlag = '--inspect-kernel=';
+const _platformFlag = '--platform=';
 const _writeNativeSymbolsFlag = '--write-native-symbols=';
 const _maxDepfileBytes = 4 * 1024 * 1024;
 const _depfileReadChunkBytes = 64 * 1024;
@@ -229,7 +234,98 @@ int _findDepfileSeparator(String text) {
   return -1;
 }
 
+int _inspectKernel(List<String> arguments) {
+  String? kernelPath;
+  String? platformPath;
+  String? nativeSymbolsOutput;
+  for (final arg in arguments) {
+    if (arg.startsWith(_inspectKernelFlag)) {
+      if (kernelPath != null) {
+        stderr.writeln('Duplicate --inspect-kernel argument.');
+        return 64;
+      }
+      kernelPath = arg.substring(_inspectKernelFlag.length);
+    } else if (arg.startsWith(_platformFlag)) {
+      if (platformPath != null) {
+        stderr.writeln('Duplicate --platform argument.');
+        return 64;
+      }
+      platformPath = arg.substring(_platformFlag.length);
+    } else if (arg.startsWith(_writeNativeSymbolsFlag)) {
+      if (nativeSymbolsOutput != null) {
+        stderr.writeln('Duplicate --write-native-symbols argument.');
+        return 64;
+      }
+      nativeSymbolsOutput = arg.substring(_writeNativeSymbolsFlag.length);
+    } else {
+      stderr.writeln('Unknown --inspect-kernel argument: $arg');
+      return 64;
+    }
+  }
+  if (kernelPath == null ||
+      kernelPath.isEmpty ||
+      platformPath == null ||
+      platformPath.isEmpty) {
+    stderr.writeln(
+      'Usage: ctr-kernel --inspect-kernel=<kernel> --platform=<platform.dill> '
+      '[--write-native-symbols=<json>]',
+    );
+    return 64;
+  }
+  if (nativeSymbolsOutput != null && nativeSymbolsOutput.isEmpty) {
+    stderr.writeln('--write-native-symbols requires a non-empty path.');
+    return 64;
+  }
+  if (FileSystemEntity.typeSync(kernelPath, followLinks: false) !=
+      FileSystemEntityType.file) {
+    stderr.writeln('Kernel file is missing or not a regular file: $kernelPath');
+    return 1;
+  }
+  if (FileSystemEntity.typeSync(platformPath, followLinks: false) !=
+      FileSystemEntityType.file) {
+    stderr.writeln(
+      'Platform kernel is missing or not a regular file: $platformPath',
+    );
+    return 1;
+  }
+  try {
+    final loaded = _loadKernelWithPlatformUris(
+      kernelPath,
+      platformPath: platformPath,
+    );
+    verifyRetainedHooks(loaded.component);
+    if (nativeSymbolsOutput != null) {
+      final outType = FileSystemEntity.typeSync(
+        nativeSymbolsOutput,
+        followLinks: false,
+      );
+      if (outType != FileSystemEntityType.notFound &&
+          outType != FileSystemEntityType.file) {
+        stderr.writeln(
+          'Native symbols output is not a regular file: $nativeSymbolsOutput',
+        );
+        return 1;
+      }
+      final extracted = extractNativeSymbols(loaded.component);
+      File(nativeSymbolsOutput).writeAsStringSync('${jsonEncode(extracted)}\n');
+    }
+    return 0;
+  } on Object catch (error) {
+    stderr.writeln('Kernel inspection failed: $error');
+    return 1;
+  }
+}
+
 Future<void> main(List<String> arguments) async {
+  if (arguments.isNotEmpty && arguments.first == _frontendServerFlag) {
+    installAdditionalTargets();
+    exitCode = await frontend_server.starter(arguments.sublist(1));
+    return;
+  }
+  if (arguments.any((arg) => arg.startsWith(_inspectKernelFlag))) {
+    exitCode = _inspectKernel(arguments);
+    return;
+  }
   String? nativeSymbolsOutput;
   final compilerArgs = <String>['--target=ctr'];
   for (final arg in arguments) {
@@ -298,7 +394,12 @@ void verifyRetainedHooks(Component component) {
   final names = hooks.procedures
       .map((procedure) => procedure.name.text)
       .toSet();
-  for (final name in ['_getPrintClosure', '_print', '_localKernelPath']) {
+  for (final name in [
+    '_getPrintClosure',
+    '_print',
+    '_localKernelPath',
+    '_configurePackageConfig',
+  ]) {
     if (!names.contains(name)) throw StateError('Missing retained hook $name');
   }
   // dart:io members the launcher reaches through the SDK's SetupDartIoLibrary.

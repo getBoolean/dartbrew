@@ -11,7 +11,7 @@ TEST_TIMEOUT = timeout 20
 HOST_FLAGS = -std=c++20 -Wall -Wextra -Werror -pthread -Isource
 # Journal vectors shared with the host's verdict tests.
 VERDICT_VECTORS = ../../packages/dartbrew/test/data/verdict_vectors.json
-SOURCES = source/embedder.cc source/kernel_loader.cc source/lifecycle.cc source/report.cc source/link.cc source/loader.cc source/keyboard.cc source/stdin_source.cc source/storage.cc
+SOURCES = source/embedder.cc source/kernel_loader.cc source/kernel_slice.cc source/lifecycle.cc source/report.cc source/link.cc source/loader.cc source/keyboard.cc source/stdin_source.cc source/storage.cc source/vm_service.cc
 # Host stand-ins for libctru that the SDK host tests compile SDK sources against.
 SDK_FIXTURES = ../../toolchain/test
 SDK_VM_FLAGS = -std=c++20 -D__3DS__ -DDEBUG
@@ -47,6 +47,10 @@ host-test: build-dir loader-test
 	$(TEST_TIMEOUT) "$(BUILD)/input_test"
 	$(CXX) $(HOST_FLAGS) test/kernel_loader_test.cc source/kernel_loader.cc -o "$(BUILD)/kernel_loader_test"
 	$(TEST_TIMEOUT) "$(BUILD)/kernel_loader_test"
+	$(CXX) $(HOST_FLAGS) test/kernel_slice_test.cc source/kernel_slice.cc -o "$(BUILD)/kernel_slice_test"
+	$(TEST_TIMEOUT) "$(BUILD)/kernel_slice_test"
+	$(CXX) $(HOST_FLAGS) -DCTR_HOST_NO_DART test/vm_service_test.cc source/vm_service.cc source/kernel_loader.cc -o "$(BUILD)/vm_service_test"
+	$(TEST_TIMEOUT) "$(BUILD)/vm_service_test"
 
 # Production ELF32 ARMv6K shared-object loader host test (compiled against real arm-none-eabi .so fixtures when devkitARM is present).
 loader-test: build-dir
@@ -55,10 +59,18 @@ loader-test: build-dir
 	  printf '#include <stdlib.h>\nextern int host_log(const char*);\nstatic int g = 7;\n__attribute__((constructor)) static void init_fn(void) { g += 10; }\n__attribute__((destructor)) static void fini_fn(void) { g -= 10; }\nint add(int a, int b) { return a + b; }\nint use_imports(int a, int b) { host_log("ok"); return a / b + g; }\n' > "$(BUILD)/sample_so.c" && \
 	  printf '__thread int tls_var = 1;\nint get_tls(void) { return tls_var; }\n' > "$(BUILD)/tls_so.c" && \
 	  printf 'int gnu_add(int a, int b) { return a + b; }\n' > "$(BUILD)/gnu_so.c" && \
+	  printf 'int d_data = 40;\nstatic int g_d = 0;\n__attribute__((constructor)) static void init_d(void) { g_d += 10; }\n__attribute__((destructor)) static void fini_d(void) { g_d -= 10; }\nint d_val(void) { return d_data + g_d; }\n' > "$(BUILD)/libd_so.c" && \
+	  printf 'extern int d_val(void); extern int d_data;\nstatic int g_b = 0;\n__attribute__((constructor)) static void init_b(void) { g_b += 10; }\n__attribute__((destructor)) static void fini_b(void) { g_b -= 10; }\nint b_val(void) { return d_val() + d_data + g_b + 2; }\n' > "$(BUILD)/libb_so.c" && \
+	  printf 'extern int d_val(void);\nstatic int g_c = 0;\n__attribute__((constructor)) static void init_c(void) { g_c += 10; }\n__attribute__((destructor)) static void fini_c(void) { g_c -= 10; }\nint c_val(void) { return d_val() + g_c + 3; }\n' > "$(BUILD)/libc_dep_so.c" && \
+	  printf 'extern int b_val(void); extern int c_val(void);\nstatic int g_a = 0;\n__attribute__((constructor)) static void init_a(void) { g_a += 10; }\n__attribute__((destructor)) static void fini_a(void) { g_a -= 10; }\nint a_val(void) { return b_val() + c_val() + g_a; }\n' > "$(BUILD)/liba_so.c" && \
 	  /opt/devkitpro/devkitARM/bin/arm-none-eabi-gcc -marm -march=armv6k -mtune=mpcore -mfpu=vfp -mfloat-abi=hard -mtp=soft -fPIC -O2 -shared -nostdlib -Wl,-Bsymbolic -Wl,--hash-style=sysv -Wl,-z,max-page-size=0x1000 "$(BUILD)/sample_so.c" -o "$(BUILD)/libsample.so" && \
 	  /opt/devkitpro/devkitARM/bin/arm-none-eabi-gcc -marm -march=armv6k -mtune=mpcore -mfpu=vfp -mfloat-abi=hard -mtp=soft -fPIC -O2 -shared -nostdlib -Wl,-Bsymbolic -Wl,--hash-style=sysv -Wl,-z,max-page-size=0x1000 "$(BUILD)/tls_so.c" -o "$(BUILD)/libtls.so" && \
 	  /opt/devkitpro/devkitARM/bin/arm-none-eabi-gcc -marm -march=armv6k -mtune=mpcore -mfpu=vfp -mfloat-abi=hard -mtp=soft -fPIC -O2 -shared -nostdlib -Wl,-Bsymbolic -Wl,--hash-style=gnu -Wl,-z,max-page-size=0x1000 "$(BUILD)/gnu_so.c" -o "$(BUILD)/libgnu.so" && \
-	  $(TEST_TIMEOUT) "$(BUILD)/loader_test" "$(BUILD)/libsample.so" "$(BUILD)/libtls.so" "$(BUILD)/libgnu.so"; \
+	  /opt/devkitpro/devkitARM/bin/arm-none-eabi-gcc -marm -march=armv6k -mtune=mpcore -mfpu=vfp -mfloat-abi=hard -mtp=soft -fPIC -O2 -shared -nostdlib -Wl,-Bsymbolic -Wl,-soname,libd.so -Wl,--hash-style=sysv -Wl,-z,max-page-size=0x1000 "$(BUILD)/libd_so.c" -o "$(BUILD)/libd.so" && \
+	  /opt/devkitpro/devkitARM/bin/arm-none-eabi-gcc -marm -march=armv6k -mtune=mpcore -mfpu=vfp -mfloat-abi=hard -mtp=soft -fPIC -O2 -shared -nostdlib -Wl,-Bsymbolic -Wl,-soname,libb.so -Wl,--no-as-needed -Wl,--allow-shlib-undefined -Wl,--hash-style=sysv -Wl,-z,max-page-size=0x1000 "$(BUILD)/libb_so.c" -L"$(BUILD)" -ld -o "$(BUILD)/libb.so" && \
+	  /opt/devkitpro/devkitARM/bin/arm-none-eabi-gcc -marm -march=armv6k -mtune=mpcore -mfpu=vfp -mfloat-abi=hard -mtp=soft -fPIC -O2 -shared -nostdlib -Wl,-Bsymbolic -Wl,-soname,libc_dep.so -Wl,--no-as-needed -Wl,--allow-shlib-undefined -Wl,--hash-style=sysv -Wl,-z,max-page-size=0x1000 "$(BUILD)/libc_dep_so.c" -L"$(BUILD)" -ld -o "$(BUILD)/libc_dep.so" && \
+	  /opt/devkitpro/devkitARM/bin/arm-none-eabi-gcc -marm -march=armv6k -mtune=mpcore -mfpu=vfp -mfloat-abi=hard -mtp=soft -fPIC -O2 -shared -nostdlib -Wl,-Bsymbolic -Wl,-soname,liba.so -Wl,--no-as-needed -Wl,--allow-shlib-undefined -Wl,--hash-style=sysv -Wl,-z,max-page-size=0x1000 "$(BUILD)/liba_so.c" -L"$(BUILD)" -lb -lc_dep -o "$(BUILD)/liba.so" && \
+	  $(TEST_TIMEOUT) "$(BUILD)/loader_test" "$(BUILD)/libsample.so" "$(BUILD)/libtls.so" "$(BUILD)/libgnu.so" "$(BUILD)/liba.so"; \
 	else \
 	  if [ "$(REQUIRE_ARM_FIXTURES)" = "1" ]; then \
 	    echo "REQUIRE_ARM_FIXTURES=1 but /opt/devkitpro/devkitARM/bin/arm-none-eabi-gcc is missing" >&2; \
@@ -79,6 +91,8 @@ channel-test: build-dir
 # Host tests of launcher and SDK sources that need the patched SDK checkout.
 sdk-host-test: check-sdk build-dir loader-test channel-test
 	$(CXX) $(HOST_FLAGS) -I"$(SDK)/runtime/include" -c source/embedder.cc -o "$(BUILD)/embedder.o"
+	$(CXX) $(HOST_FLAGS) -I"$(SDK)/runtime/include" -I"$(SDK)/third_party/boringssl/src/include" -c source/vm_service.cc -o "$(BUILD)/vm_service.o"
+	$(CXX) $(HOST_FLAGS) -c source/kernel_slice.cc -o "$(BUILD)/kernel_slice.o"
 	$(CXX) $(HOST_FLAGS) -O2 -I"$(SDK)/runtime" test/rounded_addition_test.cc \
 	  "$(SDK)/runtime/vm/ctr_double_helpers.cc" -o "$(BUILD)/rounded_addition_test"
 	$(TEST_TIMEOUT) "$(BUILD)/rounded_addition_test"
@@ -173,7 +187,12 @@ io-barrier-check:
 host-vm: check-sdk build-dir
 	@test -n "$(VM_BUILD)"
 	"$(SDK)/buildtools/ninja/ninja" -C "$(VM_BUILD)" -j$(NINJA_JOBS) obj/runtime/bin/libdart_embedder_runtime_jit.a
-	"$(SDK)/buildtools/linux-x64/clang/bin/clang++" -std=c++20 -Wall -Wextra -Werror -pthread -rdynamic -static-libstdc++ \
-	  -I"$(abspath source)" -I"$(SDK)/runtime/include" \
+	"$(SDK)/buildtools/linux-x64/clang/bin/clang++" -std=c++20 -Wall -Wextra -Werror -Wno-unused-parameter -pthread -rdynamic -static-libstdc++ \
+	  -I"$(abspath source)" -I"$(SDK)/runtime" -I"$(SDK)/runtime/include" -I"$(SDK)/third_party/boringssl/src/include" \
 	  "$(abspath test/host_vm_test.cc)" $(foreach src,$(SOURCES),"$(abspath $(src))") \
 	  "$(VM_BUILD)/obj/runtime/bin/libdart_embedder_runtime_jit.a" -ldl -o "$(BUILD)/host_vm_test"
+	"$(SDK)/buildtools/linux-x64/clang/bin/clang++" -std=c++20 -Wall -Wextra -Werror -pthread -static-libstdc++ \
+	  -DCTR_LINK_POSIX_HOST -I"$(abspath source)" -I"$(SDK)/third_party/boringssl/src/include" \
+	  "$(abspath test/link_tls_test.cc)" "$(abspath source/link.cc)" \
+	  "$(VM_BUILD)/obj/runtime/bin/libdart_embedder_runtime_jit.a" -ldl -o "$(BUILD)/link_tls_test"
+	$(TEST_TIMEOUT) "$(BUILD)/link_tls_test"

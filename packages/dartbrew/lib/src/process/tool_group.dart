@@ -88,6 +88,12 @@ final class WindowsToolJob {
     _stop.send(null);
     return _done;
   }
+
+  /// Assigns an already-started external child process [processId] to this job
+  /// object so [terminate] tears down its full process tree on Windows.
+  ///
+  /// Returns `false` if the process exited before it could be assigned.
+  bool assignPid(int processId) => _WindowsJob.assignPid(name, processId);
 }
 
 Future<void> _ownJob((Isolate, SendPort, String) args) async {
@@ -136,31 +142,75 @@ abstract final class _WindowsJob {
   static final _close = _kernel
       .lookupFunction<Int32 Function(_WinHandle), int Function(_WinHandle)>(
         'CloseHandle',
+        isLeaf: true,
       );
   static final _lastError = _kernel
-      .lookupFunction<Uint32 Function(), int Function()>('GetLastError');
-  static Never _fail(String operation) => throw ProcessException(
+      .lookupFunction<Uint32 Function(), int Function()>(
+        'GetLastError',
+        isLeaf: true,
+      );
+  static final _createJobObject = _kernel
+      .lookupFunction<
+        _WinHandle Function(_WinHandle, Pointer<Utf16>),
+        _WinHandle Function(_WinHandle, Pointer<Utf16>)
+      >('CreateJobObjectW', isLeaf: true);
+  static final _setInformationJobObject = _kernel
+      .lookupFunction<
+        Int32 Function(_WinHandle, Int32, _WinHandle, Uint32),
+        int Function(_WinHandle, int, _WinHandle, int)
+      >('SetInformationJobObject', isLeaf: true);
+  static final _openJobObject = _kernel
+      .lookupFunction<
+        _WinHandle Function(Uint32, Int32, Pointer<Utf16>),
+        _WinHandle Function(int, int, Pointer<Utf16>)
+      >('OpenJobObjectW', isLeaf: true);
+  static final _openProcess = _kernel
+      .lookupFunction<
+        _WinHandle Function(Uint32, Int32, Uint32),
+        _WinHandle Function(int, int, int)
+      >('OpenProcess', isLeaf: true);
+  static final _assignProcessToJobObject = _kernel
+      .lookupFunction<
+        Int32 Function(_WinHandle, _WinHandle),
+        int Function(_WinHandle, _WinHandle)
+      >('AssignProcessToJobObject', isLeaf: true);
+  static final _waitForSingleObject = _kernel
+      .lookupFunction<
+        Uint32 Function(_WinHandle, Uint32),
+        int Function(_WinHandle, int)
+      >('WaitForSingleObject', isLeaf: true);
+  static final _getCurrentProcess = _kernel
+      .lookupFunction<_WinHandle Function(), _WinHandle Function()>(
+        'GetCurrentProcess',
+        isLeaf: true,
+      );
+  static final _terminateJobObject = _kernel
+      .lookupFunction<
+        Int32 Function(_WinHandle, Uint32),
+        int Function(_WinHandle, int)
+      >('TerminateJobObject', isLeaf: true);
+  static final _queryInformationJobObject = _kernel
+      .lookupFunction<
+        Int32 Function(_WinHandle, Int32, _WinHandle, Uint32, Pointer<Uint32>),
+        int Function(_WinHandle, int, _WinHandle, int, Pointer<Uint32>)
+      >('QueryInformationJobObject', isLeaf: true);
+
+  static Never _fail(String operation, int error) => throw ProcessException(
     operation,
     [],
-    'Could not manage build worker',
-    _lastError(),
+    'Could not manage child process',
+    error,
   );
 
   static _WinHandle create(String name) {
-    final create = _kernel
-        .lookupFunction<
-          _WinHandle Function(_WinHandle, Pointer<Utf16>),
-          _WinHandle Function(_WinHandle, Pointer<Utf16>)
-        >('CreateJobObjectW');
-    final configure = _kernel
-        .lookupFunction<
-          Int32 Function(_WinHandle, Int32, _WinHandle, Uint32),
-          int Function(_WinHandle, int, _WinHandle, int)
-        >('SetInformationJobObject');
-    final job = using(
-      (arena) => create(nullptr, name.toNativeUtf16(allocator: arena)),
-    );
-    if (job == nullptr) _fail('CreateJobObjectW');
+    final (job, createError) = using((arena) {
+      final handle = _createJobObject(
+        nullptr,
+        name.toNativeUtf16(allocator: arena),
+      );
+      return (handle, handle == nullptr ? _lastError() : 0);
+    });
+    if (job == nullptr) _fail('CreateJobObjectW', createError);
     try {
       // JOBOBJECT_EXTENDED_LIMIT_INFORMATION on both supported 64-bit hosts.
       // The first two LARGE_INTEGER fields precede BasicLimitInformation.LimitFlags.
@@ -168,19 +218,22 @@ abstract final class _WindowsJob {
       const extendedLimitSize = 144;
       const limitFlagsOffset = 16;
       const killOnJobClose = 0x2000;
-      using((arena) {
+      final (configured, setError) = using((arena) {
         final limits = arena<Uint8>(extendedLimitSize);
         (limits + limitFlagsOffset).cast<Uint32>().value = killOnJobClose;
-        if (configure(
+        final ok =
+            _setInformationJobObject(
               job,
               extendedLimitInformation,
               limits.cast(),
               extendedLimitSize,
-            ) ==
-            0) {
-          _fail('SetInformationJobObject');
-        }
+            ) !=
+            0;
+        return (ok, ok ? 0 : _lastError());
       });
+      if (!configured) {
+        _fail('SetInformationJobObject', setError);
+      }
       return job;
     } catch (_) {
       _close(job);
@@ -189,14 +242,17 @@ abstract final class _WindowsJob {
   }
 
   static _WinHandle open(String name, int access) {
-    final openJob = _kernel
-        .lookupFunction<
-          _WinHandle Function(Uint32, Int32, Pointer<Utf16>),
-          _WinHandle Function(int, int, Pointer<Utf16>)
-        >('OpenJobObjectW');
+    const errorFileNotFound = 2;
     return using((arena) {
-      final job = openJob(access, 0, name.toNativeUtf16(allocator: arena));
-      if (job == nullptr && _lastError() != 2) _fail('OpenJobObjectW');
+      final job = _openJobObject(
+        access,
+        0,
+        name.toNativeUtf16(allocator: arena),
+      );
+      if (job == nullptr) {
+        final error = _lastError();
+        if (error != errorFileNotFound) _fail('OpenJobObjectW', error);
+      }
       return job;
     });
   }
@@ -208,46 +264,67 @@ abstract final class _WindowsJob {
       throw StateError('Build job expired before worker startup');
     }
     try {
-      final currentProcess = _kernel
-          .lookupFunction<_WinHandle Function(), _WinHandle Function()>(
-            'GetCurrentProcess',
-          );
-      final assign = _kernel
-          .lookupFunction<
-            Int32 Function(_WinHandle, _WinHandle),
-            int Function(_WinHandle, _WinHandle)
-          >('AssignProcessToJobObject');
-      if (assign(job, currentProcess()) == 0) _fail('AssignProcessToJobObject');
+      if (_assignProcessToJobObject(job, _getCurrentProcess()) == 0) {
+        _fail('AssignProcessToJobObject', _lastError());
+      }
+    } finally {
+      _close(job);
+    }
+  }
+
+  static bool assignPid(String name, int processId) {
+    const assignProcess = 0x0001;
+    const processSetQuota = 0x0100;
+    const processTerminate = 0x0001;
+    const synchronize = 0x00100000;
+    const errorAccessDenied = 5;
+    const errorInvalidParameter = 87;
+    const waitObject0 = 0;
+    final job = open(name, assignProcess);
+    if (job == nullptr) {
+      throw StateError('Job object expired before child assignment.');
+    }
+    try {
+      final process = _openProcess(
+        processSetQuota | processTerminate | synchronize,
+        0,
+        processId,
+      );
+      if (process == nullptr) {
+        final error = _lastError();
+        if (error == errorInvalidParameter) return false;
+        _fail('OpenProcess', error);
+      }
+      try {
+        if (_assignProcessToJobObject(job, process) == 0) {
+          final error = _lastError();
+          if (error == errorInvalidParameter) return false;
+          if (error == errorAccessDenied &&
+              _waitForSingleObject(process, 0) == waitObject0) {
+            return false;
+          }
+          _fail('AssignProcessToJobObject', error);
+        }
+        return true;
+      } finally {
+        _close(process);
+      }
     } finally {
       _close(job);
     }
   }
 
   static Future<void> terminate(_WinHandle job) async {
-    final terminate = _kernel
-        .lookupFunction<
-          Int32 Function(_WinHandle, Uint32),
-          int Function(_WinHandle, int)
-        >('TerminateJobObject');
-    final query = _kernel
-        .lookupFunction<
-          Int32 Function(
-            _WinHandle,
-            Int32,
-            _WinHandle,
-            Uint32,
-            Pointer<Uint32>,
-          ),
-          int Function(_WinHandle, int, _WinHandle, int, Pointer<Uint32>)
-        >('QueryInformationJobObject');
     const basicAccountingInformation = 1;
     const accountingSize = 48;
     const activeProcessesOffset = 40;
     final info = calloc<Uint8>(accountingSize);
     try {
-      if (terminate(job, 130) == 0) _fail('TerminateJobObject');
+      if (_terminateJobObject(job, 130) == 0) {
+        _fail('TerminateJobObject', _lastError());
+      }
       for (;;) {
-        if (query(
+        if (_queryInformationJobObject(
               job,
               basicAccountingInformation,
               info.cast(),
@@ -255,7 +332,7 @@ abstract final class _WindowsJob {
               nullptr,
             ) ==
             0) {
-          _fail('QueryInformationJobObject');
+          _fail('QueryInformationJobObject', _lastError());
         }
         if ((info + activeProcessesOffset).cast<Uint32>().value == 0) break;
         await Future<void>.delayed(const Duration(milliseconds: 10));

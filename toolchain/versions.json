@@ -269,6 +269,38 @@
     {
       "path": "patches/dart/0066-ctr-subnormal-compiler-runtime.patch",
       "sha256": "cdcd86bacec3ad33747f0ca3ee94620b93e856257d2ed32077d93120901c5646"
+    },
+    {
+      "path": "patches/dart/0067-ctr-frontend-server.patch",
+      "sha256": "578703dc855a57ac00af6ac60af4056a60f14bdb424c74b98b2a98496da63047"
+    },
+    {
+      "path": "patches/dart/0068-ctr-dart-io-restart.patch",
+      "sha256": "6ee9ce6d377264f9649e8339817664b127961e98d2d894dd66b4d82c98b49805"
+    },
+    {
+      "path": "patches/dart/0069-ctr-large-page-slabs.patch",
+      "sha256": "bce78df625396b34d59ba8d012f6e05aa068aa9039d085f79fbc78e1c37d53c2"
+    },
+    {
+      "path": "patches/dart/0070-ctr-package-uri.patch",
+      "sha256": "553fede09883b4651179fb61ba117c2da363cb3984a3aa0ee7c07e0bc7e83ed0"
+    },
+    {
+      "path": "patches/dart/0071-ctr-vmservice-tls.patch",
+      "sha256": "6c78d3288c9264741c1215a052a9a2748de57ae3c3bf7391c44cccf9ac89bbe7"
+    },
+    {
+      "path": "patches/dart/0072-ctr-nonblocking-connect.patch",
+      "sha256": "e4acd06ec6d5fae48a1b69a33cfa2f7288fc700e997d6dfc50d060058a3a0718"
+    },
+    {
+      "path": "patches/dart/0073-ctr-so-error-convert.patch",
+      "sha256": "a4fc368c685a319037bc9c4b699f1d0285193c1f771437cbf1057f4ddb9e8856"
+    },
+    {
+      "path": "patches/dart/0074-ctr-single-kernel-bootstrap-root.patch",
+      "sha256": "9d7e57e412623dccc22f98af2934ec6119ebdb50b2ed3814f8c0eb2a74b4c6a1"
     }
   ],
   "dependencies": {

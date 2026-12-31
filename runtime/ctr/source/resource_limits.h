@@ -25,6 +25,7 @@ inline constexpr int kMaxOldGenHeapMb = 24;
 // Fallback old-gen caps when the C heap span cannot be queried.
 inline constexpr int kFallbackAotOldGenMb = 24;
 inline constexpr int kFallbackJitOldGenMb = 20;
+inline constexpr int kFallbackVmServiceJitOldGenMb = 16;
 
 // New-gen semi-space sizes (in MiB) and available-heap threshold selecting
 // between them.
@@ -36,6 +37,7 @@ inline constexpr int64_t kLargeNewGenThresholdMb = 48;
 // BoringSSL buffers, soc:U, dart:io, and loaded shared objects.
 inline constexpr int kAotNativeReserveMb = 20;
 inline constexpr int kJitNativeReserveMb = 28;
+inline constexpr int kVmServiceNativeReserveMb = 16;
 
 struct HeapBudget {
   int old_gen_mb = kFallbackAotOldGenMb;
@@ -49,20 +51,28 @@ struct HeapFlagStrings {
 
 inline HeapBudget ComputeHeapBudget(
     std::optional<size_t> available_c_heap_bytes,
-    bool precompiled) {
+    bool precompiled,
+    bool vm_service_enabled = false) {
+  const bool vm_service = vm_service_enabled && !precompiled;
   if (!available_c_heap_bytes.has_value()) {
     return HeapBudget{
-        precompiled ? kFallbackAotOldGenMb : kFallbackJitOldGenMb,
+        precompiled ? kFallbackAotOldGenMb
+                    : (vm_service ? kFallbackVmServiceJitOldGenMb
+                                  : kFallbackJitOldGenMb),
         kLargeNewGenSemiMb,
     };
   }
   const int64_t avail_mb =
       static_cast<int64_t>(*available_c_heap_bytes / (1024u * 1024u));
-  const int64_t new_gen_semi_mb = (avail_mb >= kLargeNewGenThresholdMb)
-                                      ? kLargeNewGenSemiMb
-                                      : kSmallNewGenSemiMb;
+  const int64_t vm_service_reserve_mb =
+      vm_service ? kVmServiceNativeReserveMb : 0;
+  const int64_t new_gen_semi_mb =
+      (avail_mb >= kLargeNewGenThresholdMb + vm_service_reserve_mb)
+          ? kLargeNewGenSemiMb
+          : kSmallNewGenSemiMb;
   const int64_t reserve_mb =
-      precompiled ? kAotNativeReserveMb : kJitNativeReserveMb;
+      (precompiled ? kAotNativeReserveMb : kJitNativeReserveMb) +
+      vm_service_reserve_mb;
   // libc owns the alignment padding and can reuse it for native allocations.
   const int64_t new_gen_backing_mb = 2 * new_gen_semi_mb;
   int64_t old_gen_mb = avail_mb - reserve_mb - new_gen_backing_mb;

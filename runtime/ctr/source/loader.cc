@@ -47,6 +47,7 @@ constexpr uint8_t kStvDefault = 0u;
 constexpr uint8_t kStvProtected = 3u;
 
 constexpr uint32_t kDtNull = 0u;
+constexpr uint32_t kDtNeeded = 1u;
 constexpr uint32_t kDtPltRelSz = 2u;
 constexpr uint32_t kDtHash = 4u;
 constexpr uint32_t kDtStrTab = 5u;
@@ -274,16 +275,53 @@ std::string JoinPath(const std::string& base, const std::string& rel) {
   return base + "/" + rel;
 }
 
+std::string DirnameOf(const std::string& path) {
+  const size_t pos = path.rfind('/');
+  if (pos == std::string::npos) return std::string();
+  if (pos == 0u) return "/";
+  if (path[pos - 1u] == ':') return path.substr(0u, pos + 1u);
+  return path.substr(0u, pos);
+}
+
+bool ValidateNeededSoname(const char* name,
+                          size_t max_len,
+                          std::string* out,
+                          char** error) {
+  if (name == nullptr) {
+    SetError(error, "DT_NEEDED soname must not be null");
+    return false;
+  }
+  const size_t len = strnlen(name, max_len);
+  if (len == 0u || len >= max_len || len > 255u) {
+    SetError(error, "DT_NEEDED soname has invalid length (%zu)", len);
+    return false;
+  }
+  for (size_t i = 0; i < len; ++i) {
+    const unsigned char c = static_cast<unsigned char>(name[i]);
+    if (c == '/' || c == '\\' || c == ':' || c < 0x20u || c == 0x7fu) {
+      SetError(error, "DT_NEEDED soname contains forbidden character");
+      return false;
+    }
+  }
+  std::string candidate(name, len);
+  if (candidate == "." || candidate == ".." ||
+      candidate.find("..") != std::string::npos) {
+    SetError(error, "invalid DT_NEEDED soname '%s'", candidate.c_str());
+    return false;
+  }
+  *out = std::move(candidate);
+  return true;
+}
+
 void AppendUnique(std::vector<std::string>* list, const std::string& value) {
   if (std::find(list->begin(), list->end(), value) == list->end()) {
     list->push_back(value);
   }
 }
 
-bool ReadRegularFile(const std::string& path,
-                     std::vector<uint8_t>* out,
-                     bool* out_not_found,
-                     char** error) {
+bool ProbeRegularFile(const std::string& path,
+                      bool* out_not_found,
+                      char** error) {
   *out_not_found = false;
   struct stat st = {};
   if (stat(path.c_str(), &st) != 0) {
@@ -305,13 +343,46 @@ bool ReadRegularFile(const std::string& path,
              path.c_str(), static_cast<long long>(st.st_size));
     return false;
   }
+  return true;
+}
+
+bool ReadRegularFileBytes(const std::string& path,
+                          std::vector<uint8_t>* out,
+                          bool* out_not_found,
+                          char** error) {
+  *out_not_found = false;
+  out->clear();
   FILE* file = std::fopen(path.c_str(), "rb");
   if (file == nullptr) {
-    if (errno == ENOENT) {
+    if (errno == ENOENT || errno == ENOTDIR) {
       *out_not_found = true;
       return false;
     }
     SetError(error, "cannot open '%s': %s", path.c_str(), std::strerror(errno));
+    return false;
+  }
+  struct stat st = {};
+  if (fstat(fileno(file), &st) != 0) {
+    const int err = errno;
+    std::fclose(file);
+    if (err == ENOENT || err == ENOTDIR) {
+      *out_not_found = true;
+      return false;
+    }
+    SetError(error, "cannot stat '%s': %s", path.c_str(), std::strerror(err));
+    return false;
+  }
+  if (!S_ISREG(st.st_mode)) {
+    std::fclose(file);
+    SetError(error, "'%s' is not a regular file", path.c_str());
+    return false;
+  }
+  if (st.st_size <= 0 ||
+      static_cast<uint64_t>(st.st_size) >
+          DynamicLibraryLoader::kMaxSharedObjectBytes) {
+    std::fclose(file);
+    SetError(error, "'%s' size (%lld bytes) is out of allowed bounds",
+             path.c_str(), static_cast<long long>(st.st_size));
     return false;
   }
   const size_t size = static_cast<size_t>(st.st_size);
@@ -320,12 +391,28 @@ bool ReadRegularFile(const std::string& path,
   const size_t nread = std::fread(out->data(), 1, size, file);
   const bool had_io_error = std::ferror(file) != 0;
   const int read_errno = errno;
-  std::fclose(file);
   if (nread != size) {
+    std::fclose(file);
     out->clear();
     SetError(error, "short read on '%s' (%zu of %zu bytes): %s", path.c_str(),
              nread, size,
              had_io_error ? std::strerror(read_errno) : "unexpected EOF");
+    return false;
+  }
+  errno = 0;
+  const int extra = std::fgetc(file);
+  const bool had_eof_error = std::ferror(file) != 0;
+  const int eof_errno = errno;
+  std::fclose(file);
+  if (extra != EOF || had_eof_error) {
+    out->clear();
+    if (had_eof_error) {
+      SetError(error, "error verifying EOF on '%s': %s", path.c_str(),
+               std::strerror(eof_errno));
+    } else {
+      SetError(error, "'%s' grew while being read (expected %zu bytes)",
+               path.c_str(), size);
+    }
     return false;
   }
   return true;
@@ -463,7 +550,8 @@ DynamicLibraryLoader::~DynamicLibraryLoader() { UnloadAll(); }
 
 bool DynamicLibraryLoader::BuildSearchPaths(const char* library_path,
                                             std::vector<std::string>* out_paths,
-                                            char** error) const {
+                                            char** error,
+                                            const std::string& parent_dir) const {
   out_paths->clear();
   if (library_path == nullptr || library_path[0] == '\0') {
     SetError(error, "shared library path must not be empty");
@@ -476,6 +564,9 @@ bool DynamicLibraryLoader::BuildSearchPaths(const char* library_path,
   }
   if (!ValidateRelativeLibraryPath(raw, error)) return false;
   const bool has_lib_prefix = raw.rfind("lib/", 0) == 0;
+  if (!parent_dir.empty()) {
+    AppendUnique(out_paths, JoinPath(parent_dir, raw));
+  }
   AppendUnique(out_paths, raw);
   if (!config_.app_dir.empty()) {
     AppendUnique(out_paths, JoinPath(config_.app_dir, raw));
@@ -496,6 +587,15 @@ bool DynamicLibraryLoader::BuildSearchPaths(const char* library_path,
 }
 
 void* DynamicLibraryLoader::Open(const char* library_path, char** error) {
+  std::vector<std::string> active_keys;
+  return OpenInternal(library_path, std::string(), &active_keys, error);
+}
+
+void* DynamicLibraryLoader::OpenInternal(
+    const char* library_path,
+    const std::string& parent_dir,
+    std::vector<std::string>* active_keys,
+    char** error) {
   if (!config_.memory_ops.has_exec_support(config_.memory_ops.ctx)) {
     SetError(error,
              "DynamicLibrary.open requires Luma3DS executable memory support "
@@ -503,14 +603,15 @@ void* DynamicLibraryLoader::Open(const char* library_path, char** error) {
     return nullptr;
   }
   std::vector<std::string> candidates;
-  if (!BuildSearchPaths(library_path, &candidates, error)) return nullptr;
+  if (!BuildSearchPaths(library_path, &candidates, error, parent_dir)) {
+    return nullptr;
+  }
 
   std::string chosen_path;
-  std::vector<uint8_t> bytes;
   for (const auto& candidate : candidates) {
     bool not_found = false;
     char* io_error = nullptr;
-    if (ReadRegularFile(candidate, &bytes, &not_found, &io_error)) {
+    if (ProbeRegularFile(candidate, &not_found, &io_error)) {
       chosen_path = candidate;
       break;
     }
@@ -522,7 +623,7 @@ void* DynamicLibraryLoader::Open(const char* library_path, char** error) {
     std::free(io_error);
   }
 
-  if (chosen_path.empty()) {
+  auto set_not_found_error = [&]() {
     std::string searched;
     for (size_t i = 0; i < candidates.size(); ++i) {
       if (i > 0) searched += ", ";
@@ -530,20 +631,84 @@ void* DynamicLibraryLoader::Open(const char* library_path, char** error) {
     }
     SetError(error, "shared library '%s' not found (searched: %s)",
              library_path, searched.c_str());
+  };
+
+  if (chosen_path.empty()) {
+    set_not_found_error();
     return nullptr;
   }
 
-  return LoadFromBytes(chosen_path, bytes.data(), bytes.size(), error);
+  if (std::find(active_keys->begin(), active_keys->end(), chosen_path) !=
+      active_keys->end()) {
+    SetError(error, "cyclic shared library dependency involving '%s'",
+             chosen_path.c_str());
+    return nullptr;
+  }
+  if (active_keys->size() >= kMaxLoadDepth) {
+    SetError(error, "shared library dependency depth exceeds limit (%zu)",
+             kMaxLoadDepth);
+    return nullptr;
+  }
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (Module* existing : modules_) {
+      if (existing->key == chosen_path) {
+        existing->ref_count++;
+        return existing;
+      }
+    }
+  }
+
+  std::vector<uint8_t> bytes;
+  bool not_found = false;
+  char* io_error = nullptr;
+  if (!ReadRegularFileBytes(chosen_path, &bytes, &not_found, &io_error)) {
+    if (not_found) {
+      std::free(io_error);
+      set_not_found_error();
+    } else if (error != nullptr) {
+      *error = io_error;
+    } else {
+      std::free(io_error);
+    }
+    return nullptr;
+  }
+
+  return LoadFromBytesInternal(chosen_path, bytes.data(), bytes.size(),
+                               active_keys, &bytes, error);
 }
 
 void* DynamicLibraryLoader::LoadFromBytes(const std::string& canonical_key,
                                           const uint8_t* bytes,
                                           size_t size,
                                           char** error) {
+  std::vector<std::string> active_keys;
+  return LoadFromBytesInternal(canonical_key, bytes, size, &active_keys,
+                               /*owned_bytes=*/nullptr, error);
+}
+
+void* DynamicLibraryLoader::LoadFromBytesInternal(
+    const std::string& canonical_key,
+    const uint8_t* bytes,
+    size_t size,
+    std::vector<std::string>* active_keys,
+    std::vector<uint8_t>* owned_bytes,
+    char** error) {
   if (!config_.memory_ops.has_exec_support(config_.memory_ops.ctx)) {
     SetError(error,
              "DynamicLibrary.open requires Luma3DS executable memory support "
              "on CTR");
+    return nullptr;
+  }
+  if (std::find(active_keys->begin(), active_keys->end(), canonical_key) !=
+      active_keys->end()) {
+    SetError(error, "cyclic shared library dependency involving '%s'",
+             canonical_key.c_str());
+    return nullptr;
+  }
+  if (active_keys->size() >= kMaxLoadDepth) {
+    SetError(error, "shared library dependency depth exceeds limit (%zu)",
+             kMaxLoadDepth);
     return nullptr;
   }
   {
@@ -682,6 +847,21 @@ void* DynamicLibraryLoader::LoadFromBytes(const std::string& canonical_key,
                                (flags & kPfW) != 0u, (flags & kPfX) != 0u});
   }
 
+  bool bytes_reserved = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (span > kMaxTotalSharedObjectBytes ||
+        total_mapped_bytes_ > kMaxTotalSharedObjectBytes - span) {
+      SetError(error,
+               "total mapped shared library memory would exceed limit "
+               "(%zu + %u > %zu bytes)",
+               total_mapped_bytes_, span, kMaxTotalSharedObjectBytes);
+      return nullptr;
+    }
+    total_mapped_bytes_ += span;
+    bytes_reserved = true;
+  }
+
   auto* mod = new Module();
   mod->key = canonical_key;
   mod->min_vaddr = min_vaddr;
@@ -690,6 +870,10 @@ void* DynamicLibraryLoader::LoadFromBytes(const std::string& canonical_key,
   mod->image = static_cast<uint8_t*>(
       config_.memory_ops.alloc_aligned(config_.memory_ops.ctx, kPageSize, span));
   if (mod->image == nullptr) {
+    if (bytes_reserved) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      total_mapped_bytes_ -= span;
+    }
     delete mod;
     SetError(error, "failed to allocate %u bytes for shared library", span);
     return nullptr;
@@ -704,7 +888,9 @@ void* DynamicLibraryLoader::LoadFromBytes(const std::string& canonical_key,
   auto fail_and_cleanup = [&](char* own_error) -> void* {
     if (error != nullptr) *error = own_error;
     else std::free(own_error);
+    auto deps = std::move(mod->dependencies);
     DestroyModule(mod, /*run_fini=*/false);
+    ReleaseDependencies(std::move(deps));
     return nullptr;
   };
 
@@ -722,6 +908,12 @@ void* DynamicLibraryLoader::LoadFromBytes(const std::string& canonical_key,
     if (filesz > 0u) {
       std::memcpy(mod->image + dst, bytes + offset, filesz);
     }
+  }
+
+  if (owned_bytes != nullptr) {
+    std::vector<uint8_t>().swap(*owned_bytes);
+    bytes = nullptr;
+    size = 0u;
   }
 
   uint32_t dynamic_off = 0u;
@@ -749,12 +941,20 @@ void* DynamicLibraryLoader::LoadFromBytes(const std::string& canonical_key,
   uint32_t init_arraysz = 0u;
   uint32_t fini_array_vaddr = 0u;
   uint32_t fini_arraysz = 0u;
+  std::vector<uint32_t> needed_str_offsets;
 
   for (uint32_t off = 0u; off + 8u <= dynamic_filesz; off += 8u) {
     const uint32_t tag = ReadU32(mod->image + dynamic_off + off);
     const uint32_t val = ReadU32(mod->image + dynamic_off + off + 4u);
     if (tag == kDtNull) break;
     switch (tag) {
+      case kDtNeeded:
+        if (needed_str_offsets.size() >= kMaxNeededCount) {
+          return fail_and_cleanup(AllocError(
+              "DT_NEEDED count exceeds limit (%zu)", kMaxNeededCount));
+        }
+        needed_str_offsets.push_back(val);
+        break;
       case kDtHash:
         have_hash = ToImageOffset(min_vaddr, span, val, 8u, &hash_off);
         break;
@@ -884,6 +1084,52 @@ void* DynamicLibraryLoader::LoadFromBytes(const std::string& canonical_key,
         "ELF dynamic metadata tables must not reside in writable segments"));
   }
 
+  std::vector<std::string> needed_names;
+  needed_names.reserve(needed_str_offsets.size());
+  for (uint32_t name_off : needed_str_offsets) {
+    if (name_off >= mod->strsz) {
+      return fail_and_cleanup(AllocError(
+          "DT_NEEDED string offset %u out of bounds (strsz=%u)", name_off,
+          mod->strsz));
+    }
+    std::string soname;
+    char* name_error = nullptr;
+    if (!ValidateNeededSoname(
+            reinterpret_cast<const char*>(mod->image + mod->strtab + name_off),
+            mod->strsz - name_off, &soname, &name_error)) {
+      return fail_and_cleanup(
+          name_error != nullptr ? name_error
+                                : AllocError("invalid DT_NEEDED soname"));
+    }
+    AppendUnique(&needed_names, soname);
+  }
+
+  if (!needed_names.empty()) {
+    struct ActiveKeyGuard {
+      std::vector<std::string>* keys;
+      ActiveKeyGuard(std::vector<std::string>* k, const std::string& key)
+          : keys(k) {
+        keys->push_back(key);
+      }
+      ~ActiveKeyGuard() { keys->pop_back(); }
+    } active_guard(active_keys, canonical_key);
+    const std::string mod_dir = DirnameOf(canonical_key);
+    mod->dependencies.reserve(needed_names.size());
+    for (const std::string& soname : needed_names) {
+      char* dep_error = nullptr;
+      void* dep_handle =
+          OpenInternal(soname.c_str(), mod_dir, active_keys, &dep_error);
+      if (dep_handle == nullptr) {
+        return fail_and_cleanup(
+            dep_error != nullptr
+                ? dep_error
+                : AllocError("failed to load dependency '%s' of '%s'",
+                             soname.c_str(), canonical_key.c_str()));
+      }
+      mod->dependencies.push_back(static_cast<Module*>(dep_handle));
+    }
+  }
+
   auto sym_name = [&](uint32_t sym_index) -> const char* {
     const uint32_t name_off = ReadU32(mod->image + mod->symtab + 16u * sym_index);
     if (name_off >= mod->strsz) return "(invalid)";
@@ -1000,14 +1246,29 @@ void* DynamicLibraryLoader::LoadFromBytes(const std::string& canonical_key,
       } else {
         const char* name = sym_name(r_sym);
         bool ok = false;
-        if (config_.import_resolver != nullptr) {
-          ok = config_.import_resolver(config_.import_resolver_ctx, name,
-                                       &value);
-        } else {
-          void* found = ResolveProcessSymbol(config_, name);
-          if (found != nullptr) {
+        if (!mod->dependencies.empty()) {
+          void* dep_found = nullptr;
+          {
+            std::lock_guard<std::mutex> lock(mutex_);
+            dep_found =
+                ResolveInModuleLocked(mod, name, /*include_root=*/false);
+          }
+          if (dep_found != nullptr) {
             ok = true;
-            value = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(found));
+            value =
+                static_cast<uint32_t>(reinterpret_cast<uintptr_t>(dep_found));
+          }
+        }
+        if (!ok) {
+          if (config_.import_resolver != nullptr) {
+            ok = config_.import_resolver(config_.import_resolver_ctx, name,
+                                         &value);
+          } else {
+            void* found = ResolveProcessSymbol(config_, name);
+            if (found != nullptr) {
+              ok = true;
+              value = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(found));
+            }
           }
         }
         if (!ok && bind != kStbWeak) {
@@ -1117,7 +1378,9 @@ void* DynamicLibraryLoader::LoadFromBytes(const std::string& canonical_key,
   }
   if (duplicate_winner != nullptr) {
     // Destroy duplicate outside mutex_ so .fini_array cannot deadlock.
+    auto deps = std::move(mod->dependencies);
     DestroyModule(mod, /*run_fini=*/true);
+    ReleaseDependencies(std::move(deps));
     return duplicate_winner;
   }
   return mod;
@@ -1125,6 +1388,77 @@ void* DynamicLibraryLoader::LoadFromBytes(const std::string& canonical_key,
 
 bool DynamicLibraryLoader::IsValidHandleLocked(const void* handle) const {
   return std::find(modules_.begin(), modules_.end(), handle) != modules_.end();
+}
+
+void* DynamicLibraryLoader::LookupSymbolInSingleModule(const Module* mod,
+                                                       const char* symbol,
+                                                       void** weak_out) {
+  const uint32_t bias = mod->base - mod->min_vaddr;
+  for (uint32_t i = 1; i < mod->nsyms; ++i) {
+    const uint8_t* sym = mod->image + mod->symtab + 16u * i;
+    const uint16_t shndx = ReadU16(sym + 14u);
+    if (shndx == kShnUndef || shndx == kShnCommon) continue;
+    const uint8_t bind = sym[12u] >> 4u;
+    const uint8_t vis = sym[13u] & 0x3u;
+    if ((bind != kStbGlobal && bind != kStbWeak) ||
+        (vis != kStvDefault && vis != kStvProtected)) {
+      continue;
+    }
+    const uint32_t name_off = ReadU32(sym);
+    if (name_off >= mod->strsz) continue;
+    const char* candidate =
+        reinterpret_cast<const char*>(mod->image + mod->strtab + name_off);
+    if (std::strcmp(candidate, symbol) != 0) continue;
+    const uint32_t value =
+        shndx == kShnAbs ? ReadU32(sym + 4u) : bias + ReadU32(sym + 4u);
+    void* addr = reinterpret_cast<void*>(static_cast<uintptr_t>(value));
+    if (bind == kStbGlobal) return addr;
+    if (weak_out != nullptr && *weak_out == nullptr) *weak_out = addr;
+  }
+  return nullptr;
+}
+
+void* DynamicLibraryLoader::ResolveInModuleLocked(const Module* root,
+                                                  const char* symbol,
+                                                  bool include_root) {
+  if (root == nullptr || symbol == nullptr || symbol[0] == '\0') {
+    return nullptr;
+  }
+  std::vector<const Module*> current_tier;
+  std::vector<const Module*> visited;
+  visited.push_back(root);
+  if (include_root) {
+    current_tier.push_back(root);
+  } else {
+    for (const Module* dep : root->dependencies) {
+      if (std::find(visited.begin(), visited.end(), dep) == visited.end()) {
+        visited.push_back(dep);
+        current_tier.push_back(dep);
+      }
+    }
+  }
+  while (!current_tier.empty()) {
+    void* weak_match = nullptr;
+    for (const Module* mod : current_tier) {
+      if (void* global_match =
+              LookupSymbolInSingleModule(mod, symbol, &weak_match)) {
+        return global_match;
+      }
+    }
+    if (weak_match != nullptr) return weak_match;
+
+    std::vector<const Module*> next_tier;
+    for (const Module* mod : current_tier) {
+      for (const Module* dep : mod->dependencies) {
+        if (std::find(visited.begin(), visited.end(), dep) == visited.end()) {
+          visited.push_back(dep);
+          next_tier.push_back(dep);
+        }
+      }
+    }
+    current_tier = std::move(next_tier);
+  }
+  return nullptr;
 }
 
 void* DynamicLibraryLoader::Resolve(void* handle,
@@ -1149,32 +1483,40 @@ void* DynamicLibraryLoader::Resolve(void* handle,
     return nullptr;
   }
   const auto* mod = static_cast<const Module*>(handle);
-  const uint32_t bias = mod->base - mod->min_vaddr;
-  void* weak_match = nullptr;
-  for (uint32_t i = 1; i < mod->nsyms; ++i) {
-    const uint8_t* sym = mod->image + mod->symtab + 16u * i;
-    const uint16_t shndx = ReadU16(sym + 14u);
-    if (shndx == kShnUndef || shndx == kShnCommon) continue;
-    const uint8_t bind = sym[12u] >> 4u;
-    const uint8_t vis = sym[13u] & 0x3u;
-    if ((bind != kStbGlobal && bind != kStbWeak) ||
-        (vis != kStvDefault && vis != kStvProtected)) {
-      continue;
-    }
-    const uint32_t name_off = ReadU32(sym);
-    if (name_off >= mod->strsz) continue;
-    const char* candidate =
-        reinterpret_cast<const char*>(mod->image + mod->strtab + name_off);
-    if (std::strcmp(candidate, symbol) != 0) continue;
-    const uint32_t value =
-        shndx == kShnAbs ? ReadU32(sym + 4u) : bias + ReadU32(sym + 4u);
-    void* addr = reinterpret_cast<void*>(static_cast<uintptr_t>(value));
-    if (bind == kStbGlobal) return addr;
-    if (weak_match == nullptr) weak_match = addr;
+  if (void* found = ResolveInModuleLocked(mod, symbol, /*include_root=*/true)) {
+    return found;
   }
-  if (weak_match != nullptr) return weak_match;
   SetError(error, "symbol '%s' not found in '%s'", symbol, mod->key.c_str());
   return nullptr;
+}
+
+void DynamicLibraryLoader::ReleaseDependencies(std::vector<Module*> deps) {
+  std::vector<Module*> stack;
+  stack.reserve(deps.size());
+  for (Module* dep : deps) {
+    stack.push_back(dep);
+  }
+  while (!stack.empty()) {
+    Module* candidate = stack.back();
+    stack.pop_back();
+    if (candidate == nullptr) continue;
+    Module* dead = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      auto it = std::find(modules_.begin(), modules_.end(), candidate);
+      if (it != modules_.end() && --(*it)->ref_count == 0u) {
+        dead = *it;
+        modules_.erase(it);
+      }
+    }
+    if (dead != nullptr) {
+      auto sub_deps = std::move(dead->dependencies);
+      DestroyModule(dead, /*run_fini=*/true);
+      for (Module* sub : sub_deps) {
+        stack.push_back(sub);
+      }
+    }
+  }
 }
 
 void DynamicLibraryLoader::Unload(void* handle, char** error) {
@@ -1198,7 +1540,9 @@ void DynamicLibraryLoader::Unload(void* handle, char** error) {
     }
   }
   if (to_destroy != nullptr) {
+    auto deps = std::move(to_destroy->dependencies);
     DestroyModule(to_destroy, /*run_fini=*/true);
+    ReleaseDependencies(std::move(deps));
   }
 }
 
@@ -1231,6 +1575,8 @@ void DynamicLibraryLoader::DestroyModule(Module* mod, bool run_fini) {
     if (restored) {
       config_.memory_ops.free_aligned(config_.memory_ops.ctx, mod->image,
                                       mod->span);
+      std::lock_guard<std::mutex> lock(mutex_);
+      total_mapped_bytes_ -= mod->span;
     }
   }
   delete mod;

@@ -23,22 +23,32 @@ struct BuildIdentity {
   const char* build_id;
 };
 // Run identity: the begin record's keys, plus the optional host.
+struct VmServiceConfig {
+  bool enabled = false;
+  uint16_t port = 0;
+  bool stay_resident = false;
+  bool tls = false;
+};
 struct RunConfig {
   std::string schema, run_id, fixture, mode, compatibility, artifact_sha256, build_id,
       environment;
   bool host = false;
   uint8_t address[4] = {};
   uint16_t port = 0;
+  std::string host_tls_sha256;
   std::vector<std::string> args;
+  VmServiceConfig vm_service;
 };
 // Reads sdmc:/ctr-runtime-run.cfg syntax: eight key lines, then for schema 2
-// an optional host=<ipv4>:<port> line and an optional args=<base64url> line.
-// Values are validated by Report::Begin.
+// an optional host=<ipv4>:<port> line, an optional host_tls=<64 lowercase hex>
+// line after host=, and an optional args=<base64url> line. Values are
+// validated by Report::Begin.
 bool ReadConfig(FILE* config, RunConfig* run);
 enum class ArgIdentity { absent, ok, invalid };
 // Reads netloader argv identity tokens (docs/ctr-native-sdk.md). The
 // host comes from the netloader address (libctru __3dslink_host, zero when
-// absent) plus --ctr-host-port. Linked build values fill omitted keys.
+// absent) plus --ctr-host-port, with optional --ctr-host-tls=<64 lowercase hex>.
+// Linked build values fill omitted keys.
 ArgIdentity ReadArgs(int argc, char** argv, const BuildIdentity& build,
                      const uint8_t link_host[4], RunConfig* run);
 struct LinkReturnPlan {
@@ -86,9 +96,14 @@ class Report {
   void Attach(Sink* sink);
   // Bare newline to the attached sink only, never stdout or the journal.
   void Keepalive();
+  // Sink-only control events (never stdout or the journal). Partial
+  // stdout/stderr lines are flushed first so ordering matches output.
+  void VmService(std::string_view uri, std::string_view tls_sha256 = {});
+  void IsolateState(std::string_view state);
  private:
   void Emit(const std::string& record);
   void EmitLocked(const std::string& record);
+  void EmitSinkOnlyLocked(const std::string& record);
   void OutputRecordLocked(std::string_view text, bool continues,
                           bool is_stderr = false);
   void OutputLocked(std::string_view text);

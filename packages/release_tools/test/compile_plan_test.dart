@@ -264,6 +264,13 @@ void main() {
         expect(sources, contains('sdk/runtime/vm/os_thread_ctr.cc'));
         expect(sources, contains('sdk/runtime/bin/ctr/io_ctr.cc'));
         expect(sources, contains('launcher/main.cc'));
+        final launcherUnit = result.units.singleWhere(
+          (u) => u['source'] == 'launcher/main.cc',
+        );
+        expect(
+          launcherUnit['flags'],
+          contains('-I@src@/sdk/third_party/boringssl/src/include'),
+        );
         expect(sources, contains('toolchain/native_layout_check.cc'));
         expect(sources, isNot(contains('toolchain/soft_math_bridge.cc')));
         expect(

@@ -21,8 +21,13 @@ struct HostLink final : ctr::Source {
     return static_cast<intptr_t>(count);
   }
   void StopReading() override { stopped = true; }
+  void ResetReading() override {
+    stopped = false;
+    ++resets;
+  }
   std::string sent;
   int reads = 0;
+  int resets = 0;
   bool stopped = false;
 };
 // stdin.readLineSync(): one byte at a time up to LF; false at end of input.
@@ -153,4 +158,34 @@ int main() {
   uint8_t byte;
   assert(blocked_stdin.Read(&byte, 1) == 0);
   assert(!blocking_keyboard.Serve());
+
+  // Reset() discards buffered unread bytes and re-arms the underlying keyboard.
+  HostLink reset_link;
+  reset_link.sent = "stale\n";
+  ctr::StdinSource reset_host(reset_link);
+  uint8_t one_byte = 0;
+  assert(reset_host.Read(&one_byte, 1) == 1 && one_byte == 's');
+  reset_host.Stop();
+  assert(reset_host.Read(&one_byte, 1) == 1 && one_byte == 't');
+  reset_host.Reset();
+  assert(reset_link.resets == 1);
+  assert(!reset_link.stopped);
+  reset_link.sent = "next\n";
+  std::string next_line;
+  assert(ReadLine(reset_host, &next_line) && next_line == "next");
+
+  blocking_keyboard.ResetReading();
+  g_blocking.entered = false;
+  g_blocking.released = true;
+  std::string after_reset;
+  std::atomic<bool> reset_done{false};
+  std::thread reset_reader([&] {
+    assert(ReadLine(blocked_stdin, &after_reset));
+    reset_done = true;
+  });
+  while (!reset_done) {
+    if (!blocking_keyboard.Serve()) std::this_thread::yield();
+  }
+  reset_reader.join();
+  assert(after_reset == "late");
 }

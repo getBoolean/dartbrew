@@ -7,6 +7,7 @@ import 'package:crypto/crypto.dart';
 import 'package:dartbrew/src/commands/devices.dart';
 import 'package:dartbrew/src/commands/run.dart';
 import 'package:dartbrew/src/device/device.dart';
+import 'package:dartbrew/src/device/tls_session.dart';
 import 'package:dartbrew/src/device/transport.dart';
 import 'package:dartbrew/src/process/process.dart';
 import 'package:dartbrew/src/targets/ctr/azahar.dart';
@@ -337,7 +338,8 @@ void main() {
     expect(upload.argv, contains('--ctr-host-port=${r.hostPort}'));
     expect(upload.identity('schema'), '2');
     expect(upload.identity('environment'), 'hardware');
-    expect(upload.identity('mode'), 'jit');
+    expect(upload.identity('mode'), isNull);
+    expect(stubProgramIdentity(upload.name)['mode'], 'jit');
     expect(upload.identity('run_id'), matches(RegExp(r'^[0-9a-f]{32}$')));
     final app = File(p.join(r.output, 'dartbrew-hello-jit.3dsx'));
     expect(upload.payload, app.readAsBytesSync());
@@ -717,7 +719,8 @@ void main() {
     ]);
     // Still JIT because `--mode aot` appeared after the entrypoint as an app
     // argument, matching `dart run`.
-    expect(upload.identity('mode'), 'jit');
+    expect(upload.identity('mode'), isNull);
+    expect(stubProgramIdentity(upload.name)['mode'], 'jit');
     final commands =
         jsonDecode(
               File(p.join(r.output, 'work/commands.json')).readAsStringSync(),
@@ -1244,6 +1247,7 @@ void main() {
           uploadedKernelPath = kernel.path;
           final values = <String, String>{};
           int? port;
+          String? hostTls;
           for (final token in arguments) {
             if (token.startsWith('--ctr-run=')) {
               final pair = token.substring('--ctr-run='.length);
@@ -1251,15 +1255,21 @@ void main() {
               values[pair.substring(0, eq)] = pair.substring(eq + 1);
             } else if (token.startsWith('--ctr-host-port=')) {
               port = int.parse(token.substring('--ctr-host-port='.length));
+            } else if (token.startsWith('--ctr-host-tls=')) {
+              hostTls = token.substring('--ctr-host-tls='.length);
             }
           }
-          final socket = await Socket.connect(
-            InternetAddress.loopbackIPv4,
-            port!,
-          );
+          final socket = hostTls != null
+              ? await connectPinnedSecureSocket(
+                  InternetAddress.loopbackIPv4,
+                  port!,
+                  fingerprintSha256: hostTls,
+                )
+              : await Socket.connect(InternetAddress.loopbackIPv4, port!);
+          final linked = stubProgramIdentity(p.basename(uploadedRunnerPath!));
           final runId = values['run_id']!;
           socket.writeln(
-            'CTR_RUNTIME ${jsonEncode({'event': 'begin', 'schema': int.parse(values['schema']!), 'run_id': runId, 'fixture': values['fixture'], 'mode': values['mode'], 'compatibility': values['compatibility'], 'artifact_sha256': values['artifact_sha256'], 'build_id': values['build_id'], 'environment': values['environment']})}',
+            'CTR_RUNTIME ${jsonEncode({'event': 'begin', 'schema': int.parse(values['schema']!), 'run_id': runId, 'fixture': values['fixture'] ?? linked['fixture'], 'mode': values['mode'] ?? linked['mode'], 'compatibility': values['compatibility'] ?? linked['compatibility'], 'artifact_sha256': values['artifact_sha256'], 'build_id': values['build_id'] ?? linked['build_id'], 'environment': values['environment']})}',
           );
           socket.writeln(
             'CTR_RUNTIME ${jsonEncode({'event': 'assert', 'run_id': runId, 'name': 'cleanup', 'status': 'pass'})}',

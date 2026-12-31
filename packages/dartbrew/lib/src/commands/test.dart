@@ -5,6 +5,7 @@ import 'package:args/command_runner.dart';
 import 'package:path/path.dart' as p;
 
 import '../device/device.dart';
+import '../device/device_choice.dart';
 import '../device/device_runner.dart';
 import '../device/transport.dart';
 import '../errors.dart';
@@ -122,6 +123,12 @@ class _TestCommand extends Command<int> {
         help: 'Do not run tests associated with the specified tags.',
         splitCommas: false,
       )
+      ..addMultiOption(
+        'preset',
+        abbr: 'P',
+        help: 'The configuration preset(s) to use from dart_test.yaml.',
+        splitCommas: false,
+      )
       ..addOption(
         'timeout',
         help: 'The default test timeout. For example: 15s, 2x, none.',
@@ -146,6 +153,13 @@ class _TestCommand extends Command<int> {
         'verdict',
         negatable: false,
         help: 'Write run.json and verdict.json next to the test application.',
+      )
+      ..addFlag(
+        'allow-insecure-hybrid',
+        negatable: false,
+        help:
+            'Allow plaintext LAN hybrid tests (spawnHybridUri and '
+            'spawnHybridCode) on consoles without TLS.',
       )
       ..addFlag(
         'color',
@@ -228,6 +242,12 @@ class _TestCommand extends Command<int> {
       _err.writeln(warning);
     }
 
+    final allowInsecureHybrid = args.flag('allow-insecure-hybrid');
+    final enableHybrid = switch (settings.device) {
+      Azahar() => true,
+      ConsoleAt() || DiscoverConsole() => settings.tls || allowInsecureHybrid,
+    };
+
     if (settings.buildOnly) {
       final entry = _writeEntrypoint(
         project,
@@ -240,6 +260,7 @@ class _TestCommand extends Command<int> {
           settings,
           entry: entry.path,
           fixture: _fixture(project, entry.path),
+          enableHybrid: enableHybrid,
           err: _err,
           buildDirectory: 'test',
         );
@@ -279,6 +300,7 @@ class _TestCommand extends Command<int> {
         suites,
         baseConfig: plan.entrypointConfig,
         writeVerdict: args.flag('verdict'),
+        enableHybrid: enableHybrid,
         buildProcesses: buildProcesses,
       );
     } finally {
@@ -297,6 +319,7 @@ class _TestCommand extends Command<int> {
     List<SelectedTestSuite> selected, {
     required TestEntrypointConfig baseConfig,
     required bool writeVerdict,
+    required bool enableHybrid,
     required BuildProcesses? buildProcesses,
   }) async {
     final project = settings.project;
@@ -315,6 +338,7 @@ class _TestCommand extends Command<int> {
           settings,
           entry: entry.path,
           fixture: _fixture(project, entry.path),
+          enableHybrid: enableHybrid,
           onOutput: session.addOutput,
           onError: session.addOutput,
           err: _err,
@@ -462,12 +486,23 @@ class _TestCommand extends Command<int> {
       tags: baseConfig.tags,
       excludeTags: baseConfig.excludeTags,
       timeout: baseConfig.timeout,
+      skip: baseConfig.skip,
+      skipReason: baseConfig.skipReason,
+      retry: baseConfig.retry,
+      addTags: baseConfig.addTags,
+      verboseTrace: baseConfig.verboseTrace,
       failFast: baseConfig.failFast,
       runSkipped: baseConfig.runSkipped,
       chainStackTraces: baseConfig.chainStackTraces,
+      foldStackFrames: baseConfig.foldStackFrames,
+      tagRules: baseConfig.tagRules,
       randomizeOrderingSeed: baseConfig.randomizeOrderingSeed,
       suiteFilters: [for (final suite in suites) suite.filter],
       firstId: firstId,
+      // Keep the generated entrypoint device-independent so `--build-only`
+      // warms the build cache across Azahar and console runs. Runtime access
+      // is gated by DeviceRunner's `enableHybrid` flag.
+      enableHybrid: true,
     ),
   );
 

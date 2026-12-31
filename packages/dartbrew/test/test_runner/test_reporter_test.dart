@@ -159,7 +159,7 @@ void main() {
     expect(r.code, 1);
   });
 
-  test('a test using spawnHybridUri names the hybrid area', () {
+  test('a test using spawnHybridUri is not classified as unsupported', () {
     final stream = RecordedStream();
     final suite = stream.suite('test/hybrid_test.dart');
     final id = stream.start(suite, 'talks to the host');
@@ -176,13 +176,7 @@ void main() {
       ..done();
     final r = _render(stream.lines);
 
-    expect(
-      r.out,
-      contains(
-        'hybrid tests (spawnHybridUri and spawnHybridCode) is not supported '
-        'on CTR',
-      ),
-    );
+    expect(r.out, isNot(contains('is not supported on CTR')));
     expect(r.code, 1);
   });
 
@@ -510,9 +504,6 @@ void main() {
           'Isolate.spawnUri',
       'Unsupported operation: Isolate.spawnUri': 'Isolate.spawnUri',
       "Invalid argument(s): Failed to load dynamic library 'libx.so'": 'FFI',
-      "Unsupported operation: Can't connect to the test runner.\n"
-              'spawnHybridUri() is currently only supported within "dart test".':
-          'hybrid tests (spawnHybridUri and spawnHybridCode)',
       'Unsupported operation: Platform_OperatingSystem is not supported on '
               'CTR (dart:io)\n#0      _ProcessImpl._start':
           'processes',
@@ -538,6 +529,8 @@ void main() {
       '#0      _ProcessUtils._exit',
       'OSError: EIO\n#0      ProcessInfo_CurrentRSS (dart:io)',
       'IsolateSpawnException: Unable to spawn isolate: Bad state: boom',
+      "Unsupported operation: Can't connect to the test runner.\n"
+          'spawnHybridUri() is currently only supported within "dart test".',
       "SocketException: Connection refused (OS Error: Connection refused, "
           'errno = 111), address = 127.0.0.1, port = 9\n'
           '#0      _NativeSocket.startConnect',
@@ -1195,5 +1188,134 @@ void main() {
         expect(r.out, endsWith('00:00 +1 ~1: All other tests passed!\n'));
       },
     );
+  });
+
+  group('dartbrew.retry handling', () {
+    test('clears pendingErrors for an active test so a failing first attempt '
+        'followed by a passing retry succeeds and drops dartbrew.retry from '
+        'JSON output', () {
+      final lines = [
+        'DARTBREW_TEST ${jsonEncode({
+          'type': 'suite',
+          'time': 0,
+          'suite': {'id': 0, 'platform': 'vm', 'path': 'test/flaky_test.dart'},
+        })}',
+        'DARTBREW_TEST ${jsonEncode({
+          'type': 'testStart',
+          'time': 1,
+          'test': {
+            'id': 1,
+            'name': 'flaky',
+            'suiteID': 0,
+            'groupIDs': <int>[],
+            'metadata': {'skip': false, 'skipReason': null},
+            'line': null,
+            'column': null,
+            'url': null,
+          },
+        })}',
+        'DARTBREW_TEST ${jsonEncode({'type': 'error', 'testID': 1, 'error': 'attempt 1 boom', 'stackTrace': '', 'isFailure': true})}',
+        'DARTBREW_TEST ${jsonEncode({'type': 'print', 'testID': 1, 'messageType': 'print', 'message': 'Retry: flaky'})}',
+        'DARTBREW_TEST ${jsonEncode({'type': 'dartbrew.retry', 'testID': 1})}',
+        'DARTBREW_TEST ${jsonEncode({'type': 'testDone', 'testID': 1, 'result': 'success', 'skipped': false, 'hidden': false})}',
+        'DARTBREW_TEST ${jsonEncode({'type': 'done', 'success': true})}',
+      ];
+
+      for (final (name, makeRenderer) in [
+        ('CompactRenderer', (StringBuffer o) => CompactRenderer(o)),
+        ('ExpandedRenderer', (StringBuffer o) => ExpandedRenderer(o)),
+        ('FailuresOnlyRenderer', (StringBuffer o) => FailuresOnlyRenderer(o)),
+      ]) {
+        final out = StringBuffer();
+        final session = TestSession(
+          makeRenderer(out),
+          elapsed: () => Duration.zero,
+        )..begin(1);
+        for (final line in lines) {
+          session.addOutput(line);
+        }
+        expect(session.finish(), 0, reason: name);
+        expect(session.passed, 1, reason: name);
+        expect(session.failed, 0, reason: name);
+        expect('$out', isNot(contains('[E]')), reason: name);
+        expect('$out', isNot(contains('attempt 1 boom')), reason: name);
+      }
+
+      final jsonReport = _render(lines, json: true);
+      expect(jsonReport.code, 0);
+      final events = [
+        for (final line in const LineSplitter().convert(jsonReport.out))
+          jsonDecode(line) as Map<String, Object?>,
+      ];
+      events.forEach(_expectProtocolEvent);
+      expect(events.map((e) => e['type']), isNot(contains('dartbrew.retry')));
+      expect(
+        events.singleWhere((e) => e['type'] == 'testDone')['result'],
+        'success',
+      );
+      expect(events.last, {'type': 'done', 'success': true, 'time': 0});
+    });
+
+    test('still fails when the retry attempt emits another error', () {
+      final r = _render([
+        'DARTBREW_TEST ${jsonEncode({
+          'type': 'suite',
+          'time': 0,
+          'suite': {'id': 0, 'platform': 'vm', 'path': 'test/flaky_test.dart'},
+        })}',
+        'DARTBREW_TEST ${jsonEncode({
+          'type': 'testStart',
+          'time': 1,
+          'test': {
+            'id': 1,
+            'name': 'flaky',
+            'suiteID': 0,
+            'groupIDs': <int>[],
+            'metadata': {'skip': false, 'skipReason': null},
+            'line': null,
+            'column': null,
+            'url': null,
+          },
+        })}',
+        'DARTBREW_TEST ${jsonEncode({'type': 'error', 'testID': 1, 'error': 'attempt 1', 'stackTrace': '', 'isFailure': true})}',
+        'DARTBREW_TEST ${jsonEncode({'type': 'dartbrew.retry', 'testID': 1})}',
+        'DARTBREW_TEST ${jsonEncode({'type': 'error', 'testID': 1, 'error': 'attempt 2', 'stackTrace': '', 'isFailure': true})}',
+        'DARTBREW_TEST ${jsonEncode({'type': 'testDone', 'testID': 1, 'result': 'success', 'skipped': false, 'hidden': false})}',
+        'DARTBREW_TEST ${jsonEncode({'type': 'done', 'success': true})}',
+      ]);
+      expect(r.code, 1);
+      expect(r.out, isNot(contains('attempt 1')));
+      expect(r.out, contains('attempt 2'));
+    });
+
+    test('ignores dartbrew.retry arriving after testDone', () {
+      final r = _render([
+        'DARTBREW_TEST ${jsonEncode({
+          'type': 'suite',
+          'time': 0,
+          'suite': {'id': 0, 'platform': 'vm', 'path': 'test/flaky_test.dart'},
+        })}',
+        'DARTBREW_TEST ${jsonEncode({
+          'type': 'testStart',
+          'time': 1,
+          'test': {
+            'id': 1,
+            'name': 'flaky',
+            'suiteID': 0,
+            'groupIDs': <int>[],
+            'metadata': {'skip': false, 'skipReason': null},
+            'line': null,
+            'column': null,
+            'url': null,
+          },
+        })}',
+        'DARTBREW_TEST ${jsonEncode({'type': 'error', 'testID': 1, 'error': 'real failure', 'stackTrace': '', 'isFailure': true})}',
+        'DARTBREW_TEST ${jsonEncode({'type': 'testDone', 'testID': 1, 'result': 'failure', 'skipped': false, 'hidden': false})}',
+        'DARTBREW_TEST ${jsonEncode({'type': 'dartbrew.retry', 'testID': 1})}',
+        'DARTBREW_TEST ${jsonEncode({'type': 'done', 'success': false})}',
+      ]);
+      expect(r.code, 1);
+      expect(r.out, contains('real failure'));
+    });
   });
 }

@@ -11,6 +11,9 @@ dependencies:
   ffi: 2.2.0
   image: 4.13.1
   path: 1.9.1
+  pointycastle: 4.0.0
+  vm_service: 15.4.0
+  watcher: 1.2.1
   yaml: 3.1.4
 dev_dependencies:
   lints: 6.1.0

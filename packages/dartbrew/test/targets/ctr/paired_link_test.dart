@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:dartbrew/src/device/run_identity.dart';
 import 'package:dartbrew/src/errors.dart';
 import 'package:dartbrew/src/targets/ctr/paired_link.dart';
 import 'package:test/test.dart';
@@ -1599,5 +1600,207 @@ void main() {
       ),
     );
     await s3;
+  });
+
+  group('readRuntimeLog', () {
+    test('streams /ctr-runtime.log over passive RETR with chunks', () async {
+      await writeKey(secret);
+      final dataServer = await _bindPassivePort(host, server.port);
+      final dataPort = dataServer.port;
+      final dataSockets = StreamIterator(dataServer);
+      addTearDown(() async {
+        await dataSockets.cancel();
+        await dataServer.close();
+      });
+      final logText = 'line1\nline2\nline3\n';
+      final chunks = <List<int>>[];
+
+      final serving = () async {
+        final socket = await server.first;
+        socket.write('220 dartbrew-link\r\n');
+        await for (final line in _lines(socket)) {
+          if (await handleMutualLogin(socket, line, 'a' * 32) != null) continue;
+          if (line == 'PASV') {
+            socket.write(
+              '227 Passive (127,0,0,1,${dataPort ~/ 256},${dataPort % 256})\r\n',
+            );
+          } else if (line == 'RETR /ctr-runtime.log') {
+            socket.write('150 Opening data connection\r\n');
+            expect(await dataSockets.moveNext(), isTrue);
+            final data = dataSockets.current;
+            data.add(utf8.encode('line1\n'));
+            await data.flush();
+            data.add(utf8.encode('line2\nline3\n'));
+            await data.flush();
+            await data.close();
+            await data.drain<void>().timeout(const Duration(seconds: 5));
+            socket.write('226 Transfer complete\r\n');
+          } else {
+            socket.write('502 Unexpected $line\r\n');
+          }
+        }
+        socket.destroy();
+      }();
+
+      final bytes = await link.readRuntimeLog(host, onChunk: chunks.add);
+      await serving;
+      expect(utf8.decode(bytes), logText);
+      expect(utf8.decode([for (final c in chunks) ...c]), logText);
+    });
+
+    test('enforces maxBytes cap and reports 550 missing file', () async {
+      await writeKey(secret);
+      final dataServer = await _bindPassivePort(host, server.port);
+      final dataPort = dataServer.port;
+      final dataSockets = StreamIterator(dataServer);
+      addTearDown(() async {
+        await dataSockets.cancel();
+        await dataServer.close();
+      });
+
+      final serving = () async {
+        var requestIndex = 0;
+        await for (final socket in server.take(2)) {
+          final current = requestIndex++;
+          socket.write('220 dartbrew-link\r\n');
+          await for (final line in _lines(socket)) {
+            if (await handleMutualLogin(socket, line, 'b' * 32) != null) {
+              continue;
+            }
+            if (line == 'PASV') {
+              socket.write(
+                '227 Passive (127,0,0,1,${dataPort ~/ 256},${dataPort % 256})\r\n',
+              );
+            } else if (line == 'RETR /ctr-runtime.log') {
+              if (current == 0) {
+                socket.write('150 Opening data connection\r\n');
+                expect(await dataSockets.moveNext(), isTrue);
+                final data = dataSockets.current;
+                data.add(List.filled(64, 0x41));
+                await data.flush();
+                await data.close();
+              } else {
+                socket.write('550 File not found\r\n');
+              }
+            }
+          }
+          socket.destroy();
+        }
+      }();
+
+      await expectLater(
+        link.readRuntimeLog(host, maxBytes: 16),
+        throwsA(
+          isA<DartbrewException>().having(
+            (e) => e.message,
+            'message',
+            contains('exceeded maximum size'),
+          ),
+        ),
+      );
+      await expectLater(
+        link.readRuntimeLog(host),
+        throwsA(
+          isA<DartbrewException>().having(
+            (e) => e.message,
+            'message',
+            contains('not found'),
+          ),
+        ),
+      );
+      await serving;
+    });
+
+    test('upload and uploadSplitJit preserve trailing --dartbrew-hybrid=peer: '
+        'verbatim for runtime resolution', () async {
+      await writeKey(secret);
+      final digest = sha256.convert(utf8.encode('3DSX')).toString();
+      final kernel = File('${app.parent.path}${Platform.pathSeparator}app.dill')
+        ..writeAsBytesSync(utf8.encode('DILL'));
+      final kernelDigest = sha256.convert(utf8.encode('DILL')).toString();
+      final token = 'd' * 64;
+      final rawArg = '--dartbrew-hybrid=peer:17491:$token';
+      final encoded = encodeRunArguments([rawArg]);
+      final runLines = <String>[];
+      final serving = () async {
+        await for (final socket in server.take(2)) {
+          socket.write('220 dartbrew-link\r\n');
+          await for (final line in _lines(socket)) {
+            if (await handleMutualLogin(socket, line, 'e' * 32) != null) {
+              continue;
+            }
+            if (line == 'SITE PUTZ $digest 4' ||
+                line == 'SITE PUTZ $kernelDigest 4 dill') {
+              socket.write('200 ready\r\n');
+            } else if (line.startsWith('SITE RUN ')) {
+              runLines.add(line);
+              socket.write('200 Launch scheduled\r\n');
+            }
+          }
+          socket.destroy();
+        }
+      }();
+      await link.upload(host, app, arguments: ['--ctr-args=$encoded']);
+      await link.uploadSplitJit(
+        host,
+        runner: app,
+        kernel: kernel,
+        arguments: ['--ctr-args=$encoded'],
+      );
+      await serving;
+      expect(runLines, hasLength(2));
+      List<String> decodeSent(String line) {
+        final hex = line.split(' ').last;
+        final bytes = [
+          for (var i = 0; i < hex.length; i += 2)
+            int.parse(hex.substring(i, i + 2), radix: 16),
+        ];
+        final args = utf8.decode(bytes).split('\x00');
+        final sentArgs = args
+            .singleWhere((a) => a.startsWith('--ctr-args='))
+            .substring('--ctr-args='.length);
+        final padded = sentArgs.padRight(
+          sentArgs.length + (4 - sentArgs.length % 4) % 4,
+          '=',
+        );
+        return (jsonDecode(utf8.decode(base64Url.decode(padded))) as List)
+            .cast<String>();
+      }
+
+      expect(decodeSent(runLines[0]), [rawArg]);
+      expect(decodeSent(runLines[1]), [rawArg]);
+    });
+
+    test(
+      'upload validates Rosalina argv budget before uploading payloads',
+      () async {
+        await writeKey(secret);
+        final token = 'f' * 64;
+        final peerArg = '--dartbrew-hybrid=peer:17491:$token';
+        final args = [
+          '--ctr-args=${encodeRunArguments(['x' * 700, peerArg])}',
+        ];
+
+        var accepted = false;
+        final sub = server.listen((socket) {
+          accepted = true;
+          socket.destroy();
+        });
+        addTearDown(sub.cancel);
+
+        await expectLater(
+          link.upload(host, app, arguments: args),
+          throwsA(
+            isA<DartbrewException>().having(
+              (e) => e.message,
+              'message',
+              contains('Rosalina loader block'),
+            ),
+          ),
+        );
+        await pumpEventQueue();
+        expect(accepted, isFalse);
+      },
+    );
   });
 }

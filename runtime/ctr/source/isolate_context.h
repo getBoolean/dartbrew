@@ -4,11 +4,20 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include "report.h"
 #include "resource_limits.h"
+#include "sync.h"
 namespace ctr {
+struct KernelBuffer {
+  std::unique_ptr<uint8_t[]> bytes;
+  intptr_t size = 0;
+};
+
 // Shared across the main isolate and all lightweight child isolates spawned in
-// the same isolate group. Must outlive Dart_Cleanup().
+// the same isolate group. The root application context must outlive
+// Dart_Cleanup(); per-generation and child-group contexts are heap-allocated
+// and freed in Embedder::CleanupGroup().
 struct IsolateGroupContext {
   static constexpr int kMaxLiveChildIsolates = ctr::kMaxLiveChildIsolates;
 
@@ -27,21 +36,32 @@ struct IsolateGroupContext {
   // lightweight children inherit the same standalone launcher settings.
   bool disable_exit = false;
   bool compile_all = false;
+  bool is_app_generation = false;
   std::string kernel_uri;
-  std::unique_ptr<uint8_t[]> kernel;
-  intptr_t kernel_size = 0;
+  std::string romfs_root;
+  std::string package_config_uri;
+  std::string package_config_json;
+  std::shared_ptr<const KernelBuffer> kernel;
   std::atomic<int> live_children{0};
   std::atomic<bool> shutting_down{false};
+  std::atomic<bool> restarting{false};
+  Mutex children_mutex_;
+  std::unordered_set<void*> active_children_;
+
+  bool IsStoppingOrRestarting() const {
+    return shutting_down.load(std::memory_order_acquire) ||
+           restarting.load(std::memory_order_acquire);
+  }
 
   bool TryAcquireChildSlot() {
-    if (shutting_down.load(std::memory_order_acquire)) return false;
+    if (IsStoppingOrRestarting()) return false;
     int current = live_children.load(std::memory_order_relaxed);
     while (current < kMaxLiveChildIsolates) {
-      if (shutting_down.load(std::memory_order_acquire)) return false;
+      if (IsStoppingOrRestarting()) return false;
       if (live_children.compare_exchange_weak(
               current, current + 1, std::memory_order_acq_rel,
               std::memory_order_relaxed)) {
-        if (shutting_down.load(std::memory_order_acquire)) {
+        if (IsStoppingOrRestarting()) {
           live_children.fetch_sub(1, std::memory_order_acq_rel);
           return false;
         }
@@ -57,6 +77,33 @@ struct IsolateGroupContext {
 
   void BeginShutdown() {
     shutting_down.store(true, std::memory_order_release);
+  }
+
+  void BeginRestart() { restarting.store(true, std::memory_order_release); }
+
+  void EndRestart() { restarting.store(false, std::memory_order_release); }
+
+  void RegisterChildIsolate(void* isolate) {
+    if (isolate == nullptr) return;
+    Lock lock(children_mutex_);
+    active_children_.insert(isolate);
+  }
+
+  void UnregisterChildIsolate(void* isolate) {
+    if (isolate == nullptr) return;
+    Lock lock(children_mutex_);
+    active_children_.erase(isolate);
+  }
+
+  // Invokes |kill| for each registered active child while holding
+  // |children_mutex_| so ShutdownChildIsolate cannot let the VM free a child
+  // handle concurrently with |kill|.
+  template <typename KillFn>
+  void KillActiveChildren(KillFn&& kill) {
+    Lock lock(children_mutex_);
+    for (void* child : active_children_) {
+      kill(child);
+    }
   }
 };
 }  // namespace ctr

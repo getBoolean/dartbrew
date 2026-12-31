@@ -888,14 +888,14 @@ void main() {
       expect(generated, contains('Timeout.parse("2x")'));
       expect(generated, contains('const bool _failFast = true;'));
       expect(generated, contains('const bool _runSkipped = true;'));
-      expect(generated, contains('chainStackTraces: false'));
+      expect(generated, contains('const bool _baseChainStackTraces = false;'));
       expect(generated, contains('math.Random(123)'));
       expect(generated, contains('RegExp("foo")'));
       expect(generated, contains('"bar"'));
     });
 
     test(
-      'loads dart_test.yaml, warns on unsupported keys including tags maps, '
+      'loads dart_test.yaml, warns on unsupported desktop-only keys, '
       'supports 1m30s timeouts, and lets CLI flags override scalar options',
       () async {
         final project = _project({
@@ -906,6 +906,10 @@ include_tags: fast
 exclude_tags: flaky
 fail_fast: true
 reporter: failures-only
+concurrency: 4
+pause_after_load: true
+override_platforms:
+  vm: {}
 tags:
   slow:
     timeout: 2x
@@ -919,11 +923,27 @@ presets:
         expect(r.code, 0, reason: r.err);
         expect(
           r.err,
-          contains('Warning: unsupported dart_test.yaml option "tags"'),
+          contains('Warning: unsupported dart_test.yaml option "concurrency"'),
         );
         expect(
           r.err,
-          contains('Warning: unsupported dart_test.yaml option "presets"'),
+          contains(
+            'Warning: unsupported dart_test.yaml option "pause_after_load"',
+          ),
+        );
+        expect(
+          r.err,
+          contains(
+            'Warning: unsupported dart_test.yaml option "override_platforms"',
+          ),
+        );
+        expect(
+          r.err,
+          isNot(contains('unsupported dart_test.yaml option "tags"')),
+        );
+        expect(
+          r.err,
+          isNot(contains('unsupported dart_test.yaml option "presets"')),
         );
         final generated = File(
           p.join(
@@ -1508,7 +1528,10 @@ timeout: 1m 30s
         expect(generated, contains('BooleanSelector.parse("slow")'));
         expect(generated, contains('BooleanSelector.parse("flaky")'));
         expect(generated, contains('const bool _runSkipped = true;'));
-        expect(generated, contains('chainStackTraces: false'));
+        expect(
+          generated,
+          contains('const bool _baseChainStackTraces = false;'),
+        );
         expect(generated, contains('Timeout.parse("1m 30s")'));
       },
     );
@@ -1564,6 +1587,357 @@ timeout: 1m 30s
         final emptyDirProject = _project({'test/sub/.keep': ''});
         final rEmpty = await _test(emptyDirProject, ['test/sub']);
         expect(rEmpty.code, 79);
+      },
+    );
+
+    test(
+      'dart_test.yaml supports on_platform for ctr/vm/arm only, recursive '
+      'add_presets diamond inheritance, --preset/-P, tags, and CLI precedence',
+      () async {
+        final project = _project({
+          'test/a_test.dart': _testFile,
+          'dart_test.yaml': '''
+timeout: 10s
+retry: 0
+skip: "root skip"
+add_tags: [root_tag]
+on_platform:
+  ctr:
+    timeout: 20s
+    retry: 1
+    skip: false
+    add_tags: [ctr_tag]
+  vm && !browser:
+    timeout: 30s
+  arm:
+    verbose_trace: true
+  linux:
+    timeout: 99s
+    skip: "linux only"
+  posix:
+    timeout: 88s
+  browser:
+    timeout: 77s
+presets:
+  base:
+    retry: 2
+    add_tags: [base_tag]
+    fold_stack_frames:
+      except: [helper_pkg]
+  left:
+    add_presets: [base]
+    retry: 3
+    add_tags: [left_tag]
+  right:
+    add_presets: [base]
+    timeout: 45s
+    add_tags: [right_tag]
+  top:
+    add_presets: [left, right]
+    chain_stack_traces: false
+    reporter: expanded
+    tags:
+      slow:
+        timeout: 2m
+        retry: 4
+        add_tags: [slow_tag]
+''',
+        });
+
+        // Unknown --preset throws UsageException (exit 64).
+        await expectLater(
+          _test(project, ['-P', 'missing']),
+          throwsA(isA<UsageException>()),
+        );
+
+        // With --preset top: diamond base is applied once (left's retry: 3
+        // wins over base's retry: 2; right's timeout: 45s wins over vm's 30s).
+        final console = await _console(RecordedStream.passing(1));
+        final r = await _test(project, [
+          '--preset',
+          'top',
+          '--timeout',
+          '55s',
+        ], console: console);
+        expect(r.code, 0, reason: r.err);
+        final generated = _entrypoint(project);
+        expect(generated, contains('Timeout.parse("55s")'));
+        expect(generated, isNot(contains('99s')));
+        expect(generated, isNot(contains('88s')));
+        expect(generated, isNot(contains('77s')));
+        expect(generated, contains('const int? _baseRetry = 3;'));
+        expect(generated, contains('const bool _baseSkip = false;'));
+        expect(generated, contains('const bool _baseVerboseTrace = true;'));
+        expect(
+          generated,
+          contains('const bool _baseChainStackTraces = false;'),
+        );
+        expect(generated, contains('"helper_pkg"'));
+        expect(generated, contains('root_tag'));
+        expect(generated, contains('ctr_tag'));
+        expect(generated, contains('base_tag'));
+        expect(generated, contains('left_tag'));
+        expect(generated, contains('right_tag'));
+        expect(generated, contains('BooleanSelector.parse("slow")'));
+        expect(generated, contains('slow_tag'));
+        // Base tag is applied only once (diamond deduplication).
+        expect(RegExp('"base_tag"').allMatches(generated), hasLength(1));
+      },
+    );
+
+    test('CLI --timeout, --timeout none, and --no-chain-stack-traces override '
+        'dart_test.yaml tags: rules', () async {
+      final project = _project({
+        'test/a_test.dart': _testFile,
+        'dart_test.yaml': '''
+timeout: 10s
+chain_stack_traces: true
+tags:
+  slow:
+    timeout: 2m
+    retry: 4
+    add_tags: [slow_tag]
+    chain_stack_traces: true
+''',
+      });
+
+      // Without CLI overrides, tag rules keep timeout and chain_stack_traces.
+      final c1 = await _console(RecordedStream.passing(1));
+      final r1 = await _test(project, [], console: c1);
+      expect(r1.code, 0, reason: r1.err);
+      final defaultSource = _entrypoint(project);
+      expect(defaultSource, contains('Timeout.parse("2m")'));
+      expect(defaultSource, contains('chainStackTraces: true'));
+
+      // --timeout 55s --no-chain-stack-traces strip those fields from tags.
+      final c2 = await _console(RecordedStream.passing(1));
+      final r2 = await _test(project, [
+        '--timeout',
+        '55s',
+        '--no-chain-stack-traces',
+      ], console: c2);
+      expect(r2.code, 0, reason: r2.err);
+      final overriddenSource = _entrypoint(project);
+      expect(overriddenSource, contains('Timeout.parse("55s")'));
+      expect(overriddenSource, isNot(contains('Timeout.parse("2m")')));
+      expect(
+        overriddenSource,
+        contains('const bool _baseChainStackTraces = false;'),
+      );
+      expect(overriddenSource, isNot(contains('chainStackTraces: true')));
+      expect(overriddenSource, contains('retry: 4'));
+      expect(overriddenSource, contains('slow_tag'));
+
+      // --timeout none also overrides tag rule timeouts.
+      final c3 = await _console(RecordedStream.passing(1));
+      final r3 = await _test(project, ['--timeout', 'none'], console: c3);
+      expect(r3.code, 0, reason: r3.err);
+      final noneSource = _entrypoint(project);
+      expect(noneSource, contains('Timeout.parse("none")'));
+      expect(noneSource, isNot(contains('Timeout.parse("2m")')));
+    });
+
+    test(
+      'dart_test.yaml rejects preset cycles, dangling add_presets, nested '
+      'presets maps, fold_stack_frames conflicts, invalid tags, and depth > 8',
+      () async {
+        final invalidConfigs = <(String, String)>[
+          (
+            'direct cycle',
+            '''
+presets:
+  a:
+    add_presets: [a]
+''',
+          ),
+          (
+            'indirect cycle',
+            '''
+presets:
+  a:
+    add_presets: [b]
+  b:
+    add_presets: [a]
+''',
+          ),
+          (
+            'unknown add_presets',
+            '''
+presets:
+  a:
+    add_presets: [missing]
+''',
+          ),
+          (
+            'nested presets inside preset',
+            '''
+presets:
+  a:
+    presets:
+      b:
+        retry: 1
+''',
+          ),
+          (
+            'fold_stack_frames both except and only',
+            '''
+fold_stack_frames:
+  except: [a]
+  only: [b]
+''',
+          ),
+          (
+            'fold_stack_frames unknown key',
+            '''
+fold_stack_frames:
+  other: [a]
+''',
+          ),
+          (
+            'fold_stack_frames invalid package',
+            '''
+fold_stack_frames:
+  only: ["bad-pkg"]
+''',
+          ),
+          ('negative retry', 'retry: -1\n'),
+          ('non-int retry', 'retry: "2"\n'),
+          ('invalid add_tags name', 'add_tags: ["1bad"]\n'),
+          (
+            'invalid tag selector identifier',
+            '''
+tags:
+  "1bad":
+    retry: 1
+''',
+          ),
+          (
+            'invalid preset name',
+            '''
+presets:
+  "bad name":
+    retry: 1
+''',
+          ),
+          (
+            'nesting depth > 8',
+            'a: {b: {c: {d: {e: {f: {g: {h: {i: 1}}}}}}}}\n',
+          ),
+        ];
+
+        for (final (label, yaml) in invalidConfigs) {
+          final project = _project({
+            'test/a_test.dart': _testFile,
+            'dart_test.yaml': yaml,
+          });
+          await expectLater(
+            _test(project, []),
+            throwsA(isA<FormatException>()),
+            reason: label,
+          );
+        }
+      },
+    );
+  });
+
+  group('--allow-insecure-hybrid gate', () {
+    test(
+      'omits hybrid coordinate on plaintext LAN console unless '
+      '--allow-insecure-hybrid is passed, and never writes token to receipts',
+      () async {
+        final project = _project({'test/a_test.dart': _testFile});
+        final stream = RecordedStream();
+        final suite = stream.suite('test/a_test.dart');
+        final id = stream.start(suite, 'pure');
+        stream
+          ..testDone(id, 'success')
+          ..done();
+
+        List<String>? decodeArgs(List<String> argv) {
+          final tokenArg = argv
+              .where((a) => a.startsWith('--ctr-args='))
+              .firstOrNull;
+          if (tokenArg == null) return null;
+          final encoded = tokenArg.substring('--ctr-args='.length);
+          final padded = encoded.padRight(
+            encoded.length + (4 - encoded.length % 4) % 4,
+            '=',
+          );
+          return (jsonDecode(utf8.decode(base64Url.decode(padded))) as List)
+              .cast<String>();
+        }
+
+        // Default TLS enables hybrid with 4-part coordinate.
+        final tlsConsole = await _console(stream);
+        final withTls = await _test(project, [
+          '--verdict',
+        ], console: tlsConsole);
+        expect(withTls.code, 0, reason: withTls.err);
+        expect(tlsConsole.uploads, hasLength(1));
+        final tlsDecoded = decodeArgs(tlsConsole.uploads.single.argv);
+        expect(tlsDecoded, isNotNull);
+        final tlsHybridArg = tlsDecoded!.singleWhere(
+          (a) => a.startsWith('--dartbrew-hybrid='),
+        );
+        final tlsParts = tlsHybridArg
+            .substring('--dartbrew-hybrid='.length)
+            .split(':');
+        expect(tlsParts, hasLength(4));
+        expect(tlsParts[0], 'peer');
+        expect(int.parse(tlsParts[1]), inInclusiveRange(1, 65535));
+        expect(tlsParts[2], matches(RegExp(r'^[0-9a-f]{64}$')));
+        expect(tlsParts[3], tlsConsole.uploads.single.hostTls);
+        final entrypointWithTls = _entrypoint(project);
+
+        // With --no-tls and without --allow-insecure-hybrid: no hybrid coordinate.
+        final withoutFlagConsole = await _console(stream);
+        final withoutFlag = await _test(project, [
+          '--no-tls',
+          '--verdict',
+        ], console: withoutFlagConsole);
+        expect(withoutFlag.code, 0, reason: withoutFlag.err);
+        expect(withoutFlagConsole.uploads, hasLength(1));
+        expect(decodeArgs(withoutFlagConsole.uploads.single.argv), isNull);
+        expect(_entrypoint(project), entrypointWithTls);
+        final entrypointWithout = _entrypoint(project);
+
+        // With --no-tls and --allow-insecure-hybrid: 3-part peer coordinate
+        // passed for runtime resolution, token never persisted to run.json or verdict.json.
+        final withFlagConsole = await _console(stream);
+        final withFlag = await _test(project, [
+          '--no-tls',
+          '--allow-insecure-hybrid',
+          '--verdict',
+        ], console: withFlagConsole);
+        expect(withFlag.code, 0, reason: withFlag.err);
+        expect(_entrypoint(project), entrypointWithout);
+        final decoded = decodeArgs(withFlagConsole.uploads.single.argv);
+        expect(decoded, isNotNull);
+        final hybridArg = decoded!.singleWhere(
+          (a) => a.startsWith('--dartbrew-hybrid='),
+        );
+        final parts = hybridArg
+            .substring('--dartbrew-hybrid='.length)
+            .split(':');
+        expect(parts, hasLength(3));
+        expect(parts[0], 'peer');
+        expect(int.parse(parts[1]), inInclusiveRange(1, 65535));
+        expect(parts[2], matches(RegExp(r'^[0-9a-f]{64}$')));
+
+        final outDir = p.join(
+          project,
+          '.dart_tool',
+          'dartbrew',
+          'test',
+          'ctr',
+          'jit',
+        );
+        final runJson = File(p.join(outDir, 'run.json')).readAsStringSync();
+        final verdictJson = File(
+          p.join(outDir, 'verdict.json'),
+        ).readAsStringSync();
+        expect(runJson, isNot(contains(parts[2])));
+        expect(verdictJson, isNot(contains(parts[2])));
       },
     );
   });

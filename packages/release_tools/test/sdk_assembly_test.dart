@@ -305,5 +305,150 @@ void main() {
         );
       },
     );
+
+    test(
+      'accepts ctr-sdk-lib/ members and rejects disguised binaries under it',
+      () async {
+        final plan = File(p.join(runtimeDir.path, 'compile-plan.json'))
+          ..writeAsStringSync('{}');
+        final platform = File(p.join(runtimeDir.path, 'platform.dill'))
+          ..writeAsStringSync('dill');
+        final src = File(p.join(runtimeDir.path, 'native-src', 'unit.c'))
+          ..createSync(recursive: true)
+          ..writeAsStringSync('int x;\n');
+        final ctrVersion =
+            File(p.join(runtimeDir.path, 'ctr-sdk-lib', 'version'))
+              ..createSync(recursive: true)
+              ..writeAsStringSync('3.14.0\n');
+        final ctrCore =
+            File(
+                p.join(
+                  runtimeDir.path,
+                  'ctr-sdk-lib',
+                  'lib',
+                  'core',
+                  'core.dart',
+                ),
+              )
+              ..createSync(recursive: true)
+              ..writeAsStringSync('library dart.core;\n');
+
+        writeRuntime(
+          files: {
+            'compile-plan.json': shaFile(plan),
+            'platform.dill': shaFile(platform),
+            'native-src/unit.c': shaFile(src),
+            'ctr-sdk-lib/version': shaFile(ctrVersion),
+            'ctr-sdk-lib/lib/core/core.dart': shaFile(ctrCore),
+          },
+        );
+        // Progresses past _stageRuntimeSources and fails at the next stage
+        // because the minimal fixture has no probe.json.
+        final outValid = Directory(p.join(root.path, 'out-ctr-ok'));
+        await expectLater(
+          assembleSdk(
+            host: Host.linuxX64,
+            version: '0.1.0',
+            repository: repoDir,
+            precompiler: precompilerDir,
+            runtime: runtimeDir,
+            output: outValid,
+          ),
+          throwsA(
+            isA<PathNotFoundException>().having(
+              (e) => e.path,
+              'path',
+              contains('probe.json'),
+            ),
+          ),
+        );
+        expect(
+          File(
+            p.join(
+              outValid.path,
+              'dartbrew-0.1.0-linux-x64',
+              'ctr-sdk-lib',
+              'version',
+            ),
+          ).existsSync(),
+          isTrue,
+        );
+        expect(
+          File(
+            p.join(
+              outValid.path,
+              'dartbrew-0.1.0-linux-x64',
+              'ctr-sdk-lib',
+              'lib',
+              'core',
+              'core.dart',
+            ),
+          ).existsSync(),
+          isTrue,
+        );
+
+        final arm = Uint8List(20)..setAll(0, [0x7f, 0x45, 0x4c, 0x46, 1, 1]);
+        ByteData.sublistView(arm).setUint16(18, 40, Endian.little);
+        final disguisedElf = File(
+          p.join(runtimeDir.path, 'ctr-sdk-lib', 'lib', 'core', 'evil.dart'),
+        )..writeAsBytesSync(arm);
+        writeRuntime(
+          files: {
+            'compile-plan.json': shaFile(plan),
+            'platform.dill': shaFile(platform),
+            'native-src/unit.c': shaFile(src),
+            'ctr-sdk-lib/version': shaFile(ctrVersion),
+            'ctr-sdk-lib/lib/core/evil.dart': shaFile(disguisedElf),
+          },
+        );
+        await expectLater(
+          assembleSdk(
+            host: Host.linuxX64,
+            version: '0.1.0',
+            repository: repoDir,
+            precompiler: precompilerDir,
+            runtime: runtimeDir,
+            output: Directory(p.join(root.path, 'out-ctr-elf')),
+          ),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              contains('Found compiled target binary'),
+            ),
+          ),
+        );
+
+        final disguisedArchive = File(
+          p.join(runtimeDir.path, 'ctr-sdk-lib', 'lib', 'core', 'evil.dart'),
+        )..writeAsBytesSync(ascii.encode('!<arch>\n'));
+        writeRuntime(
+          files: {
+            'compile-plan.json': shaFile(plan),
+            'platform.dill': shaFile(platform),
+            'native-src/unit.c': shaFile(src),
+            'ctr-sdk-lib/version': shaFile(ctrVersion),
+            'ctr-sdk-lib/lib/core/evil.dart': shaFile(disguisedArchive),
+          },
+        );
+        await expectLater(
+          assembleSdk(
+            host: Host.linuxX64,
+            version: '0.1.0',
+            repository: repoDir,
+            precompiler: precompilerDir,
+            runtime: runtimeDir,
+            output: Directory(p.join(root.path, 'out-ctr-archive')),
+          ),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              contains('Found compiled target binary'),
+            ),
+          ),
+        );
+      },
+    );
   });
 }

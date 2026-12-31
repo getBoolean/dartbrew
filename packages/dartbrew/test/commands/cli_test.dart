@@ -54,6 +54,7 @@ void main() {
       'run',
       'test',
       'devices',
+      'devtools',
       'ffigen',
       'doctor',
       'pub',
@@ -76,6 +77,10 @@ void main() {
     final compileExeHelp = await invoke(['help', 'compile', 'exe']);
     expect(compileExeHelp.exitCode, 0);
     expect(compileExeHelp.stdout, contains('dartbrew compile [exe|kernel]'));
+    final devtoolsHelp = await invoke(['help', 'devtools']);
+    expect(devtoolsHelp.exitCode, 0);
+    expect(devtoolsHelp.stdout, contains('dartbrew devtools'));
+    expect(devtoolsHelp.stdout, isNot(contains('3DS')));
   });
 
   test('root --sdk works before subcommands', () async {
@@ -170,11 +175,33 @@ void main() {
   });
 
   group('runCli exit-code mapping', () {
-    test('direct .dart invocation exits 64 with suggestion', () async {
-      final result = await invoke(['app.dart']);
+    test('direct .dart invocation rewrites to dartbrew run', () async {
+      final result = await invoke(['missing_entry.dart']);
       expect(result.exitCode, 64);
       expect(result.stdout, isEmpty);
-      expect(result.stderr, contains('dartbrew run app.dart'));
+      expect(result.stderr, isNot(contains('Could not find a command')));
+      expect(
+        result.stderr,
+        isNot(contains('is not supported. Use "dartbrew run')),
+      );
+      expect(result.stderr, contains('No entrypoint at missing_entry.dart.'));
+
+      final sdk = ctrBuildSdk();
+      final withLeadingAndTrailing = await invoke(
+        ['--sdk', sdk.root.path, 'missing_entry.dart', '--app-flag', 'val'],
+        environment: _isolatedDoctorEnv(sdk),
+        includeParentEnvironment: false,
+      );
+      expect(withLeadingAndTrailing.exitCode, 64);
+      expect(withLeadingAndTrailing.stdout, isEmpty);
+      expect(
+        withLeadingAndTrailing.stderr,
+        isNot(contains('Could not find a command')),
+      );
+      expect(
+        withLeadingAndTrailing.stderr,
+        contains('No entrypoint at missing_entry.dart.'),
+      );
     });
 
     test('FileSystemException exits 78', () async {

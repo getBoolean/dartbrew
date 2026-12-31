@@ -112,6 +112,13 @@ class CompileCommand extends Command<int> {
       );
     }
     final buildOptions = parseBuildOptions(args, usage);
+    if (kind == 'kernel' && buildOptions.bundlePackageConfig != null) {
+      throw UsageException(
+        'compile kernel cannot bundle package_config.json. Set '
+        '--bundle-package-config on the parent application.',
+        usage,
+      );
+    }
     if (kind == 'kernel' &&
         ((args.wasParsed('mode') && args.option('mode') != 'jit') ||
             args.wasParsed('fixture') ||

@@ -1,0 +1,304 @@
+diff --git a/sdk/lib/_internal/ctr/hooks.dart b/sdk/lib/_internal/ctr/hooks.dart
+index 317fd1a2..764a69fc 100644
+--- a/sdk/lib/_internal/ctr/hooks.dart
++++ b/sdk/lib/_internal/ctr/hooks.dart
+@@ -2,21 +2,223 @@
+ // Use of this source code is governed by a BSD-style license in LICENSE.
+ library dart._ctr;
+ 
++import 'dart:convert' show jsonDecode;
++import 'dart:_internal' show VMLibraryHooks;
++
++Uri? _packageConfigUri;
++Map<String, Uri>? _packageMap;
++
+ @pragma('vm:external-name', 'CTR_Print')
+ external void _print(String text);
+ 
+ @pragma('vm:entry-point', 'call')
+ Function _getPrintClosure() => (Object? value) => _print(value.toString());
+ 
++bool _hasUnsafeSegments(Uri uri) {
++  for (final segment in uri.pathSegments) {
++    if (segment == '..' || segment.contains('\x00') || segment.contains(r'\') || segment.contains('/')) {
++      return true;
++    }
++  }
++  return false;
++}
++
++bool _hasDisallowedAuthority(Uri uri) => uri.scheme == 'file'
++    ? (uri.authority.isNotEmpty || uri.userInfo.isNotEmpty || uri.hasPort)
++    : (uri.hasAuthority || uri.authority.isNotEmpty || uri.host.isNotEmpty);
++
++bool _isValidLocalPackageBase(Uri uri) {
++  if (uri.scheme != 'romfs' && uri.scheme != 'file') return false;
++  if (_hasDisallowedAuthority(uri)) return false;
++  if (uri.hasQuery || uri.hasFragment) return false;
++  if (!uri.path.startsWith('/')) return false;
++  if (_hasUnsafeSegments(uri)) return false;
++  return true;
++}
++
++Uri _ensureTrailingSlash(Uri uri) =>
++    uri.path.endsWith('/') ? uri : uri.replace(path: '${uri.path}/');
++
++Uri? _getPackageConfigUriSync() => _packageConfigUri;
++
++Uri? _resolvePackageUriSync(Uri packageUri) {
++  if (!packageUri.isScheme('package')) return packageUri;
++  if (packageUri.hasAuthority || packageUri.host.isNotEmpty || packageUri.hasQuery || packageUri.hasFragment) return null;
++  final path = packageUri.path;
++  final slash = path.indexOf('/');
++  if (slash <= 0) return null;
++  final packageMap = _packageMap;
++  if (packageMap == null) return null;
++  final base = packageMap[path.substring(0, slash)];
++  if (base == null) return null;
++  final relativeText = path.substring(slash + 1);
++  if (relativeText.contains('\x00') || relativeText.contains(r'\') || relativeText.startsWith('/')) {
++    return null;
++  }
++  final Uri relative;
++  try {
++    relative = Uri.parse(relativeText);
++  } on FormatException {
++    return null;
++  }
++  if (relative.hasScheme ||
++      relative.hasAuthority ||
++      relative.hasQuery ||
++      relative.hasFragment) {
++    return null;
++  }
++  if (_hasUnsafeSegments(relative)) return null;
++  final resolved = base.resolveUri(relative);
++  if (resolved.scheme != base.scheme ||
++      _hasDisallowedAuthority(resolved) ||
++      resolved.hasQuery ||
++      resolved.hasFragment) {
++    return null;
++  }
++  if (!resolved.path.startsWith(base.path) || _hasUnsafeSegments(resolved)) {
++    return null;
++  }
++  return resolved;
++}
++
++@pragma('vm:entry-point', 'call')
++void _configurePackageConfig(String? configUri, String? jsonText) {
++  if (configUri == null && jsonText == null) {
++    _packageConfigUri = null;
++    _packageMap = null;
++    VMLibraryHooks.packageConfigUriSync = null;
++    VMLibraryHooks.resolvePackageUriSync = null;
++    return;
++  }
++  if (configUri == null || jsonText == null) {
++    throw ArgumentError('Both configUri and jsonText must be provided together');
++  }
++  if (configUri.contains('\x00') || configUri.contains(r'\')) {
++    throw FormatException('Invalid package config URI: $configUri');
++  }
++  final config = Uri.parse(configUri);
++  if (!_isValidLocalPackageBase(config)) {
++    throw FormatException('Unsupported package config URI: $configUri');
++  }
++  final decoded = jsonDecode(jsonText);
++  if (decoded is! Map<Object?, Object?>) {
++    throw const FormatException('Package config JSON must be an object');
++  }
++  final rawPackages = decoded['packages'];
++  if (rawPackages is! List<Object?>) {
++    throw const FormatException('Package config JSON missing "packages" list');
++  }
++  final map = <String, Uri>{};
++  for (final rawEntry in rawPackages) {
++    if (rawEntry is! Map<Object?, Object?>) {
++      throw const FormatException('Package config entry must be an object');
++    }
++    final name = rawEntry['name'];
++    final rawRootUri = rawEntry['rootUri'];
++    if (name is! String ||
++        name.isEmpty ||
++        name.contains('/') ||
++        name.contains(r'\') ||
++        name.contains('\x00')) {
++      throw FormatException('Invalid package name: $name');
++    }
++    if (rawRootUri is! String ||
++        rawRootUri.isEmpty ||
++        rawRootUri.contains(r'\') ||
++        rawRootUri.contains('\x00')) {
++      throw FormatException('Invalid rootUri for package "$name"');
++    }
++    final parsedRoot = Uri.parse(rawRootUri);
++    final rootUri = _ensureTrailingSlash(
++      parsedRoot.hasScheme ? parsedRoot : config.resolveUri(parsedRoot),
++    );
++    if (!_isValidLocalPackageBase(rootUri)) {
++      throw FormatException('Unsupported rootUri "$rawRootUri" for "$name"');
++    }
++    Uri baseUri = rootUri;
++    final rawPackageUri = rawEntry['packageUri'];
++    if (rawPackageUri != null) {
++      if (rawPackageUri is! String ||
++          rawPackageUri.isEmpty ||
++          rawPackageUri.contains('\x00') ||
++          rawPackageUri.contains(r'\') ||
++          rawPackageUri.startsWith('/')) {
++        throw FormatException('Invalid packageUri for package "$name"');
++      }
++      final parsedPackageUri = Uri.parse(rawPackageUri);
++      if (parsedPackageUri.hasScheme ||
++          parsedPackageUri.hasAuthority ||
++          parsedPackageUri.hasQuery ||
++          parsedPackageUri.hasFragment ||
++          _hasUnsafeSegments(parsedPackageUri)) {
++        throw FormatException('Invalid packageUri for package "$name"');
++      }
++      final resolvedBase = _ensureTrailingSlash(
++        rootUri.resolveUri(parsedPackageUri),
++      );
++      if (resolvedBase.scheme != rootUri.scheme ||
++          !_isValidLocalPackageBase(resolvedBase) ||
++          !resolvedBase.path.startsWith(rootUri.path)) {
++        throw FormatException('packageUri escapes rootUri for package "$name"');
++      }
++      baseUri = resolvedBase;
++    }
++    map[name] = baseUri;
++  }
++  _packageConfigUri = config;
++  _packageMap = Map.unmodifiable(map);
++  VMLibraryHooks.packageConfigUriSync = _getPackageConfigUriSync;
++  VMLibraryHooks.resolvePackageUriSync = _resolvePackageUriSync;
++}
++
++void _validateLocalKernelPath(String path) {
++  if (path.contains('\x00') || path.contains(r'\')) {
++    throw const FormatException('Invalid kernel path');
++  }
++  for (final segment in path.split('/')) {
++    if (segment == '..') {
++      throw const FormatException('Invalid kernel path');
++    }
++  }
++}
++
+ // Isolate.spawnUri resolves relative references before calling the embedder.
+ @pragma('vm:entry-point', 'call')
+ String _localKernelPath(String url) {
+-  final uri = Uri.parse(url);
+-  if (uri.scheme != 'file' || uri.authority.isNotEmpty ||
+-      uri.hasQuery || uri.hasFragment) {
+-    throw UnsupportedError('Isolate.spawnUri requires a local file URI');
+-  }
+-  final path = uri.toFilePath(windows: false);
+-  if (path.contains('\x00')) throw FormatException('Invalid kernel path');
+-  return path;
++  var uri = Uri.parse(url);
++  if (uri.isScheme('package')) {
++    if (_packageMap == null) {
++      throw UnsupportedError(
++        'Isolate.spawnUri requires a local file or romfs URI',
++      );
++    }
++    final resolved = _resolvePackageUriSync(uri);
++    if (resolved == null) {
++      throw ArgumentError.value(url, 'uri', 'Unable to resolve package URI');
++    }
++    uri = resolved;
++  }
++  if (_hasDisallowedAuthority(uri) ||
++      uri.hasQuery ||
++      uri.hasFragment) {
++    throw UnsupportedError(
++      'Isolate.spawnUri requires a local file or romfs URI',
++    );
++  }
++  if (uri.scheme == 'file') {
++    final path = uri.toFilePath(windows: false);
++    _validateLocalKernelPath(path);
++    return path;
++  }
++  if (uri.scheme == 'romfs') {
++    if (!uri.path.startsWith('/')) {
++      throw UnsupportedError(
++        'Isolate.spawnUri requires a local file or romfs URI',
++      );
++    }
++    final decoded = uri.replace(scheme: 'file').toFilePath(windows: false);
++    _validateLocalKernelPath(decoded);
++    return 'romfs:$decoded';
++  }
++  throw UnsupportedError('Isolate.spawnUri requires a local file or romfs URI');
+ }
+diff --git a/sdk/lib/io/directory.dart b/sdk/lib/io/directory.dart
+index cae8c01d..e5432884 100644
+--- a/sdk/lib/io/directory.dart
++++ b/sdk/lib/io/directory.dart
+@@ -126,7 +126,7 @@ abstract interface class Directory implements FileSystemEntity {
+   /// Create a [Directory] from a URI.
+   ///
+   /// If [uri] cannot reference a directory this throws [UnsupportedError].
+-  factory Directory.fromUri(Uri uri) => Directory(uri.toFilePath());
++  factory Directory.fromUri(Uri uri) => Directory(FileSystemEntity._uriToFilePath(uri));
+ 
+   /// Creates a directory object pointing to the current working
+   /// directory.
+diff --git a/sdk/lib/io/file.dart b/sdk/lib/io/file.dart
+index 1c8e751a..12552f72 100644
+--- a/sdk/lib/io/file.dart
++++ b/sdk/lib/io/file.dart
+@@ -209,7 +209,7 @@ abstract interface class File implements FileSystemEntity {
+   /// Create a [File] object from a URI.
+   ///
+   /// If [uri] cannot reference a file this throws [UnsupportedError].
+-  factory File.fromUri(Uri uri) => File(uri.toFilePath());
++  factory File.fromUri(Uri uri) => File(FileSystemEntity._uriToFilePath(uri));
+ 
+   /// Creates a [File] object from a raw path.
+   ///
+diff --git a/sdk/lib/io/file_system_entity.dart b/sdk/lib/io/file_system_entity.dart
+index 5ff24dc8..ab0ab40a 100644
+--- a/sdk/lib/io/file_system_entity.dart
++++ b/sdk/lib/io/file_system_entity.dart
+@@ -553,6 +553,24 @@ abstract class FileSystemEntity {
+   // On CTR (Nintendo 3DS) `/` is the SD card root, and a device prefix such as
+   // `sdmc:` or `romfs:` also makes a path absolute. `sdmc:/x` is `/x`.
+   static final bool _isCtr = Platform.operatingSystem == 'ctr';
++
++  static String _uriToFilePath(Uri uri) {
++    if (_isCtr && uri.isScheme('romfs')) {
++      if (uri.hasAuthority ||
++          uri.hasQuery ||
++          uri.hasFragment ||
++          !uri.path.startsWith('/')) {
++        throw UnsupportedError("Cannot extract a file path from a '$uri' URI");
++      }
++      final decoded =
++          uri.replace(scheme: 'file').toFilePath(windows: false);
++      if (decoded.contains('\x00')) {
++        throw FormatException('Invalid path');
++      }
++      return 'romfs:$decoded';
++    }
++    return uri.toFilePath();
++  }
+   static final RegExp _ctrDevicePathPattern = new RegExp(r'^[^/:]+:');
+ 
+   /// A [FileSystemEntity] whose path is the absolute path of [path].
+diff --git a/sdk/lib/io/link.dart b/sdk/lib/io/link.dart
+index 4200ea0a..5ba3631e 100644
+--- a/sdk/lib/io/link.dart
++++ b/sdk/lib/io/link.dart
+@@ -30,7 +30,7 @@ abstract interface class Link implements FileSystemEntity {
+   ///
+   /// If [path] is an absolute path, it will be immune to changes to the
+   /// current working directory.
+-  factory Link.fromUri(Uri uri) => new Link(uri.toFilePath());
++  factory Link.fromUri(Uri uri) => new Link(FileSystemEntity._uriToFilePath(uri));
+ 
+   /// Creates a symbolic link in the file system.
+   ///

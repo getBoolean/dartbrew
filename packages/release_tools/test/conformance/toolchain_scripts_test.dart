@@ -61,21 +61,23 @@ import '$nativeKernelUri';
 void main(List<String> args) async {
   final outPath = args.single;
   final ctrUri = Uri.parse('dart:_ctr');
-  final ctrLib = Library(ctrUri, fileUri: ctrUri)
-    ..procedures.addAll([
-      Procedure(Name('_getPrintClosure'), ProcedureKind.Method, FunctionNode(null), fileUri: ctrUri),
-      Procedure(Name('_print'), ProcedureKind.Method, FunctionNode(null), fileUri: ctrUri),
-      Procedure(Name('_localKernelPath'), ProcedureKind.Method, FunctionNode(null), fileUri: ctrUri),
-    ]);
+  final ctrLib = Library(ctrUri, fileUri: ctrUri);
+  ctrLib.procedures.addAll([
+    Procedure(Name('_getPrintClosure', ctrLib), ProcedureKind.Method, FunctionNode(null), fileUri: ctrUri),
+    Procedure(Name('_print', ctrLib), ProcedureKind.Method, FunctionNode(null), fileUri: ctrUri),
+    Procedure(Name('_localKernelPath', ctrLib), ProcedureKind.Method, FunctionNode(null), fileUri: ctrUri),
+    Procedure(Name('_configurePackageConfig', ctrLib), ProcedureKind.Method, FunctionNode(null), fileUri: ctrUri),
+  ]);
   final ioUri = Uri.parse('dart:io');
+  final ioLib = Library(ioUri, fileUri: ioUri);
   final platformCls = Class(name: '_Platform', fileUri: ioUri)
     ..procedures.add(
-      Procedure(Name('_nativeScript'), ProcedureKind.Setter, FunctionNode(null), fileUri: ioUri),
+      Procedure(Name('_nativeScript', ioLib), ProcedureKind.Setter, FunctionNode(null), fileUri: ioUri),
     );
-  final ioLib = Library(ioUri, fileUri: ioUri)
+  ioLib
     ..procedures.addAll([
-      Procedure(Name('_setupHooks'), ProcedureKind.Method, FunctionNode(null), fileUri: ioUri),
-      Procedure(Name('_getUriBaseClosure'), ProcedureKind.Method, FunctionNode(null), fileUri: ioUri),
+      Procedure(Name('_setupHooks', ioLib), ProcedureKind.Method, FunctionNode(null), fileUri: ioUri),
+      Procedure(Name('_getUriBaseClosure', ioLib), ProcedureKind.Method, FunctionNode(null), fileUri: ioUri),
     ])
     ..classes.add(platformCls);
 
@@ -92,12 +94,12 @@ void main(List<String> args) async {
     ..classes.addAll([corePragma, nativeCls]);
 
   ConstantExpression nativeAnnotation(String symbol, {String? assetId}) {
-    final opts = InstanceConstant(nativeCls.reference, const [], {
+    final opts = InstanceConstant(nativeCls.reference, DartTypeList.empty, {
       symbolField.fieldReference: StringConstant(symbol),
       if (assetId != null) assetIdField.fieldReference: StringConstant(assetId),
     });
     return ConstantExpression(
-      InstanceConstant(corePragma.reference, const [], {
+      InstanceConstant(corePragma.reference, DartTypeList.empty, {
         nameField.fieldReference: StringConstant('vm:ffi:native'),
         optionsField.fieldReference: opts,
       }),
@@ -168,5 +170,189 @@ void main(List<String> args) async {
       expect(badArgs.exitCode, isNot(0));
       expect(badArgs.stderr, contains('Expected <aot|jit>'));
     });
+
+    test(
+      'native_kernel --inspect-kernel validates hooks, extracts @Native symbols, '
+      'and fails closed on invalid arguments',
+      () async {
+        final work = testFolder('toolchain-inspect-kernel-');
+        final scriptPath = p.join(repoRoot, 'toolchain', 'native_kernel.dart');
+        final missingPlatform = await Process.run(Platform.resolvedExecutable, [
+          '--packages=$packageConfig',
+          scriptPath,
+          '--inspect-kernel=${p.join(work.path, 'missing.dill')}',
+        ], workingDirectory: sdkCheckout);
+        expect(missingPlatform.exitCode, 64);
+        expect(missingPlatform.stderr, contains('Usage:'));
+
+        final platformPath = p.join(work.path, 'platform.dill');
+        final missingHookPlatformPath = p.join(
+          work.path,
+          'platform_missing_hook.dill',
+        );
+        final missingPkgConfigPlatformPath = p.join(
+          work.path,
+          'platform_missing_pkg_config.dill',
+        );
+        final appPath = p.join(work.path, 'app.dill');
+        final symbolsPath = p.join(work.path, 'native_symbols.json');
+        final missingHookSymbolsPath = p.join(
+          work.path,
+          'native_symbols_missing_hook.json',
+        );
+        final missingPkgConfigSymbolsPath = p.join(
+          work.path,
+          'native_symbols_missing_pkg_config.json',
+        );
+        final buildFixture = await runHarness(
+          work,
+          'build_inspect_fixture',
+          '''
+import 'dart:io';
+import 'package:kernel/ast.dart';
+import 'package:kernel/binary/ast_to_binary.dart';
+
+void main(List<String> args) async {
+  final platformPath = args[0];
+  final missingHookPlatformPath = args[1];
+  final missingPkgConfigPlatformPath = args[2];
+  final appPath = args[3];
+  final ctrUri = Uri.parse('dart:_ctr');
+  final ctrLib = Library(ctrUri, fileUri: ctrUri);
+  final localKernelProc = Procedure(Name('_localKernelPath', ctrLib), ProcedureKind.Method, FunctionNode(null), fileUri: ctrUri);
+  final configurePkgProc = Procedure(Name('_configurePackageConfig', ctrLib), ProcedureKind.Method, FunctionNode(null), fileUri: ctrUri);
+  ctrLib.procedures.addAll([
+    Procedure(Name('_getPrintClosure', ctrLib), ProcedureKind.Method, FunctionNode(null), fileUri: ctrUri),
+    Procedure(Name('_print', ctrLib), ProcedureKind.Method, FunctionNode(null), fileUri: ctrUri),
+    localKernelProc,
+    configurePkgProc,
+  ]);
+  final ioUri = Uri.parse('dart:io');
+  final ioLib = Library(ioUri, fileUri: ioUri);
+  final platformCls = Class(name: '_Platform', fileUri: ioUri)
+    ..procedures.add(
+      Procedure(Name('_nativeScript', ioLib), ProcedureKind.Setter, FunctionNode(null), fileUri: ioUri),
+    );
+  ioLib
+    ..procedures.addAll([
+      Procedure(Name('_setupHooks', ioLib), ProcedureKind.Method, FunctionNode(null), fileUri: ioUri),
+      Procedure(Name('_getUriBaseClosure', ioLib), ProcedureKind.Method, FunctionNode(null), fileUri: ioUri),
+    ])
+    ..classes.add(platformCls);
+  final coreUri = Uri.parse('dart:core');
+  final pragmaCls = Class(name: 'pragma', fileUri: coreUri);
+  final nameField = Field.immutable(Name('name'), fileUri: coreUri);
+  final optionsField = Field.immutable(Name('options'), fileUri: coreUri);
+  pragmaCls.fields.addAll([nameField, optionsField]);
+  final nativeCls = Class(name: 'Native', fileUri: coreUri);
+  final symbolField = Field.immutable(Name('symbol'), fileUri: coreUri);
+  final assetField = Field.immutable(Name('assetId'), fileUri: coreUri);
+  nativeCls.fields.addAll([symbolField, assetField]);
+  final coreLib = Library(coreUri, fileUri: coreUri)..classes.addAll([pragmaCls, nativeCls]);
+
+  final platformSink = File(platformPath).openWrite();
+  BinaryPrinter(platformSink).writeComponentFile(Component(libraries: [coreLib, ctrLib, ioLib]));
+  await platformSink.flush();
+  await platformSink.close();
+
+  ctrLib.procedures.removeWhere((proc) => proc.name.text == '_localKernelPath');
+  final missingHookSink = File(missingHookPlatformPath).openWrite();
+  BinaryPrinter(missingHookSink).writeComponentFile(Component(libraries: [coreLib, ctrLib, ioLib]));
+  await missingHookSink.flush();
+  await missingHookSink.close();
+
+  ctrLib.procedures.add(localKernelProc);
+  ctrLib.procedures.removeWhere((proc) => proc.name.text == '_configurePackageConfig');
+  final missingPkgConfigSink = File(missingPkgConfigPlatformPath).openWrite();
+  BinaryPrinter(missingPkgConfigSink).writeComponentFile(Component(libraries: [coreLib, ctrLib, ioLib]));
+  await missingPkgConfigSink.flush();
+  await missingPkgConfigSink.close();
+
+  final appUri = Uri.parse('package:app/main.dart');
+  final appLib = Library(appUri, fileUri: appUri)
+    ..procedures.add(
+      Procedure(Name('appFn'), ProcedureKind.Method, FunctionNode(null), fileUri: appUri)
+        ..addAnnotation(
+          ConstantExpression(
+            InstanceConstant(pragmaCls.reference, DartTypeList.empty, {
+              nameField.fieldReference: StringConstant('vm:ffi:native'),
+              optionsField.fieldReference: InstanceConstant(nativeCls.reference, DartTypeList.empty, {
+                symbolField.fieldReference: StringConstant('inspected_sym'),
+                assetField.fieldReference: StringConstant('asset_x'),
+              }),
+            }),
+          ),
+        ),
+    );
+  final appSink = File(appPath).openWrite();
+  BinaryPrinter(appSink).writeComponentFile(Component(libraries: [appLib]));
+  await appSink.flush();
+  await appSink.close();
+}
+''',
+          args: [
+            platformPath,
+            missingHookPlatformPath,
+            missingPkgConfigPlatformPath,
+            appPath,
+          ],
+        );
+        expect(
+          buildFixture.exitCode,
+          0,
+          reason: '${buildFixture.stdout}\n${buildFixture.stderr}',
+        );
+
+        final inspect = await Process.run(Platform.resolvedExecutable, [
+          '--packages=$packageConfig',
+          scriptPath,
+          '--inspect-kernel=$appPath',
+          '--platform=$platformPath',
+          '--write-native-symbols=$symbolsPath',
+        ], workingDirectory: sdkCheckout);
+        expect(
+          inspect.exitCode,
+          0,
+          reason: '${inspect.stdout}\n${inspect.stderr}',
+        );
+        final decoded =
+            jsonDecode(File(symbolsPath).readAsStringSync())
+                as Map<String, Object?>;
+        expect(decoded['symbols'], ['inspected_sym']);
+        expect((decoded['assets']! as Map<String, Object?>)['asset_x'], [
+          'inspected_sym',
+        ]);
+
+        final missingHook = await Process.run(Platform.resolvedExecutable, [
+          '--packages=$packageConfig',
+          scriptPath,
+          '--inspect-kernel=$appPath',
+          '--platform=$missingHookPlatformPath',
+          '--write-native-symbols=$missingHookSymbolsPath',
+        ], workingDirectory: sdkCheckout);
+        expect(missingHook.exitCode, isNot(0));
+        expect(
+          missingHook.stderr,
+          contains('Missing retained hook _localKernelPath'),
+        );
+        expect(File(missingHookSymbolsPath).existsSync(), isFalse);
+
+        final missingPkgConfig =
+            await Process.run(Platform.resolvedExecutable, [
+              '--packages=$packageConfig',
+              scriptPath,
+              '--inspect-kernel=$appPath',
+              '--platform=$missingPkgConfigPlatformPath',
+              '--write-native-symbols=$missingPkgConfigSymbolsPath',
+            ], workingDirectory: sdkCheckout);
+        expect(missingPkgConfig.exitCode, isNot(0));
+        expect(
+          missingPkgConfig.stderr,
+          contains('Missing retained hook _configurePackageConfig'),
+        );
+        expect(File(missingPkgConfigSymbolsPath).existsSync(), isFalse);
+      },
+      timeout: const Timeout.factor(4),
+    );
   });
 }
