@@ -1,6 +1,6 @@
 # Native CTR SDK
 
-The preview.7 SDK supplies the host Dart SDK, the CTR kernel compiler and
+The preview.8 SDK supplies the host Dart SDK, the CTR kernel compiler and
 `gen_snapshot`, the `dartbrew` executable, the `ctr-sdk-lib/` analyzer
 overlay (filtered `libraries.dart` retaining the 16 CTR libraries, `version`,
 and `.dart`/`.json`/`.yaml` library sources), and the patched runtime sources.

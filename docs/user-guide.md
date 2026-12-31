@@ -166,7 +166,7 @@ remote URIs and loading a separate kernel in AOT are unavailable.
 
 ## Create a native channel example
 
-The preview.7 SDK includes an optional Dart and C project.
+The preview.8 SDK includes an optional Dart and C project.
 
 ```sh
 dartbrew create -t channel echo_demo
