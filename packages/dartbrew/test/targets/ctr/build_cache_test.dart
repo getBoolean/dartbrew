@@ -1,13 +1,17 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:dartbrew/src/cache/cache.dart';
 import 'package:dartbrew/src/device/device_choice.dart';
 import 'package:dartbrew/src/device/device_runner.dart';
 import 'package:dartbrew/src/device/transport.dart';
+import 'package:dartbrew/src/sdk/devkitpro.dart';
+import 'package:dartbrew/src/sdk/sdk.dart';
 import 'package:dartbrew/src/targets/ctr/build_cache.dart';
 import 'package:dartbrew/src/targets/ctr/build_options.dart';
+import 'package:dartbrew/src/targets/ctr/native_config.dart';
 import 'package:dartbrew/src/targets/ctr/pipeline.dart';
 import 'package:image/image.dart' as img;
 import 'package:path/path.dart' as p;
@@ -444,7 +448,7 @@ void main() {
           reason: 'symlinked package_config.json',
         );
       }
-    }, timeout: const Timeout.factor(2));
+    });
 
     test('cold build running pub get saves post-pub config so next run hits '
         'cache', () async {
@@ -634,6 +638,22 @@ void main() {
       );
       expect(counts['kernel'], 6);
 
+      // Toggling --bundle-package-config invalidates cache.
+      await runner.build(
+        settingsFor(
+          project,
+          sdk.root.path,
+          buildOptions: const BuildOptions(
+            defines: {'K': 'V'},
+            vmOptions: ['--deterministic'],
+            bundlePackageConfig: true,
+          ),
+        ),
+        entry: entry,
+        err: err,
+      );
+      expect(counts['kernel'], 7);
+
       // Corrupting built artifact invalidates cache.
       File(first.application.path).writeAsStringSync('corrupted');
       await runner.build(
@@ -643,12 +663,13 @@ void main() {
           buildOptions: const BuildOptions(
             defines: {'K': 'V'},
             vmOptions: ['--deterministic'],
+            bundlePackageConfig: true,
           ),
         ),
         entry: entry,
         err: err,
       );
-      expect(counts['kernel'], 7);
+      expect(counts['kernel'], 8);
     });
 
     test('tracks hook deps relative to pkg.rootPath, fails closed on '
@@ -731,19 +752,41 @@ void main() {
       );
       expect(counts['hook'], 2);
 
-      // Adding forbidden hook/link.dart invalidates cache and fails loudly.
-      File(
-        p.join(depPkg.path, 'hook', 'link.dart'),
-      ).writeAsStringSync('// link\n');
-      await expectLater(
-        runner.build(
-          settingsFor(project, sdk.root.path),
-          entry: entry,
-          err: err,
-        ),
-        throwsA(isA<FormatException>()),
+      // Adding hook/link.dart invalidates cache and executes both hooks.
+      final linkHook = File(p.join(depPkg.path, 'hook', 'link.dart'))
+        ..writeAsStringSync('// link v1\n');
+      await runner.build(
+        settingsFor(project, sdk.root.path),
+        entry: entry,
+        err: err,
       );
-      File(p.join(depPkg.path, 'hook', 'link.dart')).deleteSync();
+      expect(counts['hook'], 4);
+
+      // Warm run hits cache without re-running build or link hooks.
+      await runner.build(
+        settingsFor(project, sdk.root.path),
+        entry: entry,
+        err: err,
+      );
+      expect(counts['hook'], 4);
+
+      // Editing hook/link.dart invalidates cache and re-runs both hooks.
+      linkHook.writeAsStringSync('// link v2\n');
+      await runner.build(
+        settingsFor(project, sdk.root.path),
+        entry: entry,
+        err: err,
+      );
+      expect(counts['hook'], 6);
+
+      // Removing hook/link.dart invalidates cache and runs only build hook.
+      linkHook.deleteSync();
+      await runner.build(
+        settingsFor(project, sdk.root.path),
+        entry: entry,
+        err: err,
+      );
+      expect(counts['hook'], 7);
 
       Future<bool> cachesWithHookDeps(List<String> deps) async {
         final caseProject = _tempDir('cache-hooks-failclosed-');
@@ -805,6 +848,137 @@ void main() {
       if (linkCreated) {
         expect(await cachesWithHookDeps([linkPath]), isFalse);
       }
+    });
+
+    test('handles hook/link.dart-only package lifecycle and fails closed on '
+        'missing link hook dependencies', () async {
+      final sdk = ctrBuildSdk(includeCcWrapper: true);
+      final err = StringBuffer();
+
+      // 1. hook/link.dart-only package (no hook/build.dart).
+      final linkOnlyProject = _tempDir('cache-link-only-');
+      _writeFreshPackageProject(linkOnlyProject);
+      final linkOnlyDep = Directory(p.join(linkOnlyProject.path, 'dep_pkg'));
+      final linkCounts = <String, int>{};
+      final linkRunner = DeviceRunner(
+        environment: sdk.environment,
+        start:
+            (
+              exe,
+              args, {
+              workingDirectory,
+              environment,
+              mode = ProcessStartMode.normal,
+            }) => startDepfileBuildStub(
+              exe,
+              args,
+              workingDirectory: workingDirectory,
+              environment: environment,
+              mode: mode,
+              onHook: (outFile, _) {
+                File(outFile).writeAsStringSync(
+                  jsonEncode({
+                    'dependencies': ['link_input.txt'],
+                    'assets': <Object?>[],
+                  }),
+                );
+              },
+              counts: linkCounts,
+            ),
+      );
+      File(p.join(linkOnlyDep.path, 'link_input.txt')).writeAsStringSync('v1');
+      final entry = p.join(linkOnlyProject.path, 'bin', 'main.dart');
+
+      await linkRunner.build(
+        settingsFor(linkOnlyProject, sdk.root.path),
+        entry: entry,
+        err: err,
+      );
+      expect(linkCounts['hook'] ?? 0, 0);
+
+      final linkOnlyHook = File(p.join(linkOnlyDep.path, 'hook', 'link.dart'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('// link only v1\n');
+      await linkRunner.build(
+        settingsFor(linkOnlyProject, sdk.root.path),
+        entry: entry,
+        err: err,
+      );
+      expect(linkCounts['hook'], 1);
+
+      await linkRunner.build(
+        settingsFor(linkOnlyProject, sdk.root.path),
+        entry: entry,
+        err: err,
+      );
+      expect(linkCounts['hook'], 1);
+
+      linkOnlyHook.writeAsStringSync('// link only v2\n');
+      await linkRunner.build(
+        settingsFor(linkOnlyProject, sdk.root.path),
+        entry: entry,
+        err: err,
+      );
+      expect(linkCounts['hook'], 2);
+
+      linkOnlyHook.deleteSync();
+      await linkRunner.build(
+        settingsFor(linkOnlyProject, sdk.root.path),
+        entry: entry,
+        err: err,
+      );
+      expect(linkCounts['hook'], 2);
+
+      // 2. Fail closed when build hook reports deps but link hook omits them.
+      final missingLinkDepsProject = _tempDir('cache-link-missing-deps-');
+      _writeFreshPackageProject(missingLinkDepsProject);
+      final depDir = Directory(p.join(missingLinkDepsProject.path, 'dep_pkg'));
+      File(p.join(depDir.path, 'build_input.txt')).writeAsStringSync('b');
+      File(p.join(depDir.path, 'hook', 'build.dart'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('// build\n');
+      File(p.join(depDir.path, 'hook', 'link.dart'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('// link\n');
+      final missingRunner = DeviceRunner(
+        environment: sdk.environment,
+        start:
+            (
+              exe,
+              args, {
+              workingDirectory,
+              environment,
+              mode = ProcessStartMode.normal,
+            }) => startDepfileBuildStub(
+              exe,
+              args,
+              workingDirectory: workingDirectory,
+              environment: environment,
+              mode: mode,
+              onHook: (outFile, _) {
+                final isLink = args.any((a) => a.endsWith('link.dart'));
+                File(outFile).writeAsStringSync(
+                  jsonEncode({
+                    'dependencies': isLink
+                        ? const <String>[]
+                        : ['build_input.txt'],
+                    'assets': <Object?>[],
+                  }),
+                );
+              },
+            ),
+      );
+      final built = await missingRunner.build(
+        settingsFor(missingLinkDepsProject, sdk.root.path),
+        entry: p.join(missingLinkDepsProject.path, 'bin', 'main.dart'),
+        err: err,
+      );
+      expect(
+        File(
+          p.join(built.application.parent.path, buildCacheFileName),
+        ).existsSync(),
+        isFalse,
+      );
     });
 
     test('fails closed on unknown devkitPro versions, tampered '
@@ -1360,7 +1534,7 @@ dartbrew:
                   .replaceFirst('arm-none-eabi-', '');
               if (tool == 'readelf' &&
                   args.first == '-h' &&
-                  args.last.endsWith('.so')) {
+                  RegExp(r'\.so(?:\.[0-9]+)*$').hasMatch(args.last)) {
                 return _ImmediateExitProcess(
                   0,
                   stdoutText:
@@ -1370,8 +1544,8 @@ dartbrew:
                 );
               }
               if (tool == 'readelf' &&
-                  args.first == '-d' &&
-                  args.last.endsWith('.so')) {
+                  args.first.startsWith('-d') &&
+                  RegExp(r'\.so(?:\.[0-9]+)*$').hasMatch(args.last)) {
                 return _ImmediateExitProcess(0);
               }
               if (tool == 'gcc' &&
@@ -1451,6 +1625,202 @@ dartbrew:
         'libhook.so',
         'libproj.so',
       ]);
+    });
+
+    test('computeCtrBuildConfigSha256 changes when shared library depends_on '
+        'changes', () async {
+      final fake = ctrBuildSdk();
+      final sdk = await NativeSdk.load(fake.root.path);
+      final devkitPro = await DevkitPro.discover(
+        environment: fake.environment,
+        start: startBuildStub,
+      );
+      final project = _tempDir('cache-depends-on-');
+      _writeFreshPackageProject(project);
+      final entry = p.join(project.path, 'bin', 'main.dart');
+      final pkgCfg = File(
+        p.join(project.path, '.dart_tool', 'package_config.json'),
+      );
+      final app = File(p.join(project.path, 'out', 'app.3dsx'));
+      final srcA = p.join(project.path, 'a.c');
+      final srcB = p.join(project.path, 'b.c');
+
+      Future<String?> hashFor(CtrNativeConfig nativeConfig) =>
+          computeCtrBuildConfigSha256(
+            sdk: sdk,
+            devkitPro: devkitPro,
+            mode: BuildMode.jit,
+            fixture: 'cache_demo',
+            project: project.path,
+            entry: entry,
+            application: app,
+            allowSplitJit: false,
+            buildOptions: const BuildOptions(),
+            smdh: Uint8List(4),
+            declaredAssets: null,
+            nativeConfig: nativeConfig,
+            packageConfig: pkgCfg,
+          );
+
+      final withoutDep = await hashFor(
+        CtrNativeConfig(
+          sharedLibraries: [
+            SharedLibrarySpec(fileName: 'liba.so', sources: [srcA]),
+            SharedLibrarySpec(fileName: 'libb.so', sources: [srcB]),
+          ],
+        ),
+      );
+      final withDep = await hashFor(
+        CtrNativeConfig(
+          sharedLibraries: [
+            SharedLibrarySpec(
+              fileName: 'liba.so',
+              sources: [srcA],
+              dependsOn: const ['libb.so'],
+            ),
+            SharedLibrarySpec(fileName: 'libb.so', sources: [srcB]),
+          ],
+        ),
+      );
+      final withOrderBC = await hashFor(
+        CtrNativeConfig(
+          sharedLibraries: [
+            SharedLibrarySpec(
+              fileName: 'liba.so',
+              sources: [srcA],
+              dependsOn: const ['libb.so', 'libc.so'],
+            ),
+            SharedLibrarySpec(fileName: 'libb.so', sources: [srcB]),
+          ],
+        ),
+      );
+      final withOrderCB = await hashFor(
+        CtrNativeConfig(
+          sharedLibraries: [
+            SharedLibrarySpec(
+              fileName: 'liba.so',
+              sources: [srcA],
+              dependsOn: const ['libc.so', 'libb.so'],
+            ),
+            SharedLibrarySpec(fileName: 'libb.so', sources: [srcB]),
+          ],
+        ),
+      );
+      expect(withoutDep, isNotNull);
+      expect(withDep, isNotNull);
+      expect(withDep, isNot(equals(withoutDep)));
+      expect(withOrderBC, isNot(equals(withOrderCB)));
+    });
+
+    test('tryLoadCtrBuildCache rejects case-only duplicate shared libraries, '
+        'banned host names, and combined size > 24 MiB', () async {
+      final fake = ctrBuildSdk();
+      final sdk = await NativeSdk.load(fake.root.path);
+      final project = _tempDir('cache-shlib-guard-');
+      _writeFreshPackageProject(project);
+      final entry = p.join(project.path, 'bin', 'main.dart');
+      final output = Directory(p.join(project.path, 'out'))..createSync();
+      final work = Directory(p.join(project.path, 'work'))..createSync();
+      final appFile = File(p.join(output.path, 'app.3dsx'))
+        ..writeAsBytesSync(const [1, 2, 3, 4]);
+      final appSha = _sha256Bytes(const [1, 2, 3, 4]);
+      final entrySha = _sha256Bytes(File(entry).readAsBytesSync());
+      final configSha = 'c' * 64;
+
+      Future<CtrBuild?> tryLoadWithShared(List<Map<String, Object?>> libs) {
+        final record = <String, Object?>{
+          'schema': 1,
+          'config_sha256': configSha,
+          'inputs': {entry: entrySha},
+          'application_path': appFile.path,
+          'mode': BuildMode.jit.name,
+          'fixture': 'cache_demo',
+          'compatibility': sdk.manifest.runtime.jit.compatibility,
+          'build_id': 'b' * 64,
+          'artifact_sha256': appSha,
+          'payload_sha256': 'd' * 64,
+          'elf_sha256': 'e' * 64,
+          'sdk_manifest_sha256': sdk.manifestSha256,
+          'sdk_head': sdk.manifest.runtime.sdkHead,
+          'romfs_sha256': null,
+          'launch_kind': 'embedded',
+          'runner_path': null,
+          'runner_sha256': null,
+          'shared_libraries': libs,
+        };
+        File(
+          p.join(output.path, buildCacheFileName),
+        ).writeAsStringSync(jsonEncode(record));
+        return tryLoadCtrBuildCache(
+          output: output,
+          work: work,
+          sdk: sdk,
+          mode: BuildMode.jit,
+          fixture: 'cache_demo',
+          entry: entry,
+          projectRoot: project.path,
+          allowSplitJit: false,
+          expectedApplication: appFile,
+          expectedConfigSha256: configSha,
+          environment: fake.environment,
+        );
+      }
+
+      // Case-only duplicate filenames.
+      final libA = File(p.join(work.path, 'libA.so'))
+        ..writeAsBytesSync(const [1, 2]);
+      final liba = File(p.join(work.path, 'liba.so'))
+        ..writeAsBytesSync(const [1, 2]);
+      final smallSha = _sha256Bytes(const [1, 2]);
+      expect(
+        await tryLoadWithShared([
+          {'file_name': 'libA.so', 'path': libA.path, 'sha256': smallSha},
+          {'file_name': 'liba.so', 'path': liba.path, 'sha256': smallSha},
+        ]),
+        isNull,
+      );
+
+      // Banned host library name.
+      final libcFile = File(p.join(work.path, 'libc.so.6'))
+        ..writeAsBytesSync(const [1, 2]);
+      expect(
+        await tryLoadWithShared([
+          {'file_name': 'libc.so.6', 'path': libcFile.path, 'sha256': smallSha},
+        ]),
+        isNull,
+      );
+
+      // Combined size > ctrMaxTotalSharedObjectBytes (24 MiB).
+      final halfPlus = (ctrMaxTotalSharedObjectBytes ~/ 2) + 1;
+      File makeSized(String name) {
+        final f = File(p.join(work.path, name));
+        final raf = f.openSync(mode: FileMode.write);
+        try {
+          raf.truncateSync(halfPlus);
+        } finally {
+          raf.closeSync();
+        }
+        return f;
+      }
+
+      final big1 = makeSized('libbig1.so');
+      final big2 = makeSized('libbig2.so');
+      final bigSha = await sha256.bind(big1.openRead()).first;
+      expect(
+        await tryLoadWithShared([
+          {
+            'file_name': 'libbig1.so',
+            'path': big1.path,
+            'sha256': bigSha.toString(),
+          },
+          {
+            'file_name': 'libbig2.so',
+            'path': big2.path,
+            'sha256': bigSha.toString(),
+          },
+        ]),
+        isNull,
+      );
     });
 
     test('standalone scripts hit cache, invalidate on script switch, and '
@@ -1619,7 +1989,7 @@ dartbrew:
       },
     );
 
-    test('split-JIT fallback tracks kernel-linked.d and toggling --link '
+    test('split-JIT fallback tracks kernel.d and toggling --link '
         'invalidates cache', () async {
       final sdk = ctrBuildSdk();
       final project = _tempDir('cache-split-fallback-');
@@ -1674,24 +2044,24 @@ dartbrew:
         err: err,
       );
       expect(first.launchArtifact, isA<EmbeddedAppArtifact>());
-      expect(counts['kernel'], 2);
+      expect(counts['kernel'], 1);
 
-      // Warm cache hit with allowSplitJit: true skips both kernel invocations.
+      // Warm cache hit with allowSplitJit: true skips kernel invocation.
       await runner.build(
         settingsFor(project, sdk.root.path, mode: BuildMode.jit, paired: true),
         entry: entry,
         err: err,
       );
-      expect(counts['kernel'], 2);
+      expect(counts['kernel'], 1);
 
-      // Editing file tracked via kernel-linked.d invalidates cache.
+      // Editing file tracked via kernel.d invalidates cache.
       helper.writeAsStringSync('int value() => 99;\n');
       await runner.build(
         settingsFor(project, sdk.root.path, mode: BuildMode.jit, paired: true),
         entry: entry,
         err: err,
       );
-      expect(counts['kernel'], 4);
+      expect(counts['kernel'], 2);
 
       // Toggling --link off invalidates cache.
       await runner.build(
@@ -1699,7 +2069,7 @@ dartbrew:
         entry: entry,
         err: err,
       );
-      expect(counts['kernel'], 5);
+      expect(counts['kernel'], 3);
     });
 
     test('fails closed on pubspec_overrides, malformed/oversized cache, '
@@ -1948,7 +2318,7 @@ dartbrew:
         symInput.deleteSync();
       }
     });
-  });
+  }, timeout: const Timeout.factor(2));
 }
 
 final class _ImmediateExitProcess implements Process {

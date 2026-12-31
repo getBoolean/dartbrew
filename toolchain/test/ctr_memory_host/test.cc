@@ -367,6 +367,135 @@ static void RunSlabTests() {
     delete slab_code;
     assert(allocations.empty());
   }
+  {
+    // 8. Sub-512-KiB large pages (68 KiB, 260 KiB) pack into a single 4 MiB slab,
+    //    coexist with 512 KiB pages, survive Truncate, and release cleanly.
+    const int before_calls = memalign_calls;
+    std::vector<VirtualMemory*> pages;
+    const intptr_t sizes[] = {
+        68 * 1024, 260 * 1024, kSlabSize, 260 * 1024,
+        68 * 1024, kSlabSize,  260 * 1024, 68 * 1024,
+    };
+    for (int i = 0; i < 8; ++i) {
+      auto* page = VirtualMemory::AllocateAligned(sizes[i], kSlabSize, false,
+                                                  "sub-slab");
+      assert(page != nullptr);
+      assert(page->start() % kSlabSize == 0 && page->size() == sizes[i]);
+      auto* bytes = static_cast<uint8_t*>(page->address());
+      assert(bytes[0] == 0 && bytes[sizes[i] - 1] == 0);
+      bytes[0] = static_cast<uint8_t>(0x30 + i);
+      bytes[sizes[i] - 1] = static_cast<uint8_t>(0x90 + i);
+      pages.push_back(page);
+    }
+    assert(memalign_calls == before_calls + 1);
+    assert(last_extent == static_cast<size_t>(8 * kSlabSize));
+    const uintptr_t slab_base = reinterpret_cast<uintptr_t>(last_allocation);
+    for (int i = 0; i < 8; ++i) {
+      const uintptr_t addr = static_cast<uintptr_t>(pages[i]->start());
+      assert(addr >= slab_base &&
+             addr < slab_base + static_cast<uintptr_t>(8 * kSlabSize));
+      assert((addr - slab_base) % kSlabSize == 0);
+      auto* bytes = static_cast<uint8_t*>(pages[i]->address());
+      assert(bytes[0] == static_cast<uint8_t>(0x30 + i));
+      assert(bytes[sizes[i] - 1] == static_cast<uint8_t>(0x90 + i));
+    }
+    pages[1]->Truncate(64 * 1024);
+    pages[4]->Truncate(4096);
+    for (auto* page : pages) delete page;
+    assert(allocations.empty());
+  }
+  {
+    // 9. Multi-slot runs (768 KiB = 2, 1536 KiB = 3, 4 MiB = 8) pack without
+    //    overlap, respect fallback ladder, and release cleanly.
+    const int before_calls = memalign_calls;
+    auto* run2 = VirtualMemory::AllocateAligned(768 * 1024, kSlabSize, false, "run2");
+    auto* run3 = VirtualMemory::AllocateAligned(1536 * 1024, kSlabSize, false, "run3");
+    auto* run1 = VirtualMemory::AllocateAligned(260 * 1024, kSlabSize, false, "run1");
+    auto* run2b = VirtualMemory::AllocateAligned(768 * 1024, kSlabSize, false, "run2b");
+    assert(run2 != nullptr && run3 != nullptr && run1 != nullptr && run2b != nullptr);
+    assert(memalign_calls == before_calls + 1);
+    assert(last_extent == static_cast<size_t>(8 * kSlabSize));
+    const std::vector<std::pair<uintptr_t, uintptr_t>> ranges = {
+        {static_cast<uintptr_t>(run2->start()), static_cast<uintptr_t>(run2->start()) + 2 * kSlabSize},
+        {static_cast<uintptr_t>(run3->start()), static_cast<uintptr_t>(run3->start()) + 3 * kSlabSize},
+        {static_cast<uintptr_t>(run1->start()), static_cast<uintptr_t>(run1->start()) + 1 * kSlabSize},
+        {static_cast<uintptr_t>(run2b->start()), static_cast<uintptr_t>(run2b->start()) + 2 * kSlabSize},
+    };
+    for (size_t i = 0; i < ranges.size(); ++i) {
+      for (size_t j = i + 1; j < ranges.size(); ++j) {
+        assert(ranges[i].second <= ranges[j].first ||
+               ranges[j].second <= ranges[i].first);
+      }
+    }
+    delete run2;
+    delete run3;
+    delete run1;
+    delete run2b;
+    assert(allocations.empty());
+
+    // Exact 8-slot (4 MiB) allocation occupies a full slab.
+    auto* full = VirtualMemory::AllocateAligned(8 * kSlabSize, kSlabSize, false, "run8");
+    assert(full != nullptr && memalign_calls == before_calls + 2);
+    assert(last_extent == static_cast<size_t>(8 * kSlabSize));
+    delete full;
+    assert(allocations.empty());
+
+    // Fallback when max_memalign_bytes rejects slabs larger than size.
+    max_memalign_bytes = static_cast<size_t>(260 * 1024);
+    const int fb_before = memalign_calls;
+    auto* fb_sub = VirtualMemory::AllocateAligned(260 * 1024, kSlabSize, false, "fb-sub");
+    assert(fb_sub != nullptr);
+    assert(fb_sub->size() == 260 * 1024 && last_extent == 260 * 1024);
+    assert(memalign_calls > fb_before);
+    delete fb_sub;
+    assert(allocations.empty());
+
+    max_memalign_bytes = static_cast<size_t>(768 * 1024);
+    auto* fb_multi = VirtualMemory::AllocateAligned(768 * 1024, kSlabSize, false, "fb-multi");
+    assert(fb_multi != nullptr && last_extent == 768 * 1024);
+    delete fb_multi;
+    assert(allocations.empty());
+    max_memalign_bytes = 0;
+  }
+  {
+    // 10. Over-slab (4 MiB + 4 KiB) dispatches directly to memalign/free.
+    const intptr_t over_size = 8 * kSlabSize + 4096;
+    const int before_calls = memalign_calls;
+    auto* over = VirtualMemory::AllocateAligned(over_size, kSlabSize, false, "over-slab");
+    assert(over != nullptr);
+    assert(memalign_calls == before_calls + 1);
+    assert(last_extent == static_cast<size_t>(over_size));
+    assert(over->size() == over_size);
+    delete over;
+    assert(allocations.empty());
+  }
+  {
+    // 11. Bounded multithreaded stress mixing 260 KiB, 512 KiB, and 768 KiB.
+    const intptr_t mix_sizes[] = {260 * 1024, kSlabSize, 768 * 1024};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t) {
+      workers.emplace_back([t, &mix_sizes] {
+        for (int iter = 0; iter < 64; ++iter) {
+          const int count = (iter % 3) + 1;
+          std::vector<VirtualMemory*> local;
+          for (int k = 0; k < count; ++k) {
+            const intptr_t sz = mix_sizes[(t + iter + k) % 3];
+            auto* page = VirtualMemory::AllocateAligned(sz, kSlabSize, false, "mt-mix");
+            assert(page != nullptr);
+            auto* bytes = static_cast<uint8_t*>(page->address());
+            assert(bytes[0] == 0 && bytes[sz - 1] == 0);
+            bytes[0] = static_cast<uint8_t>(t);
+            bytes[sz - 1] = static_cast<uint8_t>(iter);
+            if ((iter + k) % 4 == 0) page->Truncate(4096);
+            local.push_back(page);
+          }
+          for (auto* page : local) delete page;
+        }
+      });
+    }
+    for (auto& worker : workers) worker.join();
+    assert(allocations.empty());
+  }
 }
 
 int main() {

@@ -3,6 +3,10 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:dartbrew/src/device/tls_session.dart';
+
+import 'ctr_build_stubs.dart' show stubProgramIdentity;
+
 /// What the host sent in one upload.
 final class ConsoleUpload {
   final String name;
@@ -18,6 +22,9 @@ final class ConsoleUpload {
 
   /// The `--ctr-host-port=` value.
   int? get hostPort => int.tryParse(_token('--ctr-host-port=') ?? '');
+
+  /// The `--ctr-host-tls=` SHA-256 fingerprint, if TLS is enabled.
+  String? get hostTls => _token('--ctr-host-tls=');
 
   String? _token(String prefix) {
     for (final arg in argv) {
@@ -40,24 +47,38 @@ final class FakeLauncher {
   void record(Map<String, Object?> fields) =>
       socket.write('CTR_RUNTIME ${jsonEncode({...fields, 'run_id': runId})}\n');
 
-  /// The `begin` record echoing every argv identity token, as a launcher
-  /// started by the netloader does.
-  void begin() => record({
-    'event': 'begin',
-    'schema': int.parse(upload.identity('schema')!),
-    for (final key in [
-      'fixture',
-      'mode',
-      'compatibility',
-      'artifact_sha256',
-      'build_id',
-      'environment',
-    ])
-      key: upload.identity(key),
-  });
+  /// The `begin` record echoing every argv identity token (backfilling linked
+  /// fields from the stub `program.S`, as a real launcher backfills from
+  /// `ctr_program.build`).
+  void begin() {
+    final linked = stubProgramIdentity(upload.name);
+    record({
+      'event': 'begin',
+      'schema': int.parse(upload.identity('schema')!),
+      for (final key in [
+        'fixture',
+        'mode',
+        'compatibility',
+        'artifact_sha256',
+        'build_id',
+        'environment',
+      ])
+        key: upload.identity(key) ?? linked[key],
+    });
+  }
 
   void output(String text, {String? stream}) =>
       record({'event': 'output', 'text': text, 'stream': ?stream});
+
+  /// Announces a VM Service endpoint matching the run's TLS mode.
+  void vmService(int port, String token) {
+    final tls = upload.hostTls;
+    record({
+      'event': 'vm_service',
+      'uri': '${tls == null ? 'http' : 'https'}://127.0.0.1:$port/$token/',
+      'tls_sha256': ?tls,
+    });
+  }
 
   void cleanup(String status) =>
       record({'event': 'assert', 'name': 'cleanup', 'status': status});
@@ -168,7 +189,14 @@ final class FakeConsole {
     final script = this.script;
     final port = upload.hostPort;
     if (script == null || port == null) return;
-    final back = await Socket.connect(InternetAddress.loopbackIPv4, port);
+    final hostTls = upload.hostTls;
+    final back = hostTls != null
+        ? await connectPinnedSecureSocket(
+            InternetAddress.loopbackIPv4,
+            port,
+            fingerprintSha256: hostTls,
+          )
+        : await Socket.connect(InternetAddress.loopbackIPv4, port);
     back.done.ignore();
     _sockets.add(back);
     await script(FakeLauncher(upload, back));

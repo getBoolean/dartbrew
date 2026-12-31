@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 
 import '../errors.dart';
 import '../../sdk_manifest.dart' show BuildMode;
+import 'tls_session.dart';
 
 /// Maximum length of the base64url-encoded JSON application arguments token
 /// accepted on both netloader (`--ctr-args=`) and `ctr-runtime-run.cfg`
@@ -66,6 +67,84 @@ String newRunId([Random? random]) {
   ).join();
 }
 
+/// VM Service launch configuration passed on launcher argv only.
+///
+/// Never included in `run.json`, `ctr-runtime-run.cfg`, or `begin` matching.
+final class VmServiceLaunchOptions {
+  final int port;
+  final bool stayResident;
+
+  VmServiceLaunchOptions({this.port = 0, this.stayResident = false}) {
+    RangeError.checkValueInInterval(port, 0, 65535, 'port');
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is VmServiceLaunchOptions &&
+      other.port == port &&
+      other.stayResident == stayResident;
+
+  @override
+  int get hashCode => Object.hash(port, stayResident);
+}
+
+/// Hybrid test coordinate passed inside application arguments only.
+///
+/// Never included in `run.json`, `verdict.json`, or `begin` matching.
+final class HybridLaunchOptions {
+  /// Prefix of the compact hybrid coordinate passed to the test entrypoint.
+  static const argPrefix = '--dartbrew-hybrid=';
+
+  /// Placeholder host expanded by the CTR runtime (`ReadArgs` / `ReadConfig`)
+  /// to the resolved host IPv4 address (`identity.address`).
+  static const peerHost = 'peer';
+
+  static final _tokenPattern = RegExp(r'^[0-9a-f]{64}$');
+
+  final String token;
+  final int port;
+  final String? tlsFingerprint;
+
+  HybridLaunchOptions({
+    required this.token,
+    required this.port,
+    this.tlsFingerprint,
+  }) {
+    if (!_tokenPattern.hasMatch(token)) {
+      throw ArgumentError.value(
+        token,
+        'token',
+        'Expected 64 lowercase hexadecimal characters.',
+      );
+    }
+    if (tlsFingerprint != null && !isValidTlsFingerprint(tlsFingerprint!)) {
+      throw ArgumentError.value(
+        tlsFingerprint,
+        'tlsFingerprint',
+        'Expected 64 lowercase hexadecimal characters.',
+      );
+    }
+    RangeError.checkValueInInterval(port, 1, 65535, 'port');
+  }
+
+  /// Formats the coordinate argument using [host] (or [peerHost]).
+  String toArgument({String host = peerHost, int? port}) {
+    final pin = tlsFingerprint;
+    final suffix = pin == null ? '' : ':$pin';
+    return '$argPrefix$host:${port ?? this.port}:$token$suffix';
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is HybridLaunchOptions &&
+      other.token == token &&
+      other.port == port &&
+      other.tlsFingerprint == tlsFingerprint;
+
+  @override
+  int get hashCode => Object.hash(token, port, tlsFingerprint);
+}
+
 /// The identity of one run: what the host tells the launcher it started, and
 /// what the launcher's `begin` record must echo back.
 ///
@@ -87,7 +166,18 @@ final class RunIdentity {
   /// Never included in build or artifact identity.
   final List<String> arguments;
 
-  const RunIdentity({
+  /// Optional VM Service launch flags emitted only via [launcherArguments].
+  final VmServiceLaunchOptions? vmService;
+
+  /// Optional hybrid test host coordinate emitted only in launch arguments
+  /// (`runConfig`/`launcherArguments`), never in `run.json` or `begin`.
+  final HybridLaunchOptions? hybrid;
+
+  /// Optional lowercase 64-hex SHA-256 fingerprint of the session's ephemeral
+  /// TLS certificate. Never included in `run.json` or `begin` matching.
+  final String? hostTlsSha256;
+
+  RunIdentity({
     required this.schema,
     required this.runId,
     required this.fixture,
@@ -97,7 +187,18 @@ final class RunIdentity {
     required this.buildId,
     required this.environment,
     this.arguments = const [],
-  });
+    this.vmService,
+    this.hybrid,
+    this.hostTlsSha256,
+  }) {
+    if (hostTlsSha256 != null && !isValidTlsFingerprint(hostTlsSha256!)) {
+      throw ArgumentError.value(
+        hostTlsSha256,
+        'hostTlsSha256',
+        'Expected 64 lowercase hexadecimal characters.',
+      );
+    }
+  }
 
   /// The identity of a new run of [build] in [environment], with [runId] or
   /// else a new random one.
@@ -107,12 +208,23 @@ final class RunIdentity {
     required this.environment,
     String? runId,
     this.arguments = const [],
+    this.vmService,
+    this.hybrid,
+    this.hostTlsSha256,
   }) : runId = runId ?? newRunId(),
        fixture = build.fixture,
        mode = build.mode,
        compatibility = build.compatibility,
        artifactSha256 = build.artifactSha256,
-       buildId = build.buildId;
+       buildId = build.buildId {
+    if (hostTlsSha256 != null && !isValidTlsFingerprint(hostTlsSha256!)) {
+      throw ArgumentError.value(
+        hostTlsSha256,
+        'hostTlsSha256',
+        'Expected 64 lowercase hexadecimal characters.',
+      );
+    }
+  }
 
   /// The fields in the order the launcher reads `ctr-runtime-run.cfg`, with
   /// the values `run.json` and the `begin` record carry.
@@ -134,35 +246,64 @@ final class RunIdentity {
 
   /// The `ctr-runtime-run.cfg` text: one `key=value` line per field, then,
   /// when [host] is given, the `host=` line naming the listener the launcher
-  /// connects to, then an optional `args=` line when [arguments] is non-empty.
+  /// connects to, then an optional `args=` line when [arguments] or [hybrid]
+  /// is non-empty.
   String runConfig({({InternetAddress address, int port})? host}) {
-    final encodedArgs = encodeRunArguments(arguments);
+    final effectiveArguments = [
+      ...arguments,
+      if (host != null && hybrid != null)
+        hybrid!.toArgument(host: host.address.address, port: host.port),
+    ];
+    final encodedArgs = encodeRunArguments(effectiveArguments);
     return [
       for (final MapEntry(:key, :value) in _fields.entries) '$key=$value\n',
       if (host != null) 'host=${host.address.address}:${host.port}\n',
+      if (host != null && hostTlsSha256 != null) 'host_tls=$hostTlsSha256\n',
       if (encodedArgs != null) 'args=$encodedArgs\n',
     ].join();
   }
 
   /// The launcher's argv tokens for this identity and the host listener on
-  /// [hostPort], plus `--ctr-args=` when [arguments] is non-empty.
-  List<String> launcherArguments(int hostPort) {
+  /// [hostPort], plus `--ctr-args=` when [arguments] or [hybrid] is non-empty.
+  ///
+  /// Linked fields (`compatibility` and `mode` always, and `fixture` and
+  /// `build_id` when [isSplitJit] is `false`) are omitted because the launcher
+  /// backfills them from its embedded build identity.
+  ///
+  /// When [hybrid] is set, [hybridHost] defaults to
+  /// [HybridLaunchOptions.peerHost] (`peer`), which the console launcher
+  /// expands from the connected host's IPv4 address (`ResolveHybridPeerArg`).
+  List<String> launcherArguments(
+    int hostPort, {
+    String? hybridHost,
+    bool isSplitJit = false,
+  }) {
     final fields = _fields;
-    final encodedArgs = encodeRunArguments(arguments);
+    final effectiveArguments = [
+      ...arguments,
+      if (hybrid != null)
+        hybrid!.toArgument(
+          host: hybridHost ?? HybridLaunchOptions.peerHost,
+          port: hostPort,
+        ),
+    ];
+    final encodedArgs = encodeRunArguments(effectiveArguments);
     return [
-      for (final key in const [
+      for (final key in [
         'schema',
         'run_id',
         'artifact_sha256',
         'environment',
-        'fixture',
-        'mode',
-        'compatibility',
-        'build_id',
+        if (isSplitJit) ...const ['fixture', 'build_id'],
       ])
         '--ctr-run=$key=${fields[key]}',
       '--ctr-host-port=$hostPort',
+      if (hostTlsSha256 != null) '--ctr-host-tls=$hostTlsSha256',
       if (encodedArgs != null) '--ctr-args=$encodedArgs',
+      if (vmService case final service?) ...[
+        '--ctr-vm-service=${service.port}',
+        if (service.stayResident) '--ctr-stay-resident',
+      ],
     ];
   }
 

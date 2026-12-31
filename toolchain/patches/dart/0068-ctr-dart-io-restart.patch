@@ -1,0 +1,38 @@
+diff --git a/runtime/include/bin/dart_io_api.h b/runtime/include/bin/dart_io_api.h
+--- a/runtime/include/bin/dart_io_api.h
++++ b/runtime/include/bin/dart_io_api.h
+@@ -126,10 +126,13 @@
+ // Release all current and future dart:io sleep calls before joining the VM.
+ // Call after BootstrapDartIo, only when the application is ending.
+ void InterruptCtrSleeps();
++#endif
+ 
+ // The value of dart:io's exitCode.
+ int GetExitCode();
+-#endif
++
++// Resets or updates dart:io's process-global exitCode.
++void SetExitCode(int exit_code);
+ 
+ }  // namespace bin
+ }  // namespace dart
+diff --git a/runtime/bin/dart_io_api_impl.cc b/runtime/bin/dart_io_api_impl.cc
+--- a/runtime/bin/dart_io_api_impl.cc
++++ b/runtime/bin/dart_io_api_impl.cc
+@@ -171,11 +171,15 @@
+ void SetExitHook(void (*hook)(int64_t exit_code)) {
+   Process::SetExitHook(hook);
+ }
++#endif  // defined(DART_HOST_OS_CTR)
+ 
+ int GetExitCode() {
+   return Process::GlobalExitCode();
+ }
+-#endif  // defined(DART_HOST_OS_CTR)
++
++void SetExitCode(int exit_code) {
++  Process::SetGlobalExitCode(exit_code);
++}
+ 
+ }  // namespace bin
+ }  // namespace dart

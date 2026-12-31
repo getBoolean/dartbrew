@@ -1,0 +1,107 @@
+diff --git a/runtime/vm/bootstrap.cc b/runtime/vm/bootstrap.cc
+index d971f822..1aec8425 100644
+--- a/runtime/vm/bootstrap.cc
++++ b/runtime/vm/bootstrap.cc
+@@ -77,7 +77,8 @@ static void Finish(Thread* thread) {
+ 
+ static ErrorPtr BootstrapFromKernelSingleProgram(
+     Thread* thread,
+-    std::unique_ptr<kernel::Program> program) {
++    std::unique_ptr<kernel::Program> program,
++    bool record_main_library) {
+   Zone* zone = thread->zone();
+   LongJumpScope jump(thread);
+   if (DART_SETJMP(*jump.Set()) == 0) {
+@@ -109,6 +110,12 @@ static ErrorPtr BootstrapFromKernelSingleProgram(
+     if (result.IsError()) {
+       return Error::Cast(result).ptr();
+     }
++    if (record_main_library && result.IsLibrary()) {
++      const String& url = String::Handle(zone, Library::Cast(result).url());
++      isolate_group->source()->set_bootstrap_main_library_uri(url.ToCString());
++    } else {
++      isolate_group->source()->set_bootstrap_main_library_uri(nullptr);
++    }
+ 
+     if (FLAG_precompiled_mode) {
+       loader.ReadLoadingUnits();
+@@ -139,7 +146,7 @@ static ErrorPtr BootstrapFromKernel(Thread* thread,
+   }
+ 
+   if (program->is_single_program()) {
+-    return BootstrapFromKernelSingleProgram(thread, std::move(program));
++    return BootstrapFromKernelSingleProgram(thread, std::move(program), /*record_main_library=*/true);
+   }
+ 
+   GrowableArray<intptr_t> subprogram_file_starts;
+@@ -167,7 +174,7 @@ static ErrorPtr BootstrapFromKernel(Thread* thread,
+     if (i == 0) {
+       // The first subprogram must be the main Dart program.
+       load_result ^=
+-          BootstrapFromKernelSingleProgram(thread, std::move(subprogram));
++          BootstrapFromKernelSingleProgram(thread, std::move(subprogram), /*record_main_library=*/false);
+     } else {
+       // Restrictions on the subsequent programs: Must contain only
+       // contain dummy libraries with VM recognized classes (or classes kept
+diff --git a/runtime/vm/dart_api_impl.cc b/runtime/vm/dart_api_impl.cc
+index ac526ee0..9dfd525e 100644
+--- a/runtime/vm/dart_api_impl.cc
++++ b/runtime/vm/dart_api_impl.cc
+@@ -5554,6 +5554,20 @@ DART_EXPORT Dart_Handle Dart_LoadScriptFromKernel(const uint8_t* buffer,
+   }
+   CHECK_CALLBACK_STATE(T);
+ 
++  if (buffer == IG->source()->kernel_buffer &&
++      buffer_size == IG->source()->kernel_buffer_size &&
++      IG->source()->bootstrap_main_library_uri() != nullptr) {
++    const String& url = String::Handle(
++        Z, String::New(IG->source()->bootstrap_main_library_uri()));
++    library = Library::LookupLibrary(T, url);
++    if (!library.IsNull()) {
++      IG->source()->script_kernel_size = buffer_size;
++      IG->source()->script_kernel_buffer = buffer;
++      IG->object_store()->set_root_library(library);
++      return Api::NewHandle(T, library.ptr());
++    }
++  }
++
+   // NOTE: We do not attach a finalizer for this object, because the embedder
+   // will free it once the isolate group has shutdown.
+   const auto& td = ExternalTypedData::Handle(ExternalTypedData::New(
+diff --git a/runtime/vm/isolate.h b/runtime/vm/isolate.h
+index 27573055..d7dcd453 100644
+--- a/runtime/vm/isolate.h
++++ b/runtime/vm/isolate.h
+@@ -180,11 +180,22 @@ class IsolateGroupSource {
+         flags(flags),
+         script_kernel_buffer(nullptr),
+         script_kernel_size(-1),
++        bootstrap_main_library_uri_(nullptr),
+         loaded_blobs_(nullptr),
+         num_blob_loads_(0) {}
+   ~IsolateGroupSource() {
+     free(script_uri);
+     free(name);
++    free(bootstrap_main_library_uri_);
++  }
++
++  const char* bootstrap_main_library_uri() const {
++    return bootstrap_main_library_uri_;
++  }
++  void set_bootstrap_main_library_uri(const char* uri) {
++    free(bootstrap_main_library_uri_);
++    bootstrap_main_library_uri_ =
++        (uri == nullptr) ? nullptr : Utils::StrDup(uri);
+   }
+ 
+   void add_loaded_blob(Zone* zone_,
+@@ -204,6 +215,9 @@ class IsolateGroupSource {
+   const uint8_t* script_kernel_buffer;
+   intptr_t script_kernel_size;
+ 
++  // URI of the main library loaded while bootstrapping from |kernel_buffer|.
++  char* bootstrap_main_library_uri_;
++
+   // List of weak pointers to external typed data for loaded blobs.
+   ArrayPtr loaded_blobs_;
+   intptr_t num_blob_loads_;

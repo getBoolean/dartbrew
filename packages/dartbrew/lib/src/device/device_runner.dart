@@ -10,6 +10,7 @@ import '../cache/cache_lock.dart';
 import '../commands/build_options.dart';
 import '../commands/target_option.dart';
 import '../errors.dart';
+import '../hot_reload/vm_service_uri.dart';
 import '../process/process.dart';
 import '../sdk/sdk.dart';
 import '../targets/ctr/azahar.dart';
@@ -21,10 +22,14 @@ import '../targets/ctr/paired_link.dart';
 import '../targets/ctr/pipeline.dart';
 import '../targets/ctr/project_pubspec.dart';
 import '../sdk/devkitpro.dart';
+import '../../sdk_manifest.dart' show SdkTool;
+import '../test_runner/hybrid_host.dart';
 import 'device.dart';
 import 'device_choice.dart';
 import 'run_identity.dart';
+import 'tls_session.dart';
 import 'transport.dart';
+import 'verdict.dart' show IsolateLifecycleState;
 
 /// The default TCP port the host listens on for the app's connection; the
 /// port `3dslink -s` uses, so one firewall rule covers both.
@@ -103,6 +108,13 @@ void addDeviceRunOptions(
       'build-only',
       negatable: false,
       help: 'Build and cache the application without launching a device.',
+    )
+    ..addFlag(
+      'tls',
+      defaultsTo: true,
+      help:
+          'Encrypt host output, hybrid tests, and VM Service connections '
+          'with ephemeral session-pinned TLS.',
     );
   addBuildOptions(parser, defaultEnableAsserts: defaultEnableAsserts);
   addSdkOption(parser);
@@ -123,6 +135,7 @@ final class DeviceRunSettings {
   final String project;
   final bool offline;
   final bool buildOnly;
+  final bool tls;
   final BuildOptions buildOptions;
   final String sdkPath;
 
@@ -136,6 +149,7 @@ final class DeviceRunSettings {
     required this.project,
     required this.offline,
     this.buildOnly = false,
+    this.tls = true,
     this.buildOptions = const BuildOptions(),
     required this.sdkPath,
   });
@@ -151,6 +165,7 @@ final class DeviceRunSettings {
     project: project,
     offline: offline,
     buildOnly: buildOnly,
+    tls: tls,
     buildOptions: buildOptions,
     sdkPath: sdkPath,
   );
@@ -225,6 +240,7 @@ final class DeviceRunSettings {
       ).resolveSymbolicLinksSync(),
       offline: args.flag('offline'),
       buildOnly: args.flag('build-only'),
+      tls: args.flag('tls'),
       buildOptions: parseBuildOptions(args, usage),
       sdkPath: sdkDirectory(args, globalResults),
     );
@@ -328,6 +344,9 @@ final class DeviceRunner {
     required String entry,
     String? fixture,
     List<String> appArguments = const [],
+    VmServiceLaunchOptions? vmService,
+    bool enableHybrid = false,
+    KernelCompiler? kernelCompiler,
     required StringSink err,
     String buildDirectory = 'run',
     BuildProcesses? buildProcesses,
@@ -337,11 +356,20 @@ final class DeviceRunner {
     final sdk = _sdk = await NativeSdk.load(settings.sdkPath);
     final mode = settings.mode;
     final name = fixture ?? fixtureFor(project, entry);
-    _validatePairedArguments(settings, name, mode, appArguments);
     final pairedLink = settings.paired ? linkTransport() : null;
     final splitTransport = pairedLink is SplitKernelTransport
         ? pairedLink
         : null;
+    final isSplitJit = splitTransport != null && mode == BuildMode.jit;
+    _validateLaunchArguments(
+      settings,
+      name,
+      mode,
+      appArguments,
+      vmService: vmService,
+      enableHybrid: enableHybrid,
+      isSplitJit: isSplitJit,
+    );
     return _withBuildLock(
       project: project,
       buildDirectory: buildDirectory,
@@ -354,7 +382,8 @@ final class DeviceRunner {
           entry: entry,
           name: name,
           parent: parent,
-          allowSplitJit: splitTransport != null && mode == BuildMode.jit,
+          allowSplitJit: isSplitJit,
+          kernelCompiler: kernelCompiler,
           err: err,
           buildProcesses: scoped,
         );
@@ -363,13 +392,15 @@ final class DeviceRunner {
     );
   }, parent: buildProcesses);
 
-  static void _validatePairedArguments(
+  static void _validateLaunchArguments(
     DeviceRunSettings settings,
     String name,
     BuildMode mode,
-    List<String> appArguments,
-  ) {
-    if (!settings.paired) return;
+    List<String> appArguments, {
+    VmServiceLaunchOptions? vmService,
+    bool enableHybrid = false,
+    bool isSplitJit = false,
+  }) {
     final placeholder = RunIdentity(
       schema: 2,
       runId: '0' * 32,
@@ -380,8 +411,34 @@ final class DeviceRunner {
       buildId: '0' * 64,
       environment: RunEnvironment.hardware,
       arguments: appArguments,
+      vmService: vmService == null
+          ? null
+          : VmServiceLaunchOptions(
+              port: vmService.port == 0 ? 65535 : vmService.port,
+              stayResident: vmService.stayResident,
+            ),
+      hybrid: enableHybrid
+          ? HybridLaunchOptions(
+              token: '0' * 64,
+              port: 65535,
+              tlsFingerprint: settings.tls ? '0' * 64 : null,
+            )
+          : null,
+      hostTlsSha256: settings.tls ? '0' * 64 : null,
     );
-    validateRosalinaArguments(placeholder.launcherArguments(settings.hostPort));
+    final worstCaseHostPort = (enableHybrid || settings.hostPort == 0)
+        ? 65535
+        : settings.hostPort;
+    final args = placeholder.launcherArguments(
+      worstCaseHostPort,
+      hybridHost: enableHybrid ? '255.255.255.255' : null,
+      isSplitJit: isSplitJit,
+    );
+    if (settings.paired) {
+      validateRosalinaArguments(args);
+    } else {
+      encodeArgv(['sdmc:/3ds/dartbrew-$name-${mode.name}.3dsx', ...args]);
+    }
   }
 
   Future<T> _withBuildLock<T>({
@@ -438,6 +495,7 @@ final class DeviceRunner {
     required String name,
     required List<String> parent,
     required bool allowSplitJit,
+    KernelCompiler? kernelCompiler,
     required StringSink err,
     required BuildProcesses buildProcesses,
   }) async {
@@ -508,7 +566,7 @@ final class DeviceRunner {
       packageConfig: validated.packageConfig,
     );
 
-    if (packagesFresh()) {
+    if (kernelCompiler == null && packagesFresh()) {
       final preConfigSha = await configDigest();
       if (preConfigSha != null) {
         final cached = await tryLoadCtrBuildCache(
@@ -570,9 +628,12 @@ final class DeviceRunner {
         processes: buildProcesses,
         devkitPro: devkitPro,
         validatedInputs: validated,
+        kernelCompiler: kernelCompiler,
       ),
     );
-    if (build.trackedInputs != null && packagesFresh()) {
+    if (kernelCompiler == null &&
+        build.trackedInputs != null &&
+        packagesFresh()) {
       final postConfigSha = await configDigest();
       if (postConfigSha != null) {
         await saveCtrBuildCache(
@@ -608,138 +669,199 @@ final class DeviceRunner {
     required String entry,
     String? fixture,
     List<String> appArguments = const [],
+    VmServiceLaunchOptions? vmService,
+    bool enableHybrid = false,
+    KernelCompiler? kernelCompiler,
     required void Function(String text) onOutput,
     void Function(String text)? onError,
+    void Function(VmServiceUri uri)? onVmService,
+    void Function(IsolateLifecycleState state)? onIsolateState,
     required StringSink err,
     String buildDirectory = 'run',
     BuildProcesses? buildProcesses,
-  }) => BuildProcesses.scoped(start, (scoped) async {
-    // Validate per-launch arguments before compiling or uploading.
-    encodeRunArguments(appArguments);
-    final project = settings.project;
-    // Azahar is found before building, so a missing emulator fails fast.
-    final emulator = switch (settings.device) {
-      Azahar(:final executablePath) => _azahar(
-        executablePath,
-        scoped.start,
-        project: project,
-      ),
-      ConsoleAt() || DiscoverConsole() => null,
-    };
-    final sdk = _sdk = await NativeSdk.load(settings.sdkPath);
-    final mode = settings.mode;
-    final name = fixture ?? fixtureFor(project, entry);
-    _validatePairedArguments(settings, name, mode, appArguments);
-    return _withBuildLock(
-      project: project,
-      buildDirectory: buildDirectory,
-      mode: mode,
-      buildProcesses: scoped,
-      action: (parent) async {
+    bool forwardInput = true,
+  }) async {
+    DeviceRun? completedRun;
+    try {
+      return await BuildProcesses.scoped(start, (scoped) async {
+        // Validate per-launch arguments before compiling or uploading.
+        encodeRunArguments(appArguments);
+        final project = settings.project;
+        // Azahar is found before building, so a missing emulator fails fast.
+        final emulator = switch (settings.device) {
+          Azahar(:final executablePath) => _azahar(
+            executablePath,
+            scoped.start,
+            project: project,
+          ),
+          ConsoleAt() || DiscoverConsole() => null,
+        };
+        final sdk = _sdk = await NativeSdk.load(settings.sdkPath);
+        final mode = settings.mode;
+        final name = fixture ?? fixtureFor(project, entry);
         final pairedLink = settings.paired ? linkTransport() : null;
         final splitTransport = pairedLink is SplitKernelTransport
             ? pairedLink
             : null;
-        final (:build, :output) = await _prepareAndBuildLocked(
-          settings: settings,
-          sdk: sdk,
-          entry: entry,
-          name: name,
-          parent: parent,
-          allowSplitJit: splitTransport != null && mode == BuildMode.jit,
-          err: err,
-          buildProcesses: scoped,
+        final isSplitJit = splitTransport != null && mode == BuildMode.jit;
+        _validateLaunchArguments(
+          settings,
+          name,
+          mode,
+          appArguments,
+          vmService: vmService,
+          enableHybrid: enableHybrid,
+          isSplitJit: isSplitJit,
         );
-        scoped.check();
+        return _withBuildLock(
+          project: project,
+          buildDirectory: buildDirectory,
+          mode: mode,
+          buildProcesses: scoped,
+          action: (parent) async {
+            final (:build, :output) = await _prepareAndBuildLocked(
+              settings: settings,
+              sdk: sdk,
+              entry: entry,
+              name: name,
+              parent: parent,
+              allowSplitJit: isSplitJit,
+              kernelCompiler: kernelCompiler,
+              err: err,
+              buildProcesses: scoped,
+            );
+            scoped.check();
 
-        final ServerSocket listener;
-        try {
-          listener = await ServerSocket.bind(
-            listenAddressFor(settings),
-            settings.hostPort,
-          );
-        } on SocketException catch (error) {
-          throw DartbrewException(
-            1,
-            'Could not listen on TCP port ${settings.hostPort} '
-            '(${error.osError?.message ?? error.message}). Close the program '
-            'using it or choose another port with --host-port.',
-          );
-        }
-        try {
-          final appName = p.basename(build.application.path);
-          final launchApp = switch (build.launchArtifact) {
-            SplitJitArtifact(:final kernel) => kernel,
-            EmbeddedAppArtifact() => build.application,
-          };
-          ConsoleDevice makeConsole(
-            DeviceTransport selectedTransport,
-            InternetAddress address,
-          ) => switch (build.launchArtifact) {
-            SplitJitArtifact(:final runner) => ConsoleDevice.splitJit(
-              splitTransport!,
-              address,
-              runner: runner,
-            ),
-            EmbeddedAppArtifact() => ConsoleDevice(selectedTransport, address),
-          };
-          final RunDevice device;
-          switch (settings.device) {
-            case Azahar():
-              device = emulator!;
-              err.writeln(
-                'Starting $appName in Azahar (${emulator.executable}).',
+            final RawServerSocket listener;
+            try {
+              listener = await RawServerSocket.bind(
+                listenAddressFor(settings),
+                settings.hostPort,
               );
-            case ConsoleAt(:final address):
-              final selectedTransport = pairedLink ?? transport();
-              device = makeConsole(selectedTransport, address);
-              err.writeln('Sending $appName to ${address.address}.');
-            case DiscoverConsole():
-              final selectedTransport = pairedLink ?? transport();
-              final address = await discoverConsole(
-                selectedTransport,
-                wait: settings.wait,
-                settle: settle,
-                prompt: err,
+            } on SocketException catch (error) {
+              throw DartbrewException(
+                1,
+                'Could not listen on TCP port ${settings.hostPort} '
+                '(${error.osError?.message ?? error.message}). Close the program '
+                'using it or choose another port with --host-port.',
               );
-              device = makeConsole(selectedTransport, address);
-              err.writeln('Sending $appName to ${address.address}.');
-          }
-          scoped.check();
-          final identity = RunIdentity.ofBuild(
-            build,
-            schema: 2,
-            environment: device.environment,
-            arguments: appArguments,
-          );
-          final result = await runOnDevice(
-            device: device,
-            app: launchApp,
-            identity: identity,
-            listener: listener,
-            deadlines: RunDeadlines(
-              connect: deadlines.connect,
-              idle: deadlines.idle,
-              timeout: settings.timeout,
-            ),
-            onOutput: onOutput,
-            onError: onError,
-            onCleanupError: err.writeln,
-            input: input,
-            cancelled: scoped.cancelled,
-          );
-          return DeviceRun(build, output, identity, result);
-        } on ProcessException catch (error) {
-          throw DartbrewException(
-            1,
-            'Could not start Azahar at ${error.executable}: ${error.message}',
-          );
-        } finally {
-          await listener.close();
-        }
-      },
-    );
-  }, parent: buildProcesses);
+            }
+            try {
+              final appName = p.basename(build.application.path);
+              final launchApp = switch (build.launchArtifact) {
+                SplitJitArtifact(:final kernel) => kernel,
+                EmbeddedAppArtifact() => build.application,
+              };
+              ConsoleDevice makeConsole(
+                DeviceTransport selectedTransport,
+                InternetAddress address,
+              ) => switch (build.launchArtifact) {
+                SplitJitArtifact(:final runner) => ConsoleDevice.splitJit(
+                  splitTransport!,
+                  address,
+                  runner: runner,
+                ),
+                EmbeddedAppArtifact() => ConsoleDevice(
+                  selectedTransport,
+                  address,
+                ),
+              };
+              final RunDevice device;
+              switch (settings.device) {
+                case Azahar():
+                  device = emulator!;
+                  err.writeln(
+                    'Starting $appName in Azahar (${emulator.executable}).',
+                  );
+                case ConsoleAt(:final address):
+                  final selectedTransport = pairedLink ?? transport();
+                  device = makeConsole(selectedTransport, address);
+                  err.writeln('Sending $appName to ${address.address}.');
+                case DiscoverConsole():
+                  final selectedTransport = pairedLink ?? transport();
+                  final address = await discoverConsole(
+                    selectedTransport,
+                    wait: settings.wait,
+                    settle: settle,
+                    prompt: err,
+                  );
+                  device = makeConsole(selectedTransport, address);
+                  err.writeln('Sending $appName to ${address.address}.');
+              }
+              scoped.check();
+              final hybrid = enableHybrid
+                  ? HybridTestHost(
+                      projectRoot: project,
+                      dartExecutable: sdk.tool(SdkTool.dart.key),
+                      packageConfigPath: settings.buildOptions.packagesPath,
+                      start: start,
+                      onDiagnostic: err.writeln,
+                    )
+                  : null;
+              final tlsSession = settings.tls ? TlsSession.generate() : null;
+              final identity = RunIdentity.ofBuild(
+                build,
+                schema: 2,
+                environment: device.environment,
+                arguments: appArguments,
+                vmService: vmService,
+                hostTlsSha256: tlsSession?.fingerprintSha256,
+                hybrid: hybrid == null
+                    ? null
+                    : HybridLaunchOptions(
+                        token: hybrid.token,
+                        port: listener.port,
+                        tlsFingerprint: tlsSession?.fingerprintSha256,
+                      ),
+              );
+              final managedDevice = hybrid == null
+                  ? device
+                  : _wrapDeviceWithCleanup(device, hybrid.dispose);
+              final RunResult result;
+              try {
+                result = await runOnDevice(
+                  device: managedDevice,
+                  app: launchApp,
+                  identity: identity,
+                  listener: listener,
+                  deadlines: RunDeadlines(
+                    connect: deadlines.connect,
+                    idle: deadlines.idle,
+                    timeout: settings.timeout,
+                  ),
+                  onOutput: onOutput,
+                  onError: onError,
+                  onCleanupError: err.writeln,
+                  onVmService: onVmService,
+                  onIsolateState: onIsolateState,
+                  secondaryAcceptor: hybrid,
+                  tlsSession: tlsSession,
+                  input: forwardInput ? input : null,
+                  cancelled: scoped.cancelled,
+                );
+              } finally {
+                await hybrid?.dispose();
+              }
+              completedRun = DeviceRun(build, output, identity, result);
+              return completedRun!;
+            } on ProcessException catch (error) {
+              throw DartbrewException(
+                1,
+                'Could not start Azahar at ${error.executable}: ${error.message}',
+              );
+            } finally {
+              await listener.close();
+            }
+          },
+        );
+      }, parent: buildProcesses);
+    } on DartbrewException {
+      if (completedRun != null && !completedRun!.result.returnConfirmed) {
+        return completedRun!;
+      }
+      rethrow;
+    }
+  }
 
   /// Azahar at [executablePath], or where it is installed on [azaharHost].
   AzaharDevice _azahar(
@@ -760,4 +882,50 @@ final class DeviceRunner {
       ),
     );
   }
+}
+
+RunDevice _wrapDeviceWithCleanup(
+  RunDevice device,
+  Future<void> Function() beforeDispose,
+) => device is JournalingDevice
+    ? _JournalingDeviceWithCleanup(device, beforeDispose)
+    : _RunDeviceWithCleanup(device, beforeDispose);
+
+base class _RunDeviceWithCleanup implements RunDevice {
+  final RunDevice _inner;
+  final Future<void> Function() _beforeDispose;
+
+  const _RunDeviceWithCleanup(this._inner, this._beforeDispose);
+
+  @override
+  RunEnvironment get environment => _inner.environment;
+
+  @override
+  bool acceptsPeer(InternetAddress address) => _inner.acceptsPeer(address);
+
+  @override
+  Future<void> launch(File app, RunIdentity identity, int hostPort) =>
+      _inner.launch(app, identity, hostPort);
+
+  @override
+  Future<void> dispose() async {
+    try {
+      await _beforeDispose();
+    } finally {
+      await _inner.dispose();
+    }
+  }
+}
+
+final class _JournalingDeviceWithCleanup extends _RunDeviceWithCleanup
+    implements JournalingDevice {
+  final JournalingDevice _journaling;
+
+  const _JournalingDeviceWithCleanup(
+    this._journaling,
+    Future<void> Function() beforeDispose,
+  ) : super(_journaling, beforeDispose);
+
+  @override
+  Stream<List<int>> journal() => _journaling.journal();
 }

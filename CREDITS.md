@@ -40,10 +40,12 @@ toolchain, patch and dependency pins are in `toolchain/versions.json`.
 - **Dart package contributors:** the `dartbrew` executable includes `args`
   (argument parsing), `boolean_selector` (test tag selector parsing), `path`
   (host paths), `crypto` (hashing), `ffi` (host system calls), `image`
-  (decoding and scaling app icons), `yaml` (reading `pubspec.yaml` and
-  `dart_test.yaml`) and the packages these depend on: `archive`, `posix`,
-  `meta`, `collection`, `source_span`, `string_scanner`, `term_glyph` and
-  `typed_data`.
+  (decoding and scaling app icons), `pointycastle` (session-pinned TLS
+  certificate generation), `vm_service` (VM Service RPC client),
+  `watcher` (project file watching), `yaml` (reading `pubspec.yaml` and
+  `dart_test.yaml`) and the packages these depend on: `archive`, `async`,
+  `convert`, `posix`, `meta`, `collection`, `source_span`, `string_scanner`,
+  `term_glyph` and `typed_data`.
   Versions are locked in `packages/dartbrew/pubspec.lock`, and each package's
   notice is bundled under `release/licenses/`. `test` and `lints` are
   development dependencies. Host-side FFI reserves output directories

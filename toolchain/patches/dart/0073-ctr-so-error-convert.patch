@@ -1,0 +1,27 @@
+diff --git a/runtime/bin/socket_base_ctr.cc b/runtime/bin/socket_base_ctr.cc
+index be523503..6fa5d397 100644
+--- a/runtime/bin/socket_base_ctr.cc
++++ b/runtime/bin/socket_base_ctr.cc
+@@ -28,6 +28,9 @@
+ #include "platform/signal_blocker.h"
+ #include "platform/utils.h"
+ 
++// Defined in libctru (soc_common.o) to map raw negative soc:U codes to newlib errno.
++extern "C" int32_t _net_convert_error(int32_t sock_retval);
++
+ namespace dart {
+ namespace bin {
+ 
+@@ -484,6 +487,12 @@ void SocketBase::GetError(intptr_t fd, OSError* os_error) {
+   int err = 0;
+   if (NO_RETRY_EXPECTED(getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len)) ==
+       0) {
++    if (err < 0) {
++      // libctru's getsockopt(SO_ERROR) writes raw negative soc:U error codes
++      // without converting them to newlib errno values.
++      const int32_t converted = _net_convert_error(static_cast<int32_t>(err));
++      err = (converted < 0 && converted > -10000) ? -converted : EIO;
++    }
+     // soc:U can report 1 immediately after a successful loopback connect.
+     // Require a connected peer before treating that value as success.
+     if (err == EPERM) {

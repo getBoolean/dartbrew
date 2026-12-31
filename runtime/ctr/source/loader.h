@@ -73,6 +73,9 @@ class DynamicLibraryLoader {
 
   static constexpr size_t kPageSize = 0x1000;
   static constexpr size_t kMaxSharedObjectBytes = 16u * 1024u * 1024u;
+  static constexpr size_t kMaxTotalSharedObjectBytes = 24u * 1024u * 1024u;
+  static constexpr size_t kMaxLoadDepth = 16u;
+  static constexpr size_t kMaxNeededCount = 64u;
 
   explicit DynamicLibraryLoader(Config config);
   ~DynamicLibraryLoader();
@@ -105,7 +108,8 @@ class DynamicLibraryLoader {
   // with *error if library_path is malformed (e.g. contains ".." or ":").
   bool BuildSearchPaths(const char* library_path,
                         std::vector<std::string>* out_paths,
-                        char** error) const;
+                        char** error,
+                        const std::string& parent_dir = std::string()) const;
 
  private:
   struct Segment {
@@ -131,16 +135,35 @@ class DynamicLibraryLoader {
     uint32_t fini_arraysz = 0;
     std::vector<uint32_t> fini_fns;
     std::vector<Segment> segments;
+    std::vector<Module*> dependencies;
     size_t ref_count = 1;
     bool initialized = false;
   };
 
+  void* OpenInternal(const char* library_path,
+                     const std::string& parent_dir,
+                     std::vector<std::string>* active_keys,
+                     char** error);
+  void* LoadFromBytesInternal(const std::string& canonical_key,
+                              const uint8_t* bytes,
+                              size_t size,
+                              std::vector<std::string>* active_keys,
+                              std::vector<uint8_t>* owned_bytes,
+                              char** error);
+  static void* LookupSymbolInSingleModule(const Module* mod,
+                                          const char* symbol,
+                                          void** weak_out);
+  static void* ResolveInModuleLocked(const Module* root,
+                                     const char* symbol,
+                                     bool include_root);
+  void ReleaseDependencies(std::vector<Module*> deps);
   void DestroyModule(Module* mod, bool run_fini);
   bool IsValidHandleLocked(const void* handle) const;
 
   Config config_;
   mutable std::mutex mutex_;
   std::vector<Module*> modules_;
+  size_t total_mapped_bytes_ = 0;
 };
 
 // Registers a global DynamicLibraryLoader with the Dart VM's CTR hooks.

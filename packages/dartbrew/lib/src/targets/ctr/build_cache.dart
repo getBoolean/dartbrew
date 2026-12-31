@@ -495,6 +495,7 @@ Future<String?> computeCtrBuildConfigSha256({
           'sources': lib.sources,
           'include_dirs': lib.includeDirs,
           'defines': _sortedNullableStringMap(lib.defines),
+          'depends_on': lib.dependsOn,
         },
     ],
     'hook_user_defines': _canonicalize(nativeConfig.hookUserDefines),
@@ -519,6 +520,7 @@ Future<String?> computeCtrBuildConfigSha256({
       'vm_options': buildOptions.vmOptions,
       'packages_path': buildOptions.packagesPath,
       'verbosity': buildOptions.verbosity,
+      'bundle_package_config': buildOptions.bundlePackageConfig,
     },
     sha256.convert(smdh).toString(),
     pubspecHash.digest,
@@ -735,18 +737,16 @@ Future<CtrBuild?> tryLoadCtrBuildCache({
     final normalizedWork = p.normalize(p.absolute(work.path));
     final sharedLibraries = <StagedSharedLibrary>[];
     final seenSharedNames = <String>{};
+    var totalSharedBytes = 0;
     for (final rawLib in rawShared) {
       if (rawLib is! Map<String, Object?>) return null;
       final fileName = rawLib['file_name'];
       final libPath = rawLib['path'];
       final digest = rawLib['sha256'];
-      final sharedNameKey = (Platform.isWindows || Platform.isMacOS)
-          ? (fileName is String ? fileName.toLowerCase() : '')
-          : (fileName is String ? fileName : '');
       if (fileName is! String ||
-          !ctrSharedLibraryNamePattern.hasMatch(fileName) ||
-          fileName.contains('..') ||
-          !seenSharedNames.add(sharedNameKey) ||
+          !isValidCtrSharedLibraryName(fileName) ||
+          isBannedHostSharedLibrary(fileName) ||
+          !seenSharedNames.add(fileName.toLowerCase()) ||
           libPath is! String ||
           libPath.contains('\x00') ||
           isUncOrDevicePath(libPath) ||
@@ -764,6 +764,8 @@ Future<CtrBuild?> tryLoadCtrBuildCache({
           )) {
         return null;
       }
+      totalSharedBytes += File(normalizedLib).lengthSync();
+      if (totalSharedBytes > ctrMaxTotalSharedObjectBytes) return null;
       final actualLibSha = await _boundedFileDigest(
         normalizedLib,
         ctrMaxSharedObjectBytes,

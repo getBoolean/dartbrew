@@ -167,12 +167,13 @@ Future<void> main(List<String> args) async {
       final work = testFolder('dartbrew-worker-signal-');
       final sleeper = File(p.join(work.path, 'sleep.dart'));
       await sleeper.writeAsString('''
-import 'dart:async';
 import 'dart:io';
+import 'dart:isolate';
 Future<void> main() async {
+  final hold = ReceivePort();
   stdout.writeln('ready');
   await stdout.flush();
-  await Completer<void>().future;
+  await hold.first;
 }
 ''');
       final worker = await BuildToolWorker.open();

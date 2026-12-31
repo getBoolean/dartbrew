@@ -1,0 +1,133 @@
+diff --git a/sdk/lib/_internal/vm/bin/vmservice_io.dart b/sdk/lib/_internal/vm/bin/vmservice_io.dart
+index 2cc35049..0214da79 100644
+--- a/sdk/lib/_internal/vm/bin/vmservice_io.dart
++++ b/sdk/lib/_internal/vm/bin/vmservice_io.dart
+@@ -66,6 +66,12 @@ bool _waitForDdsToAdvertiseService = false;
+ @pragma('vm:entry-point', !bool.fromEnvironment('dart.vm.product'))
+ bool _printDtd = false;
+ 
++@pragma('vm:entry-point', !bool.fromEnvironment('dart.vm.product'))
++String? _tlsCertPem;
++
++@pragma('vm:entry-point', !bool.fromEnvironment('dart.vm.product'))
++String? _tlsKeyPem;
++
+ File? _residentCompilerInfoFile = null;
+ 
+ @pragma('vm:entry-point', !bool.fromEnvironment('dart.vm.product'))
+@@ -296,6 +302,8 @@ void main() {
+     _authCodesDisabled,
+     _serviceInfoFilename,
+     _enableServicePortFallback,
++    tlsCertPem: _tlsCertPem,
++    tlsKeyPem: _tlsKeyPem,
+   );
+ 
+   if (_autoStart) {
+diff --git a/sdk/lib/_internal/vm/bin/vmservice_server.dart b/sdk/lib/_internal/vm/bin/vmservice_server.dart
+index ee9ac6b4..c4f91162 100644
+--- a/sdk/lib/_internal/vm/bin/vmservice_server.dart
++++ b/sdk/lib/_internal/vm/bin/vmservice_server.dart
+@@ -251,8 +251,12 @@ class Server {
+   final bool _authCodesDisabled;
+   final bool _enableServicePortFallback;
+   final String? _serviceInfoFilename;
++  final String? _tlsCertPem;
++  final String? _tlsKeyPem;
+   HttpServer? _httpServer;
+ 
++  bool get _isTls => _tlsCertPem != null && _tlsKeyPem != null;
++
+   bool get running => _running;
+   bool _running = false;
+ 
+@@ -276,7 +280,12 @@ class Server {
+       final ip = server.address.address;
+       final port = server.port;
+       final path = !_authCodesDisabled ? '$serviceAuthToken/' : '/';
+-      return Uri(scheme: 'http', host: ip, port: port, path: path);
++      return Uri(
++        scheme: _isTls ? 'https' : 'http',
++        host: ip,
++        port: port,
++        path: path,
++      );
+     }
+     return null;
+   }
+@@ -290,8 +299,18 @@ class Server {
+     this._originCheckDisabled,
+     bool authCodesDisabled,
+     this._serviceInfoFilename,
+-    this._enableServicePortFallback,
+-  ) : _authCodesDisabled = (authCodesDisabled || Platform.isFuchsia);
++    this._enableServicePortFallback, {
++    String? tlsCertPem,
++    String? tlsKeyPem,
++  }) : _authCodesDisabled = (authCodesDisabled || Platform.isFuchsia),
++       _tlsCertPem = tlsCertPem,
++       _tlsKeyPem = tlsKeyPem {
++    if ((tlsCertPem == null) != (tlsKeyPem == null)) {
++      throw ArgumentError(
++        'tlsCertPem and tlsKeyPem must both be provided or both be null',
++      );
++    }
++  }
+ 
+   Future<void> startup() async {
+     if (running) {
+@@ -321,7 +340,14 @@ class Server {
+           address = addresses[i];
+           if (address.type == InternetAddressType.IPv4) break;
+         }
+-        _httpServer = await HttpServer.bind(address, _port);
++        if (_isTls) {
++          final context = SecurityContext(withTrustedRoots: false)
++            ..useCertificateChainBytes(utf8.encode(_tlsCertPem!))
++            ..usePrivateKeyBytes(utf8.encode(_tlsKeyPem!));
++          _httpServer = await HttpServer.bindSecure(address, _port, context);
++        } else {
++          _httpServer = await HttpServer.bind(address, _port);
++        }
+       } catch (e, st) {
+         if (_port != 0 && _enableServicePortFallback) {
+           serverPrint(
+@@ -357,7 +383,11 @@ class Server {
+       return;
+     }
+     final server = _httpServer!;
+-    server.listen(_requestHandler, cancelOnError: true);
++    server.listen(
++      _requestHandler,
++      onError: _isTls ? (Object _, StackTrace _) {} : null,
++      cancelOnError: !_isTls,
++    );
+ 
+     if (_waitForDdsToAdvertiseService) {
+       _ddsInstance = _DebuggingSession();
+@@ -468,7 +498,7 @@ class Server {
+     if (hostHeader == null) {
+       return false;
+     }
+-    if (!_isAllowedOrigin('http://$hostHeader')) {
++    if (!_isAllowedOrigin('${_isTls ? 'https' : 'http'}://$hostHeader')) {
+       return false;
+     }
+ 
+@@ -611,11 +641,14 @@ class Server {
+         '/',
+       ]);
+     }
++    final wsScheme = ddsUri.scheme == 'https' ? 'wss' : 'ws';
+     final queryComponent = Uri.encodeQueryComponent(
+-      ddsUri.replace(scheme: 'ws', path: '${path}ws').toString(),
++      ddsUri.replace(scheme: wsScheme, path: '${path}ws').toString(),
+     );
+     path.writeAll(['devtools/', '?uri=$queryComponent']);
+-    final redirectUri = Uri.parse('http://${ddsUri.host}:${ddsUri.port}/$path');
++    final redirectUri = Uri.parse(
++      '${ddsUri.scheme}://${ddsUri.host}:${ddsUri.port}/$path',
++    );
+     request.response.redirect(redirectUri);
+     return;
+   }

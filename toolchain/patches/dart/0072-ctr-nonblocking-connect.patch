@@ -1,0 +1,16 @@
+diff --git a/runtime/bin/socket_ctr.cc b/runtime/bin/socket_ctr.cc
+index 34967fbb..31dcc95d 100644
+--- a/runtime/bin/socket_ctr.cc
++++ b/runtime/bin/socket_ctr.cc
+@@ -70,7 +70,10 @@ intptr_t ConnectStreamSocket(intptr_t fd, const RawAddr& addr) {
+   intptr_t result = TEMP_FAILURE_RETRY_NO_SIGNAL_BLOCKER(
+       connect(fd, reinterpret_cast<const struct sockaddr*>(&addr.addr),
+               sizeof(sockaddr_in)));
+-  if (result == 0 || errno == EINPROGRESS) {
++  // Windows Azahar's soc:U translates Winsock WSAEWOULDBLOCK on non-blocking
++  // connect() into EWOULDBLOCK/EAGAIN instead of EINPROGRESS.
++  if (result == 0 || errno == EINPROGRESS || errno == EWOULDBLOCK ||
++      errno == EAGAIN) {
+     return fd;
+   }
+   FDUtils::SaveErrorAndClose(fd);

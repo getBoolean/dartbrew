@@ -45,19 +45,23 @@ final class ConsoleDevice implements RunDevice {
   /// Sends the run identity and remembers it for paired return verification.
   @override
   Future<void> launch(File app, RunIdentity identity, int hostPort) async {
+    final launchArgs = identity.launcherArguments(
+      hostPort,
+      isSplitJit: _splitTransport != null,
+    );
     if (_splitTransport case final splitTransport?) {
       await splitTransport.uploadSplitJit(
         address,
         runner: _splitRunner!,
         kernel: app,
-        arguments: identity.launcherArguments(hostPort),
+        arguments: launchArgs,
         onProgress: _reportProgress(),
       );
     } else {
       await transport.upload(
         address,
         app,
-        arguments: identity.launcherArguments(hostPort),
+        arguments: launchArgs,
         onProgress: _reportProgress(),
       );
     }

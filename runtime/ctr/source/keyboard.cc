@@ -18,15 +18,18 @@ intptr_t Keyboard::Read(uint8_t* buffer, intptr_t length) {
   return static_cast<intptr_t>(count);
 }
 bool Keyboard::Serve() {
+  uint64_t generation = 0;
   {
     Lock lock(mutex_);
     if (!requested_ || ended_) return false;
+    generation = generation_;
   }
   // The applet blocks this thread until the entry is done; readers keep
   // waiting meanwhile.
   std::string line;
   const bool entered = prompt_(&line);
   Lock lock(mutex_);
+  if (generation != generation_) return true;
   requested_ = false;
   if (!entered) ended_ = true;
   else if (!ended_) {
@@ -39,6 +42,15 @@ bool Keyboard::Serve() {
 void Keyboard::StopReading() {
   Lock lock(mutex_);
   ended_ = true;
+  changed_.Signal();
+}
+void Keyboard::ResetReading() {
+  Lock lock(mutex_);
+  ++generation_;
+  line_.clear();
+  offset_ = 0;
+  requested_ = false;
+  ended_ = false;
   changed_.Signal();
 }
 #if defined(__3DS__)

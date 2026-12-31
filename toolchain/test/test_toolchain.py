@@ -601,5 +601,31 @@ class SdkPatchReproductionTest(unittest.TestCase):
             self.assertEqual(status.stdout, '')
 
 
+class Milestone2PatchPinsTest(unittest.TestCase):
+    def test_frontend_server_and_dart_io_restart_patches_are_pinned_with_matching_hashes(self):
+        manifest = read_json(DEFAULT_MANIFEST)
+        patches = {entry['path']: entry['sha256'] for entry in manifest['patches']}
+        expected = {
+            'patches/dart/0067-ctr-frontend-server.patch': 'pkg/frontend_server/lib/frontend_server.dart',
+            'patches/dart/0068-ctr-dart-io-restart.patch': 'runtime/include/bin/dart_io_api.h',
+            'patches/dart/0069-ctr-large-page-slabs.patch': 'runtime/vm/virtual_memory_ctr.cc',
+            'patches/dart/0070-ctr-package-uri.patch': 'sdk/lib/_internal/ctr/hooks.dart',
+            'patches/dart/0071-ctr-vmservice-tls.patch': 'sdk/lib/_internal/vm/bin/vmservice_server.dart',
+            'patches/dart/0072-ctr-nonblocking-connect.patch': 'runtime/bin/socket_ctr.cc',
+            'patches/dart/0073-ctr-so-error-convert.patch': 'runtime/bin/socket_base_ctr.cc',
+            'patches/dart/0074-ctr-single-kernel-bootstrap-root.patch': 'runtime/vm/dart_api_impl.cc',
+        }
+        for rel_path, target_marker in expected.items():
+            self.assertIn(rel_path, patches, f'{rel_path} missing from versions.json')
+            patch_bytes = (ROOT / rel_path).read_bytes()
+            self.assertNotIn(b'\r', patch_bytes, f'{rel_path} must use LF line endings')
+            self.assertEqual(
+                hashlib.sha256(patch_bytes).hexdigest(),
+                patches[rel_path],
+                f'SHA-256 mismatch for {rel_path}',
+            )
+            self.assertIn(target_marker, patch_bytes.decode('utf-8'))
+
+
 if __name__ == '__main__':
     unittest.main()

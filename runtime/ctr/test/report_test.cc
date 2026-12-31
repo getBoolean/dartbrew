@@ -6,6 +6,7 @@
 #include <iterator>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -985,6 +986,396 @@ void ExternalKernelBeginPolicy() {
     fclose(journal);
   }
 }
+
+void VmServiceArgsAndSinkOnlyEvents() {
+  const uint8_t host[4] = {192, 168, 1, 5};
+  const uint8_t none[4] = {};
+  const std::string id = "--ctr-run=run_id=" + run_id;
+  const std::string sha = "--ctr-run=artifact_sha256=" + hash;
+  const ctr::BuildIdentity aot_build = {"hello", "aot", hash.c_str(),
+                                        hash.c_str()};
+  ctr::RunConfig run;
+
+  // Valid ports 0, 8181, 65535 with optional --ctr-stay-resident.
+  assert(Args({"--ctr-run=schema=2", id.c_str(), sha.c_str(),
+               "--ctr-run=environment=hardware", "--ctr-host-port=17491",
+               "--ctr-vm-service=0"},
+              host, &run) == ctr::ArgIdentity::ok);
+  assert(run.vm_service.enabled && run.vm_service.port == 0 &&
+         !run.vm_service.stay_resident);
+
+  assert(Args({"--ctr-run=schema=2", id.c_str(), sha.c_str(),
+               "--ctr-run=environment=hardware", "--ctr-host-port=17491",
+               "--ctr-vm-service=8181", "--ctr-stay-resident"},
+              host, &run) == ctr::ArgIdentity::ok);
+  assert(run.vm_service.enabled && run.vm_service.port == 8181 &&
+         run.vm_service.stay_resident);
+
+  assert(Args({"--ctr-run=schema=2", id.c_str(), sha.c_str(),
+               "--ctr-run=environment=hardware", "--ctr-host-port=17491",
+               "--ctr-vm-service=65535"},
+              host, &run) == ctr::ArgIdentity::ok);
+  assert(run.vm_service.enabled && run.vm_service.port == 65535);
+
+  // Reject invalid forms: missing host link, AOT mode (explicit or default),
+  // stay-resident without vm-service, duplicates, bad port, schema 1.
+  const std::initializer_list<const char*> bad_with_host[] = {
+      {"--ctr-run=schema=2", id.c_str(), sha.c_str(),
+       "--ctr-run=environment=hardware", "--ctr-vm-service=0"},
+      {"--ctr-run=schema=2", id.c_str(), sha.c_str(),
+       "--ctr-run=environment=hardware", "--ctr-host-port=17491",
+       "--ctr-stay-resident"},
+      {"--ctr-run=schema=2", id.c_str(), sha.c_str(),
+       "--ctr-run=environment=hardware", "--ctr-host-port=17491",
+       "--ctr-vm-service=1", "--ctr-vm-service=2"},
+      {"--ctr-run=schema=2", id.c_str(), sha.c_str(),
+       "--ctr-run=environment=hardware", "--ctr-host-port=17491",
+       "--ctr-vm-service=0", "--ctr-stay-resident", "--ctr-stay-resident"},
+      {"--ctr-run=schema=2", id.c_str(), sha.c_str(),
+       "--ctr-run=environment=hardware", "--ctr-host-port=17491",
+       "--ctr-vm-service=65536"},
+      {"--ctr-run=schema=2", id.c_str(), sha.c_str(),
+       "--ctr-run=environment=hardware", "--ctr-host-port=17491",
+       "--ctr-vm-service=-1"},
+      {"--ctr-run=schema=2", id.c_str(), sha.c_str(),
+       "--ctr-run=environment=hardware", "--ctr-host-port=17491",
+       "--ctr-vm-service=abc"},
+      {"--ctr-run=schema=2", id.c_str(), sha.c_str(),
+       "--ctr-run=environment=hardware", "--ctr-host-port=17491",
+       "--ctr-vm-service="},
+      {"--ctr-run=schema=2", id.c_str(), sha.c_str(),
+       "--ctr-run=environment=hardware", "--ctr-host-port=17491",
+       "--ctr-vm-service=0", "--ctr-stay-resident=1"},
+      {"--ctr-run=schema=2", "--ctr-run=mode=aot", id.c_str(), sha.c_str(),
+       "--ctr-run=environment=hardware", "--ctr-host-port=17491",
+       "--ctr-vm-service=0"},
+      {"--ctr-run=schema=1", id.c_str(), sha.c_str(),
+       "--ctr-run=environment=hardware", "--ctr-host-port=17491",
+       "--ctr-vm-service=0"},
+  };
+  for (const auto& tokens : bad_with_host) {
+    assert(Args(tokens, host, &run) == ctr::ArgIdentity::invalid);
+  }
+  assert(Args({"--ctr-run=schema=2", id.c_str(), sha.c_str(),
+               "--ctr-run=environment=hardware", "--ctr-host-port=17491",
+               "--ctr-vm-service=0"},
+              none, &run) == ctr::ArgIdentity::invalid);
+  {
+    char* argv[] = {
+        const_cast<char*>("sdmc:/3ds/hello.3dsx"),
+        const_cast<char*>("--ctr-run=schema=2"),
+        const_cast<char*>(id.c_str()),
+        const_cast<char*>(sha.c_str()),
+        const_cast<char*>("--ctr-run=environment=hardware"),
+        const_cast<char*>("--ctr-host-port=17491"),
+        const_cast<char*>("--ctr-vm-service=0"),
+    };
+    assert(ctr::ReadArgs(7, argv, aot_build, host, &run) ==
+           ctr::ArgIdentity::invalid);
+  }
+
+  // Sink-only events: flush stdio, write to sink only, never journal or stdout.
+  FILE* captured_stdout = tmpfile();
+  assert(captured_stdout);
+  const int saved_stdout = dup(fileno(stdout));
+  assert(saved_stdout >= 0);
+  fflush(stdout);
+  assert(dup2(fileno(captured_stdout), fileno(stdout)) >= 0);
+
+  FILE* journal = tmpfile();
+  Recorder sink;
+  ctr::Report report;
+  report.Attach(&sink);
+  // Before Begin: emits nothing.
+  report.VmService("http://127.0.0.1:1234/secret=/");
+  report.IsolateState("running");
+  assert(sink.text.empty());
+
+  assert(Read(Identity("2"), &run));
+  assert(report.Begin(run, journal, build));
+  report.Stdio(1, "partial", 7);
+  report.VmService("http://127.0.0.1:1234/secret=/");
+  report.IsolateState("running");
+  report.IsolateState("crashed");
+  report.IsolateState("idle");
+  assert(report.End(passed, true) == ctr::Outcome::pass);
+  const size_t sink_after_end = sink.text.size();
+  report.VmService("http://127.0.0.1:9999/late=/");
+  report.IsolateState("running");
+  assert(sink.text.size() == sink_after_end);
+
+  fflush(stdout);
+  assert(dup2(saved_stdout, fileno(stdout)) >= 0);
+  close(saved_stdout);
+
+  const std::string journal_text = Contents(journal);
+  const std::string stdout_text = Contents(captured_stdout);
+  fclose(captured_stdout);
+  fclose(journal);
+
+  assert(journal_text.find("vm_service") == std::string::npos);
+  assert(journal_text.find("isolate_state") == std::string::npos);
+  assert(journal_text.find("secret") == std::string::npos);
+  assert(stdout_text.find("vm_service") == std::string::npos);
+  assert(stdout_text.find("isolate_state") == std::string::npos);
+  assert(stdout_text.find("secret") == std::string::npos);
+  assert(journal_text.find(OutputRecord("partial")) != std::string::npos);
+
+  const std::string expected_vm_service =
+      "CTR_RUNTIME {\"event\":\"vm_service\",\"run_id\":\"" + run_id +
+      "\",\"uri\":\"http://127.0.0.1:1234/secret=/\"}\n";
+  const std::string expected_state =
+      "CTR_RUNTIME {\"event\":\"isolate_state\",\"run_id\":\"" + run_id +
+      "\",\"state\":\"running\"}\n";
+  const size_t partial_pos = sink.text.find(OutputRecord("partial"));
+  const size_t vm_pos = sink.text.find(expected_vm_service);
+  const size_t state_pos = sink.text.find(expected_state);
+  assert(partial_pos != std::string::npos);
+  assert(vm_pos != std::string::npos && partial_pos < vm_pos);
+  assert(state_pos != std::string::npos && vm_pos < state_pos);
+  assert(sink.text.find("\"state\":\"crashed\"") != std::string::npos);
+  assert(sink.text.find("\"state\":\"idle\"") != std::string::npos);
+}
+
+void HostTlsPinAndVmServiceTls() {
+  const uint8_t host[4] = {192, 168, 1, 5};
+  const uint8_t none[4] = {};
+  const std::string id = "--ctr-run=run_id=" + run_id;
+  const std::string sha = "--ctr-run=artifact_sha256=" + hash;
+  const std::string pin(64, 'c');
+  const std::string upper_pin(64, 'C');
+  const std::string short_pin(63, 'c');
+  const std::string long_pin(65, 'c');
+  const std::string bad_hex_pin = std::string(63, 'c') + "g";
+  const std::string pin_arg = "--ctr-host-tls=" + pin;
+  ctr::RunConfig run;
+
+  // Argv: valid pin with host link and vm-service enables vm_service.tls.
+  assert(Args({"--ctr-run=schema=2", id.c_str(), sha.c_str(),
+               "--ctr-run=environment=hardware", "--ctr-host-port=17491",
+               pin_arg.c_str(), "--ctr-vm-service=0"},
+              host, &run) == ctr::ArgIdentity::ok);
+  assert(run.host && run.host_tls_sha256 == pin);
+  assert(run.vm_service.enabled && run.vm_service.tls);
+
+  // Argv: valid pin without vm-service keeps vm_service disabled and tls false.
+  assert(Args({"--ctr-run=schema=2", id.c_str(), sha.c_str(),
+               "--ctr-run=environment=hardware", "--ctr-host-port=17491",
+               pin_arg.c_str()},
+              host, &run) == ctr::ArgIdentity::ok);
+  assert(run.host && run.host_tls_sha256 == pin);
+  assert(!run.vm_service.enabled && !run.vm_service.tls);
+
+  // Argv: vm-service without host_tls leaves tls false.
+  assert(Args({"--ctr-run=schema=2", id.c_str(), sha.c_str(),
+               "--ctr-run=environment=hardware", "--ctr-host-port=17491",
+               "--ctr-vm-service=0"},
+              host, &run) == ctr::ArgIdentity::ok);
+  assert(run.host_tls_sha256.empty());
+  assert(run.vm_service.enabled && !run.vm_service.tls);
+
+  // Argv: reject invalid hex, duplicates, and missing host.
+  const std::string upper_arg = "--ctr-host-tls=" + upper_pin;
+  const std::string short_arg = "--ctr-host-tls=" + short_pin;
+  const std::string long_arg = "--ctr-host-tls=" + long_pin;
+  const std::string bad_hex_arg = "--ctr-host-tls=" + bad_hex_pin;
+  const std::initializer_list<const char*> bad_tokens[] = {
+      {"--ctr-run=schema=2", id.c_str(), sha.c_str(),
+       "--ctr-run=environment=hardware", "--ctr-host-port=17491",
+       "--ctr-host-tls="},
+      {"--ctr-run=schema=2", id.c_str(), sha.c_str(),
+       "--ctr-run=environment=hardware", "--ctr-host-port=17491",
+       upper_arg.c_str()},
+      {"--ctr-run=schema=2", id.c_str(), sha.c_str(),
+       "--ctr-run=environment=hardware", "--ctr-host-port=17491",
+       short_arg.c_str()},
+      {"--ctr-run=schema=2", id.c_str(), sha.c_str(),
+       "--ctr-run=environment=hardware", "--ctr-host-port=17491",
+       long_arg.c_str()},
+      {"--ctr-run=schema=2", id.c_str(), sha.c_str(),
+       "--ctr-run=environment=hardware", "--ctr-host-port=17491",
+       bad_hex_arg.c_str()},
+      {"--ctr-run=schema=2", id.c_str(), sha.c_str(),
+       "--ctr-run=environment=hardware", "--ctr-host-port=17491",
+       pin_arg.c_str(), pin_arg.c_str()},
+      {"--ctr-run=schema=2", id.c_str(), sha.c_str(),
+       "--ctr-run=environment=hardware", pin_arg.c_str()},
+  };
+  for (const auto& tokens : bad_tokens) {
+    assert(Args(tokens, host, &run) == ctr::ArgIdentity::invalid);
+  }
+  assert(Args({"--ctr-run=schema=2", id.c_str(), sha.c_str(),
+               "--ctr-run=environment=hardware", "--ctr-host-port=17491",
+               pin_arg.c_str()},
+              none, &run) == ctr::ArgIdentity::invalid);
+
+  // Config schema 2: valid host_tls= after host= (alone or before args=).
+  assert(Read(Identity("2") + "host=127.0.0.1:17491\nhost_tls=" + pin + "\n",
+              &run));
+  assert(run.host && run.host_tls_sha256 == pin);
+  assert(Read(Identity("2") + "host=127.0.0.1:17491\nhost_tls=" + pin +
+                  "\nargs=W10\n",
+              &run));
+  assert(run.host && run.host_tls_sha256 == pin && run.args.empty());
+
+  // Config: reject host_tls= without host=, out of order, duplicate, schema 1,
+  // or invalid hex.
+  assert(!Read(Identity("1") + "host=127.0.0.1:17491\nhost_tls=" + pin + "\n",
+               &run));
+  assert(!Read(Identity("2") + "host_tls=" + pin + "\n", &run));
+  assert(!Read(Identity("2") + "host_tls=" + pin + "\nhost=127.0.0.1:17491\n",
+               &run));
+  assert(!Read(Identity("2") + "host=127.0.0.1:17491\nargs=W10\nhost_tls=" +
+                   pin + "\n",
+               &run));
+  assert(!Read(Identity("2") + "host=127.0.0.1:17491\nhost_tls=" + pin +
+                   "\nhost_tls=" + pin + "\n",
+               &run));
+  for (const std::string& bad :
+       {std::string(), upper_pin, short_pin, long_pin, bad_hex_pin}) {
+    assert(!Read(Identity("2") + "host=127.0.0.1:17491\nhost_tls=" + bad + "\n",
+                 &run));
+  }
+
+  // Report::VmService JSON emission with and without tls_sha256.
+  FILE* journal = tmpfile();
+  Recorder sink;
+  ctr::Report report;
+  report.Attach(&sink);
+  assert(Read(Identity("2"), &run));
+  assert(report.Begin(run, journal, build));
+  report.VmService("http://127.0.0.1:1234/secret=/");
+  report.VmService("https://127.0.0.1:5678/secret=/", pin);
+  assert(report.End(passed, true) == ctr::Outcome::pass);
+  const std::string journal_text = Contents(journal);
+  fclose(journal);
+
+  const std::string plain_event =
+      "CTR_RUNTIME {\"event\":\"vm_service\",\"run_id\":\"" + run_id +
+      "\",\"uri\":\"http://127.0.0.1:1234/secret=/\"}\n";
+  const std::string tls_event =
+      "CTR_RUNTIME {\"event\":\"vm_service\",\"run_id\":\"" + run_id +
+      "\",\"uri\":\"https://127.0.0.1:5678/secret=/\",\"tls_sha256\":\"" +
+      pin + "\"}\n";
+  assert(sink.text.find(plain_event) != std::string::npos);
+  assert(sink.text.find(tls_event) != std::string::npos);
+  assert(journal_text.find("tls_sha256") == std::string::npos);
+}
+
+void HybridPeerResolution() {
+  const uint8_t host[4] = {192, 168, 1, 5};
+  const uint8_t none[4] = {};
+  const std::string id = "--ctr-run=run_id=" + run_id;
+  const std::string sha = "--ctr-run=artifact_sha256=" + hash;
+  const std::string tok(64, 'a');
+  const std::string pin(64, 'b');
+  const std::string plain_peer = "--dartbrew-hybrid=peer:17491:" + tok;
+  const std::string tls_peer =
+      "--dartbrew-hybrid=peer:17491:" + tok + ":" + pin;
+  auto b64_args = [](const std::vector<std::string>& items) {
+    std::string json = "[";
+    for (size_t i = 0; i < items.size(); ++i) {
+      if (i > 0) json += ',';
+      json += '"' + items[i] + '"';
+    }
+    json += ']';
+    static const char kTable[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    std::string out;
+    size_t i = 0;
+    while (i + 3 <= json.size()) {
+      const uint32_t v =
+          (static_cast<uint8_t>(json[i]) << 16) |
+          (static_cast<uint8_t>(json[i + 1]) << 8) |
+          static_cast<uint8_t>(json[i + 2]);
+      out.push_back(kTable[(v >> 18) & 0x3F]);
+      out.push_back(kTable[(v >> 12) & 0x3F]);
+      out.push_back(kTable[(v >> 6) & 0x3F]);
+      out.push_back(kTable[v & 0x3F]);
+      i += 3;
+    }
+    if (json.size() - i == 1) {
+      const uint32_t v = static_cast<uint8_t>(json[i]) << 16;
+      out.push_back(kTable[(v >> 18) & 0x3F]);
+      out.push_back(kTable[(v >> 12) & 0x3F]);
+    } else if (json.size() - i == 2) {
+      const uint32_t v =
+          (static_cast<uint8_t>(json[i]) << 16) |
+          (static_cast<uint8_t>(json[i + 1]) << 8);
+      out.push_back(kTable[(v >> 18) & 0x3F]);
+      out.push_back(kTable[(v >> 12) & 0x3F]);
+      out.push_back(kTable[(v >> 6) & 0x3F]);
+    }
+    return out;
+  };
+
+  ctr::RunConfig run;
+  // ReadArgs expands trailing plain and TLS-pinned peer args to link_host.
+  const std::string plain_arg = "--ctr-args=" + b64_args({"u", plain_peer});
+  assert(Args({"--ctr-run=schema=2", id.c_str(), sha.c_str(),
+               "--ctr-run=environment=hardware", "--ctr-host-port=17491",
+               plain_arg.c_str()},
+              host, &run) == ctr::ArgIdentity::ok);
+  assert(run.args.size() == 2 && run.args[0] == "u" &&
+         run.args[1] == "--dartbrew-hybrid=192.168.1.5:17491:" + tok);
+
+  const std::string tls_arg = "--ctr-args=" + b64_args({tls_peer});
+  assert(Args({"--ctr-run=schema=2", id.c_str(), sha.c_str(),
+               "--ctr-run=environment=hardware", "--ctr-host-port=17491",
+               tls_arg.c_str()},
+              host, &run) == ctr::ArgIdentity::ok);
+  assert(run.args.size() == 1 &&
+         run.args[0] ==
+             "--dartbrew-hybrid=192.168.1.5:17491:" + tok + ":" + pin);
+
+  // ReadConfig expands trailing peer arg to host= IPv4.
+  assert(Read(Identity("2") + "host=10.0.0.2:17491\nargs=" +
+                  b64_args({plain_peer}) + "\n",
+              &run));
+  assert(run.args.size() == 1 &&
+         run.args[0] == "--dartbrew-hybrid=10.0.0.2:17491:" + tok);
+
+  // Reject valid trailing peer arg when no non-zero host is available.
+  assert(Args({"--ctr-run=schema=2", id.c_str(), sha.c_str(),
+               "--ctr-run=environment=hardware", plain_arg.c_str()},
+              none, &run) == ctr::ArgIdentity::invalid);
+  assert(!Read(Identity("2") + "args=" + b64_args({plain_peer}) + "\n", &run));
+  assert(!Read(Identity("2") + "host=0.0.0.0:17491\nargs=" +
+                   b64_args({plain_peer}) + "\n",
+               &run));
+
+  // Leave non-trailing or malformed peer-looking arguments untouched.
+  const std::string nul_port_json =
+      "--dartbrew-hybrid=peer:17\\u0000x:" + tok;
+  const std::string nul_port =
+      std::string("--dartbrew-hybrid=peer:17") + '\0' + "x:" + tok;
+  const std::vector<std::vector<std::string>> untouched = {
+      {plain_peer, "trailing"},
+      {"--dartbrew-hybrid=peer:0:" + tok},
+      {"--dartbrew-hybrid=peer:017491:" + tok},
+      {"--dartbrew-hybrid=peer:99999:" + tok},
+      {"--dartbrew-hybrid=peer:17491:" + std::string(64, 'A')},
+      {"--dartbrew-hybrid=peer:17491:" + std::string(63, 'a')},
+      {"--dartbrew-hybrid=peer:17491:" + tok + ":" + std::string(64, 'B')},
+      {"--dartbrew-hybrid=peer:17491:" + tok + ":" + pin + ":extra"},
+  };
+  for (const auto& items : untouched) {
+    const std::string arg = "--ctr-args=" + b64_args(items);
+    assert(Args({"--ctr-run=schema=2", id.c_str(), sha.c_str(),
+                 "--ctr-run=environment=hardware", arg.c_str()},
+                none, &run) == ctr::ArgIdentity::ok);
+    assert(run.args == items);
+  }
+  const std::string nul_arg = "--ctr-args=" + b64_args({nul_port_json});
+  assert(Args({"--ctr-run=schema=2", id.c_str(), sha.c_str(),
+               "--ctr-run=environment=hardware", nul_arg.c_str()},
+              none, &run) == ctr::ArgIdentity::ok);
+  assert(run.args.size() == 1 && run.args[0] == nul_port);
+  assert(Read(Identity("2") + "host=10.0.0.2:17491\nargs=" +
+                  b64_args({nul_port_json}) + "\n",
+              &run));
+  assert(run.args.size() == 1 && run.args[0] == nul_port);
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1014,4 +1405,7 @@ int main(int argc, char** argv) {
   ApplicationArgs();
   LinkHostAndReturnPlan();
   ExternalKernelBeginPolicy();
+  VmServiceArgsAndSinkOnlyEvents();
+  HostTlsPinAndVmServiceTls();
+  HybridPeerResolution();
 }

@@ -38,7 +38,15 @@ final class PackageConfig {
   /// configs, and [FileSystemException] when [configFile] is missing or not a
   /// regular file. When [allowEmptyObject] is true, an empty `{}` map without
   /// a `"packages"` key is treated as having no packages.
-  static PackageConfig read(File configFile, {bool allowEmptyObject = false}) {
+  static PackageConfig read(File configFile, {bool allowEmptyObject = false}) =>
+      readWithSource(configFile, allowEmptyObject: allowEmptyObject).config;
+
+  /// Reads, validates, and returns both the parsed [PackageConfig] and the
+  /// exact UTF-8 source read from [configFile] in a single read.
+  static ({PackageConfig config, String source}) readWithSource(
+    File configFile, {
+    bool allowEmptyObject = false,
+  }) {
     final type = FileSystemEntity.typeSync(configFile.path, followLinks: false);
     if (type == FileSystemEntityType.notFound) {
       throw FileSystemException(
@@ -58,9 +66,28 @@ final class PackageConfig {
         '${configFile.path}',
       );
     }
+    final source = configFile.readAsStringSync();
+    return (
+      config: parse(
+        source,
+        file: configFile,
+        allowEmptyObject: allowEmptyObject,
+      ),
+      source: source,
+    );
+  }
+
+  /// Parses and validates [source] as a `package_config.json` document from
+  /// [file].
+  static PackageConfig parse(
+    String source, {
+    required File file,
+    bool allowEmptyObject = false,
+  }) {
+    final configFile = file;
     final Object? parsed;
     try {
-      parsed = jsonDecode(configFile.readAsStringSync());
+      parsed = jsonDecode(source);
     } on FormatException catch (error) {
       throw FormatException(
         'Invalid package config ${configFile.path}: ${error.message}',
@@ -143,11 +170,17 @@ final class PackageConfig {
         );
       }
       final packageUri = rawEntry['packageUri'];
+      if (packageUri != null && packageUri is! String) {
+        throw FormatException(
+          'Invalid packageUri for package "$name" in ${configFile.path}: '
+          'expected a string.',
+        );
+      }
       entries.add(
         PackageConfigEntry(
           name: name,
           rootPath: p.normalize(rawPath),
-          packageUri: packageUri is String ? packageUri : null,
+          packageUri: packageUri as String?,
         ),
       );
     }

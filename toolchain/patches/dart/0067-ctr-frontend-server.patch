@@ -1,0 +1,11 @@
+diff --git a/pkg/frontend_server/lib/frontend_server.dart b/pkg/frontend_server/lib/frontend_server.dart
+--- a/pkg/frontend_server/lib/frontend_server.dart
++++ b/pkg/frontend_server/lib/frontend_server.dart
+@@ -180,6 +180,7 @@
+     help: 'Target model that determines what core libraries are available',
+     allowed: <String>[
+       'vm',
++      'ctr',
+       'flutter',
+       'flutter_runner',
+       'dart_runner',

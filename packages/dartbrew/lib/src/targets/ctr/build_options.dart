@@ -156,6 +156,11 @@ final class BuildOptions {
   /// Compiler diagnostic verbosity (`--verbosity`), or null when unset.
   final String? verbosity;
 
+  /// Whether to rewrite and bundle a project-local `package_config.json` into
+  /// RomFS (`--[no-]bundle-package-config`), or null to defer to `pubspec.yaml`
+  /// (`dartbrew.bundle_package_config`, defaulting to `false`).
+  final bool? bundlePackageConfig;
+
   const BuildOptions({
     this.defines = const {},
     this.enableAsserts = false,
@@ -163,5 +168,6 @@ final class BuildOptions {
     this.vmOptions = const [],
     this.packagesPath,
     this.verbosity,
+    this.bundlePackageConfig,
   });
 }

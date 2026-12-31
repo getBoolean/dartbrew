@@ -84,7 +84,7 @@ void main() {
       );
     });
 
-    test('the launcher argv of a console run', () {
+    test('the launcher argv of a console run omits linked fields', () {
       expect(
         RunIdentity.ofBuild(
           _build,
@@ -97,9 +97,26 @@ void main() {
           '--ctr-run=run_id=$_runId',
           '--ctr-run=artifact_sha256=$_a',
           '--ctr-run=environment=hardware',
+          '--ctr-host-port=17491',
+        ],
+      );
+    });
+
+    test('the launcher argv of a split-JIT run keeps fixture and build_id '
+        'while omitting compatibility and mode', () {
+      expect(
+        RunIdentity.ofBuild(
+          _build,
+          schema: 2,
+          environment: RunEnvironment.hardware,
+          runId: _runId,
+        ).launcherArguments(17491, isSplitJit: true),
+        [
+          '--ctr-run=schema=2',
+          '--ctr-run=run_id=$_runId',
+          '--ctr-run=artifact_sha256=$_a',
+          '--ctr-run=environment=hardware',
           '--ctr-run=fixture=hello',
-          '--ctr-run=mode=jit',
-          '--ctr-run=compatibility=ctr-jit-1',
           '--ctr-run=build_id=$_b',
           '--ctr-host-port=17491',
         ],

@@ -1,5 +1,6 @@
 #include "loader.h"
 
+#include <atomic>
 #include <cassert>
 #include <cerrno>
 #include <cstdio>
@@ -7,15 +8,19 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
+#include <mutex>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
 namespace {
 
 struct MockMemoryState {
+  std::mutex mu;
   bool exec_supported = true;
   bool fail_protect = false;
   bool fail_restore_rw = false;
@@ -29,11 +34,15 @@ struct MockMemoryState {
   std::map<void*, Allocation> allocations;
   std::vector<uint32_t> inits;
   std::vector<uint32_t> finis;
+  std::function<void(uint32_t)> on_init;
+  std::function<void(uint32_t)> on_fini;
   int freed_count = 0;
 };
 
 bool MockHasExec(void* ctx) {
-  return static_cast<MockMemoryState*>(ctx)->exec_supported;
+  auto* st = static_cast<MockMemoryState*>(ctx);
+  std::lock_guard<std::mutex> lock(st->mu);
+  return st->exec_supported;
 }
 
 void* MockAlloc(void* ctx, size_t alignment, size_t size) {
@@ -44,24 +53,28 @@ void* MockAlloc(void* ctx, size_t alignment, size_t size) {
   assert(ptr != nullptr);
   MockMemoryState::Allocation alloc;
   alloc.size = size;
+  alloc.pages.assign(size / alignment, {true, false});
+  std::lock_guard<std::mutex> lock(st->mu);
   alloc.base = st->next_base;
   st->next_base += static_cast<uint32_t>(size + 0x10000u);
-  alloc.pages.assign(size / alignment, {true, false});
   st->allocations[ptr] = std::move(alloc);
   return ptr;
 }
 
 void MockFree(void* ctx, void* ptr, size_t size) {
   auto* st = static_cast<MockMemoryState*>(ctx);
-  auto it = st->allocations.find(ptr);
-  assert(it != st->allocations.end());
-  assert(it->second.size == size);
-  // Every page MUST be restored to writable/non-executable before free().
-  for (const auto& [w, x] : it->second.pages) {
-    assert(w && !x);
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    auto it = st->allocations.find(ptr);
+    assert(it != st->allocations.end());
+    assert(it->second.size == size);
+    // Every page MUST be restored to writable/non-executable before free().
+    for (const auto& [w, x] : it->second.pages) {
+      assert(w && !x);
+    }
+    st->allocations.erase(it);
+    st->freed_count++;
   }
-  st->allocations.erase(it);
-  st->freed_count++;
   std::free(ptr);
 }
 
@@ -72,6 +85,7 @@ bool MockProtect(void* ctx,
                  bool executable,
                  char** error) {
   auto* st = static_cast<MockMemoryState*>(ctx);
+  std::lock_guard<std::mutex> lock(st->mu);
   if (st->fail_protect && !(writable && !executable)) {
     if (error != nullptr) *error = strdup("MockProtect: injected failure");
     return false;
@@ -101,15 +115,30 @@ bool MockProtect(void* ctx,
 }
 
 void MockRunInit(void* ctx, uint32_t addr) {
-  static_cast<MockMemoryState*>(ctx)->inits.push_back(addr);
+  auto* st = static_cast<MockMemoryState*>(ctx);
+  std::function<void(uint32_t)> cb;
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    st->inits.push_back(addr);
+    cb = st->on_init;
+  }
+  if (cb) cb(addr);
 }
 
 void MockRunFini(void* ctx, uint32_t addr) {
-  static_cast<MockMemoryState*>(ctx)->finis.push_back(addr);
+  auto* st = static_cast<MockMemoryState*>(ctx);
+  std::function<void(uint32_t)> cb;
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    st->finis.push_back(addr);
+    cb = st->on_fini;
+  }
+  if (cb) cb(addr);
 }
 
 uint32_t MockVirtualBase(void* ctx, void* ptr) {
   auto* st = static_cast<MockMemoryState*>(ctx);
+  std::lock_guard<std::mutex> lock(st->mu);
   return st->allocations.at(ptr).base;
 }
 
@@ -286,9 +315,12 @@ struct SynthElfOptions {
   std::vector<uint32_t> fini_array;
   std::vector<std::pair<uint32_t, uint32_t>> rw_initial_words;  // (rw_off, val)
   std::vector<std::pair<uint32_t, uint32_t>> extra_dyn;
+  std::vector<std::string> needed;
+  bool needed_before_strtab = false;
   uint32_t rx_flags = 5u;  // PF_R | PF_X
   uint32_t rw_flags = 6u;  // PF_R | PF_W
   uint32_t rw_vaddr = 0x1000u;
+  uint32_t rw_memsz = 0x1000u;
 };
 
 // Layout:
@@ -308,6 +340,12 @@ std::vector<uint8_t> BuildSynthElf(const SynthElfOptions& opts) {
   for (const auto& s : opts.syms) {
     sym_name_offs.push_back(static_cast<uint32_t>(strtab.size()));
     strtab += s.name;
+    strtab.push_back('\0');
+  }
+  std::vector<uint32_t> needed_name_offs;
+  for (const auto& n : opts.needed) {
+    needed_name_offs.push_back(static_cast<uint32_t>(strtab.size()));
+    strtab += n;
     strtab.push_back('\0');
   }
   const uint32_t nsyms = static_cast<uint32_t>(opts.syms.size()) + 1u;
@@ -406,13 +444,22 @@ std::vector<uint8_t> BuildSynthElf(const SynthElfOptions& opts) {
 
   // PT_DYNAMIC inside RX segment.
   const uint32_t dyn_vaddr = static_cast<uint32_t>(cursor);
-  std::vector<std::pair<uint32_t, uint32_t>> dyn = {
-      {hash_tag, hash_vaddr},
-      {5u, strtab_vaddr},   // DT_STRTAB
-      {10u, static_cast<uint32_t>(strtab.size())},  // DT_STRSZ
-      {6u, symtab_vaddr},   // DT_SYMTAB
-      {11u, 16u},           // DT_SYMENT
-  };
+  std::vector<std::pair<uint32_t, uint32_t>> dyn;
+  if (opts.needed_before_strtab) {
+    for (uint32_t off : needed_name_offs) {
+      dyn.push_back({1u, off});  // DT_NEEDED before DT_STRTAB
+    }
+  }
+  dyn.push_back({hash_tag, hash_vaddr});
+  dyn.push_back({5u, strtab_vaddr});  // DT_STRTAB
+  dyn.push_back({10u, static_cast<uint32_t>(strtab.size())});  // DT_STRSZ
+  dyn.push_back({6u, symtab_vaddr});  // DT_SYMTAB
+  dyn.push_back({11u, 16u});          // DT_SYMENT
+  if (!opts.needed_before_strtab) {
+    for (uint32_t off : needed_name_offs) {
+      dyn.push_back({1u, off});  // DT_NEEDED
+    }
+  }
   if (relsz > 0u) {
     dyn.push_back({17u, rel_vaddr});  // DT_REL
     dyn.push_back({18u, relsz});      // DT_RELSZ
@@ -471,7 +518,7 @@ std::vector<uint8_t> BuildSynthElf(const SynthElfOptions& opts) {
     PutU32(&buf, p + 28u, align);
   };
   write_ph(0, 1u, rx_file, 0x0000u, 0x1000u, 0x1000u, opts.rx_flags, 0x1000u);
-  write_ph(1, 1u, rw_file, opts.rw_vaddr, 0x1000u, 0x1000u, opts.rw_flags,
+  write_ph(1, 1u, rw_file, opts.rw_vaddr, 0x1000u, opts.rw_memsz, opts.rw_flags,
            0x1000u);
   write_ph(2, 2u, rx_file + dyn_vaddr, dyn_vaddr, dyn_sz, dyn_sz, 4u, 4u);
   return buf;
@@ -1088,6 +1135,743 @@ void TestRealArmSharedObject(const char* good_so_path,
   }
 }
 
+void WriteBytesFile(const std::filesystem::path& path,
+                    const std::vector<uint8_t>& bytes) {
+  std::ofstream out(path, std::ios::binary);
+  assert(out.good());
+  out.write(reinterpret_cast<const char*>(bytes.data()),
+            static_cast<std::streamsize>(bytes.size()));
+  assert(out.good());
+}
+
+struct ScopedTempDir {
+  std::filesystem::path path;
+  explicit ScopedTempDir(const char* prefix) {
+    std::string tmpl =
+        (std::filesystem::temp_directory_path() / prefix).string();
+    char* created = ::mkdtemp(tmpl.data());
+    assert(created != nullptr);
+    path = created;
+  }
+  ~ScopedTempDir() {
+    std::error_code rm_ec;
+    std::filesystem::remove_all(path, rm_ec);
+  }
+};
+
+void TestNeededDiamondAndTierPrecedence() {
+  ScopedTempDir tmp("ctr_loader_diamond_XXXXXX");
+  // Allocation order is top-down (A -> B -> D, then C); init order is D, B, C, A.
+  const uint32_t kBaseA = 0x08000000u;
+  const uint32_t kBaseB = 0x08012000u;
+  const uint32_t kBaseD = 0x08024000u;
+  const uint32_t kBaseC = 0x08036000u;
+
+  SynthElfOptions d_opts;
+  d_opts.syms = {
+      {"sym_d", 0x0040u, 1, 2, 0, 1u},
+      {"tier_bw_dg", 0x0050u, 1, 2, 0, 1u},
+  };
+  d_opts.init_array = {kBaseD + 0x100u};
+  d_opts.fini_array = {kBaseD + 0x200u};
+
+  SynthElfOptions b_opts;
+  b_opts.needed = {"libd.so"};
+  b_opts.syms = {
+      {"sym_b", 0x0040u, 1, 2, 0, 1u},
+      {"tier_bw_cg", 0x0060u, 2, 2, 0, 1u},  // weak in tier 1
+      {"tier_bw_dg", 0x0070u, 2, 2, 0, 1u},  // weak in tier 1 (beats D global)
+  };
+  b_opts.init_array = {kBaseB + 0x100u};
+  b_opts.fini_array = {kBaseB + 0x200u};
+
+  SynthElfOptions c_opts;
+  c_opts.needed = {"libd.so"};
+  c_opts.syms = {
+      {"sym_c", 0x0040u, 1, 2, 0, 1u},
+      {"tier_bw_cg", 0x0080u, 1, 2, 0, 1u},  // global in tier 1 (beats B weak)
+  };
+  c_opts.init_array = {kBaseC + 0x100u};
+  c_opts.fini_array = {kBaseC + 0x200u};
+
+  SynthElfOptions a_opts;
+  a_opts.needed = {"libb.so", "libc_dep.so"};
+  a_opts.needed_before_strtab = true;  // Exercises arbitrary PT_DYNAMIC order.
+  a_opts.syms = {
+      {"sym_a", 0x0040u, 1, 2, 0, 1u},
+      {"sym_b", 0u, 1, 2, 0, 0u},       // 2
+      {"sym_c", 0u, 1, 2, 0, 0u},       // 3
+      {"sym_d", 0u, 1, 2, 0, 0u},       // 4
+      {"tier_bw_cg", 0u, 1, 2, 0, 0u},  // 5
+      {"tier_bw_dg", 0u, 1, 2, 0, 0u},  // 6
+  };
+  a_opts.rels = {
+      {0x1000u, 2u, 21u},  // sym_b
+      {0x1004u, 3u, 21u},  // sym_c
+      {0x1008u, 4u, 21u},  // sym_d
+      {0x100cu, 5u, 21u},  // tier_bw_cg -> C global
+      {0x1010u, 6u, 21u},  // tier_bw_dg -> B weak
+  };
+  a_opts.init_array = {kBaseA + 0x100u};
+  a_opts.fini_array = {kBaseA + 0x200u};
+
+  WriteBytesFile(tmp.path / "libd.so", BuildSynthElf(d_opts));
+  WriteBytesFile(tmp.path / "libb.so", BuildSynthElf(b_opts));
+  WriteBytesFile(tmp.path / "libc_dep.so", BuildSynthElf(c_opts));
+  WriteBytesFile(tmp.path / "liba.so", BuildSynthElf(a_opts));
+
+  // Unload(A) tears down A, C, B, D.
+  {
+    MockMemoryState mem;
+    ctr::DynamicLibraryLoader::Config cfg;
+    cfg.memory_ops = MakeMockOps(&mem);
+    ctr::DynamicLibraryLoader loader(cfg);
+    char* error = nullptr;
+    const std::string a_path = (tmp.path / "liba.so").string();
+    void* h = loader.Open(a_path.c_str(), &error);
+    assert(h != nullptr && error == nullptr);
+    assert(mem.allocations.size() == 4);
+    assert((mem.inits == std::vector<uint32_t>{
+                             kBaseD + 0x100u, kBaseB + 0x100u,
+                             kBaseC + 0x100u, kBaseA + 0x100u}));
+
+    // Verify A's relocated RW slots resolved from B, C, D with tier precedence.
+    const void* a_img = nullptr;
+    for (const auto& [ptr, alloc] : mem.allocations) {
+      if (alloc.base == kBaseA) a_img = ptr;
+    }
+    assert(a_img != nullptr);
+    assert(GetU32(a_img, 0x1000u) == kBaseB + 0x0040u);
+    assert(GetU32(a_img, 0x1004u) == kBaseC + 0x0040u);
+    assert(GetU32(a_img, 0x1008u) == kBaseD + 0x0040u);
+    assert(GetU32(a_img, 0x100cu) == kBaseC + 0x0080u);
+    assert(GetU32(a_img, 0x1010u) == kBaseB + 0x0070u);
+
+    // Verify transitive Resolve(A, ...).
+    assert(reinterpret_cast<uintptr_t>(loader.Resolve(h, "sym_a", &error)) ==
+           kBaseA + 0x0040u);
+    assert(reinterpret_cast<uintptr_t>(loader.Resolve(h, "sym_b", &error)) ==
+           kBaseB + 0x0040u);
+    assert(reinterpret_cast<uintptr_t>(loader.Resolve(h, "sym_c", &error)) ==
+           kBaseC + 0x0040u);
+    assert(reinterpret_cast<uintptr_t>(loader.Resolve(h, "sym_d", &error)) ==
+           kBaseD + 0x0040u);
+    assert(reinterpret_cast<uintptr_t>(
+               loader.Resolve(h, "tier_bw_cg", &error)) == kBaseC + 0x0080u);
+    assert(reinterpret_cast<uintptr_t>(
+               loader.Resolve(h, "tier_bw_dg", &error)) == kBaseB + 0x0070u);
+    assert(error == nullptr);
+
+    loader.Unload(h, &error);
+    assert(error == nullptr);
+    assert((mem.finis == std::vector<uint32_t>{
+                             kBaseA + 0x200u, kBaseC + 0x200u,
+                             kBaseB + 0x200u, kBaseD + 0x200u}));
+    assert(mem.allocations.empty());
+    assert(mem.freed_count == 4);
+  }
+
+  // UnloadAll() on the same diamond tears down LIFO (A, C, B, D) cleanly.
+  {
+    MockMemoryState mem;
+    ctr::DynamicLibraryLoader::Config cfg;
+    cfg.memory_ops = MakeMockOps(&mem);
+    ctr::DynamicLibraryLoader loader(cfg);
+    char* error = nullptr;
+    const std::string a_path = (tmp.path / "liba.so").string();
+    assert(loader.Open(a_path.c_str(), &error) != nullptr);
+    assert(error == nullptr);
+    loader.UnloadAll();
+    assert((mem.finis == std::vector<uint32_t>{
+                             kBaseA + 0x200u, kBaseC + 0x200u,
+                             kBaseB + 0x200u, kBaseD + 0x200u}));
+    assert(mem.allocations.empty());
+    assert(mem.freed_count == 4);
+  }
+}
+
+void TestNeededCyclesAndRollback() {
+  ScopedTempDir tmp("ctr_loader_cycle_XXXXXX");
+
+  // 2-node cycle A -> B -> A.
+  {
+    SynthElfOptions a_opts;
+    a_opts.needed = {"libb.so"};
+    SynthElfOptions b_opts;
+    b_opts.needed = {"liba.so"};
+    WriteBytesFile(tmp.path / "liba.so", BuildSynthElf(a_opts));
+    WriteBytesFile(tmp.path / "libb.so", BuildSynthElf(b_opts));
+
+    MockMemoryState mem;
+    ctr::DynamicLibraryLoader::Config cfg;
+    cfg.memory_ops = MakeMockOps(&mem);
+    ctr::DynamicLibraryLoader loader(cfg);
+    char* error = nullptr;
+    const std::string a_path = (tmp.path / "liba.so").string();
+    assert(loader.Open(a_path.c_str(), &error) == nullptr);
+    assert(error != nullptr && std::strstr(error, "cyclic") != nullptr);
+    std::free(error);
+    assert(mem.allocations.empty());
+  }
+
+  // Self-cycle self.so -> self.so.
+  {
+    SynthElfOptions self_opts;
+    self_opts.needed = {"self.so"};
+    WriteBytesFile(tmp.path / "self.so", BuildSynthElf(self_opts));
+
+    MockMemoryState mem;
+    ctr::DynamicLibraryLoader::Config cfg;
+    cfg.memory_ops = MakeMockOps(&mem);
+    ctr::DynamicLibraryLoader loader(cfg);
+    char* error = nullptr;
+    const std::string self_path = (tmp.path / "self.so").string();
+    assert(loader.Open(self_path.c_str(), &error) == nullptr);
+    assert(error != nullptr && std::strstr(error, "cyclic") != nullptr);
+    std::free(error);
+    assert(mem.allocations.empty());
+  }
+
+  // Missing-dep rollback: A -> B, missing.so where B -> D.
+  {
+    SynthElfOptions d_opts;
+    d_opts.syms = {{"d_sym", 0x0040u, 1, 2, 0, 1u}};
+    SynthElfOptions b_opts;
+    b_opts.needed = {"libd.so"};
+    SynthElfOptions a_opts;
+    a_opts.needed = {"libb.so", "missing.so"};
+    WriteBytesFile(tmp.path / "libd.so", BuildSynthElf(d_opts));
+    WriteBytesFile(tmp.path / "libb.so", BuildSynthElf(b_opts));
+    WriteBytesFile(tmp.path / "liba.so", BuildSynthElf(a_opts));
+
+    // When D is not pre-opened, B and D are both rolled back and freed.
+    {
+      MockMemoryState mem;
+      ctr::DynamicLibraryLoader::Config cfg;
+      cfg.memory_ops = MakeMockOps(&mem);
+      ctr::DynamicLibraryLoader loader(cfg);
+      char* error = nullptr;
+      const std::string a_path = (tmp.path / "liba.so").string();
+      assert(loader.Open(a_path.c_str(), &error) == nullptr);
+      assert(error != nullptr && std::strstr(error, "missing.so") != nullptr);
+      std::free(error);
+      assert(mem.allocations.empty());
+    }
+
+    // When caller holds D open, B is rolled back while D stays alive.
+    {
+      MockMemoryState mem;
+      ctr::DynamicLibraryLoader::Config cfg;
+      cfg.memory_ops = MakeMockOps(&mem);
+      ctr::DynamicLibraryLoader loader(cfg);
+      char* error = nullptr;
+      const std::string d_path = (tmp.path / "libd.so").string();
+      const std::string a_path = (tmp.path / "liba.so").string();
+      void* hd = loader.Open(d_path.c_str(), &error);
+      assert(hd != nullptr && error == nullptr);
+      assert(mem.allocations.size() == 1);
+
+      assert(loader.Open(a_path.c_str(), &error) == nullptr);
+      assert(error != nullptr && std::strstr(error, "missing.so") != nullptr);
+      std::free(error);
+      error = nullptr;
+
+      assert(mem.allocations.size() == 1);
+      assert(loader.Resolve(hd, "d_sym", &error) != nullptr);
+      assert(error == nullptr);
+
+      loader.Unload(hd, &error);
+      assert(error == nullptr);
+      assert(mem.allocations.empty());
+    }
+  }
+}
+
+void TestNeededValidationDepthAndMemoryCap() {
+  // Parent-dir-first search order, including scheme roots and "/".
+  {
+    MockMemoryState mem;
+    ctr::DynamicLibraryLoader::Config cfg;
+    cfg.app_dir = "sdmc:/3ds";
+    cfg.fixture = "my_app";
+    cfg.has_romfs = true;
+    cfg.memory_ops = MakeMockOps(&mem);
+    ctr::DynamicLibraryLoader loader(cfg);
+
+    std::vector<std::string> paths;
+    char* error = nullptr;
+    assert(loader.BuildSearchPaths("libbase.so", &paths, &error, "/custom/dir"));
+    assert(error == nullptr);
+    assert(!paths.empty() && paths[0] == "/custom/dir/libbase.so");
+    assert(paths[1] == "libbase.so");
+
+    assert(loader.BuildSearchPaths("libbase.so", &paths, &error, "romfs:/"));
+    assert(error == nullptr);
+    assert(!paths.empty() && paths[0] == "romfs:/libbase.so");
+
+    assert(loader.BuildSearchPaths("libbase.so", &paths, &error, "sdmc:/"));
+    assert(error == nullptr);
+    assert(!paths.empty() && paths[0] == "sdmc:/libbase.so");
+
+    assert(loader.BuildSearchPaths("libbase.so", &paths, &error, "/"));
+    assert(error == nullptr);
+    assert(!paths.empty() && paths[0] == "/libbase.so");
+  }
+
+  // Versioned soname loaded via DT_NEEDED.
+  {
+    ScopedTempDir tmp("ctr_loader_versioned_XXXXXX");
+    SynthElfOptions base_opts;
+    base_opts.syms = {{"ver_sym", 0x0040u, 1, 2, 0, 1u}};
+    SynthElfOptions app_opts;
+    app_opts.needed = {"libbase.so.1"};
+    WriteBytesFile(tmp.path / "libbase.so.1", BuildSynthElf(base_opts));
+    WriteBytesFile(tmp.path / "libapp.so", BuildSynthElf(app_opts));
+
+    MockMemoryState mem;
+    ctr::DynamicLibraryLoader::Config cfg;
+    cfg.memory_ops = MakeMockOps(&mem);
+    ctr::DynamicLibraryLoader loader(cfg);
+    char* error = nullptr;
+    const std::string app_path = (tmp.path / "libapp.so").string();
+    void* h = loader.Open(app_path.c_str(), &error);
+    assert(h != nullptr && error == nullptr);
+    assert(mem.allocations.size() == 2);
+    assert(loader.Resolve(h, "ver_sym", &error) != nullptr);
+    assert(error == nullptr);
+    loader.Unload(h, &error);
+    assert(error == nullptr);
+    assert(mem.allocations.empty());
+  }
+
+  // Malicious/malformed DT_NEEDED sonames rejected (including control chars and >255 bytes).
+  for (const std::string& bad_name : std::vector<std::string>{
+           "../evil.so",
+           "sub/lib.so",
+           "sdmc:/evil.so",
+           "back\\lib.so",
+           "",
+           ".",
+           "..",
+           std::string("bad\x01.so", 7),
+           "bad\n.so",
+           std::string("bad\x7f.so", 7),
+           std::string(256, 'a'),
+       }) {
+    SynthElfOptions opts;
+    opts.needed = {bad_name};
+    ExpectLoadRejected("bad_needed.so", BuildSynthElf(opts), "DT_NEEDED");
+  }
+
+  // Out-of-bounds DT_NEEDED string offset rejected.
+  {
+    SynthElfOptions opts;
+    opts.extra_dyn = {{1u, 0x0010u}};  // strtab only has "\0" (strsz == 1)
+    ExpectLoadRejected("oob_needed.so", BuildSynthElf(opts),
+                       "out of bounds");
+  }
+
+  // > 64 DT_NEEDED entries rejected.
+  {
+    SynthElfOptions opts;
+    for (size_t i = 0; i <= ctr::DynamicLibraryLoader::kMaxNeededCount; ++i) {
+      opts.extra_dyn.push_back({1u, 0u});
+    }
+    ExpectLoadRejected("too_many_needed.so", BuildSynthElf(opts),
+                       "exceeds limit");
+  }
+
+  // Depth limit: chain of 16 succeeds, chain of 17 fails.
+  {
+    ScopedTempDir tmp("ctr_loader_depth_XXXXXX");
+    for (size_t i = 0; i < ctr::DynamicLibraryLoader::kMaxLoadDepth; ++i) {
+      SynthElfOptions opts;
+      if (i + 1 < ctr::DynamicLibraryLoader::kMaxLoadDepth) {
+        opts.needed = {"lib" + std::to_string(i + 1) + ".so"};
+      }
+      WriteBytesFile(tmp.path / ("lib" + std::to_string(i) + ".so"),
+                     BuildSynthElf(opts));
+    }
+    {
+      MockMemoryState mem;
+      ctr::DynamicLibraryLoader::Config cfg;
+      cfg.memory_ops = MakeMockOps(&mem);
+      ctr::DynamicLibraryLoader loader(cfg);
+      char* error = nullptr;
+      const std::string root = (tmp.path / "lib0.so").string();
+      void* h = loader.Open(root.c_str(), &error);
+      assert(h != nullptr && error == nullptr);
+      assert(mem.allocations.size() ==
+             ctr::DynamicLibraryLoader::kMaxLoadDepth);
+      loader.Unload(h, &error);
+      assert(error == nullptr);
+      assert(mem.allocations.empty());
+    }
+
+    // Extend to 17 modules.
+    {
+      SynthElfOptions opts15;
+      opts15.needed = {"lib16.so"};
+      WriteBytesFile(tmp.path / "lib15.so", BuildSynthElf(opts15));
+      WriteBytesFile(tmp.path / "lib16.so", BuildSynthElf(SynthElfOptions{}));
+
+      MockMemoryState mem;
+      ctr::DynamicLibraryLoader::Config cfg;
+      cfg.memory_ops = MakeMockOps(&mem);
+      ctr::DynamicLibraryLoader loader(cfg);
+      char* error = nullptr;
+      const std::string root = (tmp.path / "lib0.so").string();
+      assert(loader.Open(root.c_str(), &error) == nullptr);
+      assert(error != nullptr && std::strstr(error, "depth") != nullptr);
+      std::free(error);
+      assert(mem.allocations.empty());
+    }
+  }
+
+  // Cumulative mapped span cap (> 24 MiB).
+  {
+    SynthElfOptions big_opts;
+    big_opts.rw_memsz = 13u * 1024u * 1024u;
+    const auto big_elf = BuildSynthElf(big_opts);
+
+    MockMemoryState mem;
+    ctr::DynamicLibraryLoader::Config cfg;
+    cfg.memory_ops = MakeMockOps(&mem);
+    ctr::DynamicLibraryLoader loader(cfg);
+    char* error = nullptr;
+    void* h1 = loader.LoadFromBytes("big1.so", big_elf.data(), big_elf.size(),
+                                    &error);
+    assert(h1 != nullptr && error == nullptr);
+    assert(mem.allocations.size() == 1);
+
+    assert(loader.LoadFromBytes("big2.so", big_elf.data(), big_elf.size(),
+                                &error) == nullptr);
+    assert(error != nullptr && std::strstr(error, "exceed limit") != nullptr);
+    std::free(error);
+    error = nullptr;
+    assert(mem.allocations.size() == 1);
+
+    loader.Unload(h1, &error);
+    assert(error == nullptr);
+    assert(mem.allocations.empty());
+
+    // After freeing big1.so, total_mapped_bytes_ is back to 0 so big2.so fits.
+    void* h2 = loader.LoadFromBytes("big2.so", big_elf.data(), big_elf.size(),
+                                    &error);
+    assert(h2 != nullptr && error == nullptr);
+    loader.Unload(h2, &error);
+    assert(error == nullptr);
+    assert(mem.allocations.empty());
+  }
+}
+
+void TestCacheHitSkipsReadAndPaddedChainReleasesRawBuffers() {
+  // 1. Cache hit skips re-reading file on disk: overwrite D during B's init
+  // and also open D directly after it is overwritten with "CORRUPT".
+  {
+    ScopedTempDir tmp("ctr_loader_cache_hit_XXXXXX");
+    const uint32_t kBaseB = 0x08012000u;
+    const uint32_t kBaseD = 0x08024000u;
+
+    SynthElfOptions d_opts;
+    d_opts.syms = {{"sym_d", 0x0040u, 1, 2, 0, 1u}};
+    d_opts.init_array = {kBaseD + 0x100u};
+
+    SynthElfOptions b_opts;
+    b_opts.needed = {"libd.so"};
+    b_opts.init_array = {kBaseB + 0x100u};
+
+    SynthElfOptions c_opts;
+    c_opts.needed = {"libd.so"};
+
+    SynthElfOptions a_opts;
+    a_opts.needed = {"libb.so", "libc_dep.so"};
+
+    const auto d_path = tmp.path / "libd.so";
+    WriteBytesFile(d_path, BuildSynthElf(d_opts));
+    WriteBytesFile(tmp.path / "libb.so", BuildSynthElf(b_opts));
+    WriteBytesFile(tmp.path / "libc_dep.so", BuildSynthElf(c_opts));
+    WriteBytesFile(tmp.path / "liba.so", BuildSynthElf(a_opts));
+
+    MockMemoryState mem;
+    bool overwrote_d = false;
+    mem.on_init = [&](uint32_t addr) {
+      if (addr == kBaseB + 0x100u) {
+        const std::string corrupt = "CORRUPT";
+        std::ofstream out(d_path, std::ios::binary | std::ios::trunc);
+        assert(out.good());
+        out.write(corrupt.data(), static_cast<std::streamsize>(corrupt.size()));
+        assert(out.good());
+        overwrote_d = true;
+      }
+    };
+
+    ctr::DynamicLibraryLoader::Config cfg;
+    cfg.memory_ops = MakeMockOps(&mem);
+    ctr::DynamicLibraryLoader loader(cfg);
+    char* error = nullptr;
+    const std::string a_path_str = (tmp.path / "liba.so").string();
+    void* ha = loader.Open(a_path_str.c_str(), &error);
+    assert(ha != nullptr && error == nullptr);
+    assert(overwrote_d);
+    assert(mem.allocations.size() == 4);
+    assert((mem.inits == std::vector<uint32_t>{kBaseD + 0x100u, kBaseB + 0x100u}));
+
+    void* sym_d_via_a = loader.Resolve(ha, "sym_d", &error);
+    assert(sym_d_via_a != nullptr && error == nullptr);
+
+    // Direct second Open("libd.so") also returns cached handle without reading "CORRUPT".
+    const std::string d_path_str = d_path.string();
+    void* hd = loader.Open(d_path_str.c_str(), &error);
+    assert(hd != nullptr && error == nullptr);
+    assert(loader.Resolve(hd, "sym_d", &error) == sym_d_via_a);
+    assert(error == nullptr);
+    assert(mem.inits.size() == 2);
+    assert(mem.allocations.size() == 4);
+
+    loader.Unload(ha, &error);
+    assert(error == nullptr);
+    assert(mem.allocations.size() == 1);
+    assert(mem.freed_count == 3);
+
+    loader.Unload(hd, &error);
+    assert(error == nullptr);
+    assert(mem.allocations.empty());
+    assert(mem.freed_count == 4);
+  }
+
+  // 2. Depth-8 chain where each .so file on disk is padded with 4 MiB of
+  // trailing non-LOAD zeros (total ~32 MiB on disk, 8 x 8 KiB mapped spans).
+  {
+    ScopedTempDir tmp("ctr_loader_padded_XXXXXX");
+    constexpr size_t kChainDepth = 8u;
+    constexpr size_t kPadBytes = 4u * 1024u * 1024u;
+    for (size_t i = 0; i < kChainDepth; ++i) {
+      SynthElfOptions opts;
+      if (i + 1 < kChainDepth) {
+        opts.needed = {"lib" + std::to_string(i + 1) + ".so"};
+      }
+      opts.syms = {{"sym_" + std::to_string(i), 0x0040u, 1, 2, 0, 1u}};
+      auto elf = BuildSynthElf(opts);
+      elf.resize(elf.size() + kPadBytes, 0u);
+      WriteBytesFile(tmp.path / ("lib" + std::to_string(i) + ".so"), elf);
+    }
+
+    MockMemoryState mem;
+    ctr::DynamicLibraryLoader::Config cfg;
+    cfg.memory_ops = MakeMockOps(&mem);
+    ctr::DynamicLibraryLoader loader(cfg);
+    char* error = nullptr;
+    const std::string root = (tmp.path / "lib0.so").string();
+    void* h = loader.Open(root.c_str(), &error);
+    assert(h != nullptr && error == nullptr);
+    assert(mem.allocations.size() == kChainDepth);
+    assert(loader.Resolve(h, "sym_7", &error) != nullptr);
+    assert(error == nullptr);
+
+    loader.Unload(h, &error);
+    assert(error == nullptr);
+    assert(mem.freed_count == static_cast<int>(kChainDepth));
+    assert(mem.allocations.empty());
+  }
+}
+
+void TestConcurrentDiamondOpenAndReentrantCallbacks() {
+  // 1. Multi-threaded race: 4 threads concurrently Open/Resolve/Unload a shared diamond.
+  {
+    ScopedTempDir tmp("ctr_loader_mt_XXXXXX");
+    SynthElfOptions d_opts;
+    d_opts.syms = {{"sym_d", 0x0040u, 1, 2, 0, 1u}};
+    SynthElfOptions b_opts;
+    b_opts.needed = {"libd.so"};
+    b_opts.syms = {{"sym_b", 0x0040u, 1, 2, 0, 1u}};
+    SynthElfOptions c_opts;
+    c_opts.needed = {"libd.so"};
+    c_opts.syms = {{"sym_c", 0x0040u, 1, 2, 0, 1u}};
+    SynthElfOptions a_opts;
+    a_opts.needed = {"libb.so", "libc_dep.so"};
+    a_opts.syms = {{"sym_a", 0x0040u, 1, 2, 0, 1u}};
+
+    WriteBytesFile(tmp.path / "libd.so", BuildSynthElf(d_opts));
+    WriteBytesFile(tmp.path / "libb.so", BuildSynthElf(b_opts));
+    WriteBytesFile(tmp.path / "libc_dep.so", BuildSynthElf(c_opts));
+    WriteBytesFile(tmp.path / "liba.so", BuildSynthElf(a_opts));
+
+    MockMemoryState mem;
+    ctr::DynamicLibraryLoader::Config cfg;
+    cfg.memory_ops = MakeMockOps(&mem);
+    ctr::DynamicLibraryLoader loader(cfg);
+    const std::string a_path = (tmp.path / "liba.so").string();
+
+    constexpr int kThreads = 4;
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    void* handles[kThreads] = {};
+    void* sym_a_addrs[kThreads] = {};
+    void* sym_d_addrs[kThreads] = {};
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+      threads.emplace_back([&, t]() {
+        ready.fetch_add(1, std::memory_order_release);
+        while (!go.load(std::memory_order_acquire)) {
+          std::this_thread::yield();
+        }
+        char* error = nullptr;
+        void* h = loader.Open(a_path.c_str(), &error);
+        assert(h != nullptr && error == nullptr);
+        handles[t] = h;
+        sym_a_addrs[t] = loader.Resolve(h, "sym_a", &error);
+        assert(sym_a_addrs[t] != nullptr && error == nullptr);
+        sym_d_addrs[t] = loader.Resolve(h, "sym_d", &error);
+        assert(sym_d_addrs[t] != nullptr && error == nullptr);
+      });
+    }
+    while (ready.load(std::memory_order_acquire) < kThreads) {
+      std::this_thread::yield();
+    }
+    go.store(true, std::memory_order_release);
+    for (auto& th : threads) th.join();
+
+    for (int t = 1; t < kThreads; ++t) {
+      assert(handles[t] == handles[0]);
+      assert(sym_a_addrs[t] == sym_a_addrs[0]);
+      assert(sym_d_addrs[t] == sym_d_addrs[0]);
+    }
+    for (int t = 0; t < kThreads; ++t) {
+      char* error = nullptr;
+      loader.Unload(handles[t], &error);
+      assert(error == nullptr);
+    }
+    assert(mem.allocations.empty());
+  }
+
+  // 2. Re-entrant Open/Resolve/Unload from inside run_init and run_fini callbacks.
+  {
+    ScopedTempDir tmp("ctr_loader_reentrant_XXXXXX");
+    const uint32_t kBaseMain = 0x08000000u;
+
+    SynthElfOptions helper_opts;
+    helper_opts.syms = {{"helper_sym", 0x0040u, 1, 2, 0, 1u}};
+    SynthElfOptions main_opts;
+    main_opts.syms = {{"main_sym", 0x0040u, 1, 2, 0, 1u}};
+    main_opts.init_array = {kBaseMain + 0x100u};
+    main_opts.fini_array = {kBaseMain + 0x200u};
+
+    const std::string helper_path = (tmp.path / "libhelper.so").string();
+    const std::string main_path = (tmp.path / "libmain.so").string();
+    WriteBytesFile(helper_path, BuildSynthElf(helper_opts));
+    WriteBytesFile(main_path, BuildSynthElf(main_opts));
+
+    MockMemoryState mem;
+    ctr::DynamicLibraryLoader::Config cfg;
+    cfg.memory_ops = MakeMockOps(&mem);
+    ctr::DynamicLibraryLoader loader(cfg);
+    bool init_reentered = false;
+    bool fini_reentered = false;
+
+    auto exercise_reentry = [&]() {
+      char* err = nullptr;
+      void* hh = loader.Open(helper_path.c_str(), &err);
+      assert(hh != nullptr && err == nullptr);
+      assert(loader.Resolve(hh, "helper_sym", &err) != nullptr && err == nullptr);
+      loader.Unload(hh, &err);
+      assert(err == nullptr);
+    };
+    mem.on_init = [&](uint32_t addr) {
+      assert(addr == kBaseMain + 0x100u);
+      exercise_reentry();
+      init_reentered = true;
+    };
+    mem.on_fini = [&](uint32_t addr) {
+      assert(addr == kBaseMain + 0x200u);
+      exercise_reentry();
+      fini_reentered = true;
+    };
+
+    char* error = nullptr;
+    void* hm = loader.Open(main_path.c_str(), &error);
+    assert(hm != nullptr && error == nullptr);
+    assert(init_reentered);
+    assert(mem.allocations.size() == 1);
+
+    loader.Unload(hm, &error);
+    assert(error == nullptr);
+    assert(fini_reentered);
+    assert(mem.allocations.empty());
+  }
+}
+
+void TestRealArmDiamond(const char* liba_path) {
+  MockMemoryState mem;
+  ctr::DynamicLibraryLoader::Config cfg;
+  cfg.memory_ops = MakeMockOps(&mem);
+  ctr::DynamicLibraryLoader loader(cfg);
+  char* error = nullptr;
+  void* h = loader.Open(liba_path, &error);
+  assert(h != nullptr && error == nullptr);
+  assert(mem.allocations.size() == 4);
+
+  void* a_ptr = loader.Resolve(h, "a_val", &error);
+  void* b_ptr = loader.Resolve(h, "b_val", &error);
+  void* c_ptr = loader.Resolve(h, "c_val", &error);
+  void* d_ptr = loader.Resolve(h, "d_val", &error);
+  void* d_data_ptr = loader.Resolve(h, "d_data", &error);
+  assert(a_ptr != nullptr && b_ptr != nullptr && c_ptr != nullptr &&
+         d_ptr != nullptr && d_data_ptr != nullptr && error == nullptr);
+
+  const uint32_t a_addr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a_ptr));
+  const uint32_t b_addr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(b_ptr));
+  const uint32_t c_addr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(c_ptr));
+  const uint32_t d_addr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(d_ptr));
+  const uint32_t d_data_addr =
+      static_cast<uint32_t>(reinterpret_cast<uintptr_t>(d_data_ptr));
+
+  // Verify relocated dependency function and data addresses exist in loaded images.
+  assert(ImageContainsU32(mem, b_addr));
+  assert(ImageContainsU32(mem, c_addr));
+  assert(ImageContainsU32(mem, d_addr));
+  assert(ImageContainsU32(mem, d_data_addr));
+
+  auto range_for = [&](uint32_t sym_addr) -> std::pair<uint32_t, uint32_t> {
+    for (const auto& [ptr, alloc] : mem.allocations) {
+      if (sym_addr >= alloc.base && sym_addr < alloc.base + alloc.size) {
+        return {alloc.base, alloc.base + static_cast<uint32_t>(alloc.size)};
+      }
+    }
+    assert(false && "symbol address not found in any allocation");
+    return {0u, 0u};
+  };
+  const auto range_a = range_for(a_addr);
+  const auto range_b = range_for(b_addr);
+  const auto range_c = range_for(c_addr);
+  const auto range_d = range_for(d_addr);
+  auto owner_of = [&](uint32_t addr) -> char {
+    auto in_range = [&](std::pair<uint32_t, uint32_t> r) {
+      return addr >= r.first && addr < r.second;
+    };
+    if (in_range(range_a)) return 'A';
+    if (in_range(range_b)) return 'B';
+    if (in_range(range_c)) return 'C';
+    if (in_range(range_d)) return 'D';
+    return '?';
+  };
+
+  assert(mem.inits.size() == 4);
+  assert(owner_of(mem.inits[0]) == 'D');
+  assert(owner_of(mem.inits[3]) == 'A');
+  assert((owner_of(mem.inits[1]) == 'B' && owner_of(mem.inits[2]) == 'C'));
+
+  loader.Unload(h, &error);
+  assert(error == nullptr);
+  assert(mem.finis.size() == 4);
+  assert(owner_of(mem.finis[0]) == 'A');
+  assert((owner_of(mem.finis[1]) == 'C' && owner_of(mem.finis[2]) == 'B'));
+  assert(owner_of(mem.finis[3]) == 'D');
+  assert(mem.freed_count == 4);
+  assert(mem.allocations.empty());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1098,8 +1882,16 @@ int main(int argc, char** argv) {
   TestSyntheticGnuHashAndRejections();
   TestProtectFailuresAndLifoUnload();
   TestOpenFileTypes();
+  TestNeededDiamondAndTierPrecedence();
+  TestNeededCyclesAndRollback();
+  TestNeededValidationDepthAndMemoryCap();
+  TestCacheHitSkipsReadAndPaddedChainReleasesRawBuffers();
+  TestConcurrentDiamondOpenAndReentrantCallbacks();
   if (argc >= 3) {
     TestRealArmSharedObject(argv[1], argv[2], argc >= 4 ? argv[3] : nullptr);
+  }
+  if (argc >= 5) {
+    TestRealArmDiamond(argv[4]);
   }
   std::printf("CTR dynamic library loader host tests passed\n");
   return 0;

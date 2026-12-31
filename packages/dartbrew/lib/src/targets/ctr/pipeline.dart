@@ -13,6 +13,7 @@ import '../../sdk/devkitpro.dart';
 import '../../sdk/sdk.dart';
 import 'build_cache.dart';
 import 'build_options.dart';
+import 'elf_audit.dart' show validateSharedLibraryClosure;
 import 'hooks.dart';
 import 'jit_runner.dart';
 import 'link_template.dart';
@@ -23,6 +24,7 @@ import 'native_sources.dart';
 import 'project_assets.dart';
 import 'project_pubspec.dart';
 import 'romfs.dart';
+import 'romfs_package_config.dart';
 import 'smdh.dart';
 import 'symbol_table.dart';
 import 'toolchain_config.dart';
@@ -82,6 +84,36 @@ List<String> kernelArguments(
   entry,
 ];
 
+/// Inputs for one kernel compilation step performed by a [KernelCompiler].
+final class KernelCompileRequest {
+  final BuildMode mode;
+  final File packageConfig;
+  final String output;
+  final String entry;
+  final bool linkPlatform;
+  final BuildOptions options;
+  final String? nativeAssets;
+  final String? writeNativeSymbols;
+  final String? depfile;
+  final String stage;
+
+  const KernelCompileRequest({
+    required this.mode,
+    required this.packageConfig,
+    required this.output,
+    required this.entry,
+    this.linkPlatform = true,
+    this.options = const BuildOptions(),
+    this.nativeAssets,
+    this.writeNativeSymbols,
+    this.depfile,
+    this.stage = 'kernel',
+  });
+}
+
+/// Replaces batch `ctr-kernel` execution in [buildCtrApplication].
+typedef KernelCompiler = Future<void> Function(KernelCompileRequest request);
+
 /// The inputs for building one CTR application via [buildCtrApplication].
 final class CtrBuildRequest {
   final NativeSdk sdk;
@@ -100,6 +132,7 @@ final class CtrBuildRequest {
   final BuildProcesses? processes;
   final DevkitPro? devkitPro;
   final ValidatedCtrBuildInputs? validatedInputs;
+  final KernelCompiler? kernelCompiler;
 
   const CtrBuildRequest({
     required this.sdk,
@@ -118,6 +151,7 @@ final class CtrBuildRequest {
     this.processes,
     this.devkitPro,
     this.validatedInputs,
+    this.kernelCompiler,
   });
 }
 
@@ -343,10 +377,12 @@ typedef ValidatedCtrBuildInputs = ({
   CtrNativeConfig nativeConfig,
   File? debugInfo,
   File packageConfig,
+  bool bundlePackageConfig,
 });
 
 /// Validates SMDH metadata, `dartbrew.assets`, `dartbrew.native`, VM options,
-/// and package paths before any build stage or cache lookup runs.
+/// package config bundling, and package paths before any build stage or cache
+/// lookup runs.
 ValidatedCtrBuildInputs validateCtrBuildInputs({
   required String project,
   required String entry,
@@ -362,6 +398,8 @@ ValidatedCtrBuildInputs validateCtrBuildInputs({
   );
   final declaredAssets = resolveProjectAssets(project);
   final nativeConfig = readCtrNativeConfig(project);
+  final bundlePackageConfig =
+      buildOptions.bundlePackageConfig ?? readBundlePackageConfig(project);
   final aot = mode == BuildMode.aot;
   if (!aot &&
       buildOptions.vmOptions.any(
@@ -384,6 +422,7 @@ ValidatedCtrBuildInputs validateCtrBuildInputs({
     nativeConfig: nativeConfig,
     debugInfo: debugInfo,
     packageConfig: packageConfig,
+    bundlePackageConfig: bundlePackageConfig,
   );
 }
 
@@ -437,8 +476,14 @@ Future<CtrBuild> buildCtrApplication(
 
   final buildOptions = request.buildOptions;
   final aot = mode == BuildMode.aot;
-  final (:smdh, :declaredAssets, :nativeConfig, :debugInfo, :packageConfig) =
-      request.validatedInputs ??
+  final (
+    :smdh,
+    :declaredAssets,
+    :nativeConfig,
+    :debugInfo,
+    :packageConfig,
+    :bundlePackageConfig,
+  ) = request.validatedInputs ??
       validateCtrBuildInputs(
         project: project,
         entry: entry,
@@ -459,6 +504,12 @@ Future<CtrBuild> buildCtrApplication(
   final toolchain = CtrToolchainConfig.resolve(devkitPro: devkitPro, sdk: sdk);
 
   await _resolvePackages(run, project, buildOptions, request.offline);
+  final bundledPackageConfig = bundlePackageConfig
+      ? generateRomfsPackageConfig(
+          packageConfigFile: packageConfig,
+          projectRoot: project,
+        )
+      : null;
 
   Future<String> runToolOutput(String toolName, List<String> args) =>
       processes.run(devkitPro.tool(toolName), args);
@@ -485,12 +536,17 @@ Future<CtrBuild> buildCtrApplication(
     run: run,
     runToolOutput: runToolOutput,
     extraIncludeDirs: packageIncludeDirs,
+    extraSharedLibraries: hookResult.sharedLibraries,
     failureAdvice: advice,
   );
 
   final allSharedLibraries = _mergeSharedLibraries(
     compiledNative.sharedLibraries,
     hookResult.sharedLibraries,
+  );
+  final sharedLibraryDeps = await validateSharedLibraryClosure(
+    allSharedLibraries,
+    run: runToolOutput,
   );
 
   final hasNativeWork =
@@ -503,12 +559,15 @@ Future<CtrBuild> buildCtrApplication(
   final canTrySplitJit =
       request.allowSplitJit &&
       !aot &&
+      !bundlePackageConfig &&
       declaredAssets == null &&
       nativeConfig.isEmpty &&
       hookResult.isEmpty &&
+      !hookResult.hasHooks &&
       allSharedLibraries.isEmpty &&
       debugInfo == null;
   final kernel = p.join(work.path, 'application.dill');
+  final appKernel = aot ? kernel : p.join(work.path, 'app.dill');
   final runtime = sdk.manifest.runtime;
   final profile = switch (mode) {
     BuildMode.aot => runtime.aot,
@@ -518,8 +577,48 @@ Future<CtrBuild> buildCtrApplication(
   final sdkHash = sdk.manifestSha256;
 
   final kernelDepfile = File(p.join(work.path, 'kernel.d'));
-  final kernelLinkedDepfile = File(p.join(work.path, 'kernel-linked.d'));
   List<String>? kernelDeps;
+
+  Future<void> compileKernel({
+    required String output,
+    required bool linkPlatform,
+    String stage = 'kernel',
+    String? nativeAssets,
+    String? writeNativeSymbols,
+    String? depfile,
+  }) async {
+    final injected = request.kernelCompiler;
+    if (injected != null) {
+      await injected(
+        KernelCompileRequest(
+          mode: mode,
+          packageConfig: packageConfig,
+          output: output,
+          entry: entry,
+          linkPlatform: linkPlatform,
+          options: buildOptions,
+          nativeAssets: nativeAssets,
+          writeNativeSymbols: writeNativeSymbols,
+          depfile: depfile,
+          stage: stage,
+        ),
+      );
+      return;
+    }
+    await _compileKernel(
+      run,
+      mode: mode,
+      packageConfig: packageConfig,
+      output: output,
+      entry: entry,
+      linkPlatform: linkPlatform,
+      options: buildOptions,
+      stage: stage,
+      nativeAssets: nativeAssets,
+      writeNativeSymbols: writeNativeSymbols,
+      depfile: depfile,
+    );
+  }
 
   List<String>? collectTrackedInputs() {
     if (kernelDeps == null ||
@@ -536,20 +635,15 @@ Future<CtrBuild> buildCtrApplication(
   }
 
   if (canTrySplitJit) {
-    await _compileKernel(
-      run,
-      mode: mode,
-      packageConfig: packageConfig,
-      output: kernel,
-      entry: entry,
+    await compileKernel(
+      output: appKernel,
       linkPlatform: false,
-      options: buildOptions,
       writeNativeSymbols: nativeSymbolsFile.path,
       depfile: kernelDepfile.path,
     );
     kernelDeps = parseDepfile(kernelDepfile);
     final kernelSymbols = _readKernelNativeSymbols(nativeSymbolsFile);
-    final kernelSize = File(kernel).lengthSync();
+    final kernelSize = File(appKernel).lengthSync();
     final needsEmbedded =
         kernelSymbols.any((s) => !ctrBaselineProcessSymbols.contains(s)) ||
         kernelSize > maxSplitKernelBytes;
@@ -580,7 +674,7 @@ Future<CtrBuild> buildCtrApplication(
       final splitKernelFile = File(
         p.setExtension(request.application.path, '.dill'),
       );
-      File(kernel).copySync(splitKernelFile.path);
+      File(appKernel).copySync(splitKernelFile.path);
       final kernelBytes = splitKernelFile.readAsBytesSync();
       final kernelSha256 = sha256.convert(kernelBytes).toString();
       final buildId = sha256
@@ -618,32 +712,25 @@ Future<CtrBuild> buildCtrApplication(
         ),
       );
     }
-    if (nativeSymbolsFile.existsSync()) nativeSymbolsFile.deleteSync();
-    await _compileKernel(
-      run,
-      mode: mode,
-      packageConfig: packageConfig,
-      output: kernel,
-      entry: entry,
-      stage: 'kernel-linked',
-      options: buildOptions,
-      writeNativeSymbols: nativeSymbolsFile.path,
-      depfile: kernelLinkedDepfile.path,
-    );
-    kernelDeps = parseDepfile(kernelLinkedDepfile);
+    await _concatenateFiles([
+      File(sdk.asset(runtime.platform)),
+      File(appKernel),
+    ], File(kernel));
   } else {
-    await _compileKernel(
-      run,
-      mode: mode,
-      packageConfig: packageConfig,
-      output: kernel,
-      entry: entry,
-      options: buildOptions,
+    await compileKernel(
+      output: appKernel,
+      linkPlatform: aot,
       nativeAssets: hookResult.nativeAssetsFile?.path,
       writeNativeSymbols: nativeSymbolsFile.path,
       depfile: kernelDepfile.path,
     );
     kernelDeps = parseDepfile(kernelDepfile);
+    if (!aot) {
+      await _concatenateFiles([
+        File(sdk.asset(runtime.platform)),
+        File(appKernel),
+      ], File(kernel));
+    }
   }
   final assembly = File(p.join(work.path, 'payload.S'));
   if (aot) {
@@ -668,7 +755,12 @@ Future<CtrBuild> buildCtrApplication(
     assembly.writeAsStringSync(kernelPayloadAssembly('application.dill'));
   }
 
-  final romfsTree = _mergeRomfs(declaredAssets, allSharedLibraries, debugInfo);
+  final romfsTree = _mergeRomfs(
+    declaredAssets,
+    allSharedLibraries,
+    debugInfo,
+    bundledPackageConfig,
+  );
   final romfs = romfsTree == null ? null : encodeRomfs(romfsTree);
   final romfsHash = romfs == null ? null : sha256.convert(romfs).toString();
   final payloadHash = await fileDigest(File(aot ? assembly.path : kernel));
@@ -692,7 +784,8 @@ Future<CtrBuild> buildCtrApplication(
       projectAndHookElfs: projectAndHookElfs,
       explicitExports: nativeConfig.exports,
       kernelNativeSymbols: kernelSymbols,
-      sharedLibraryPaths: [for (final s in allSharedLibraries) s.file.path],
+      sharedLibraries: allSharedLibraries,
+      sharedLibraryDeps: sharedLibraryDeps,
       runtimeArchive: native.runtimeArchive,
       ioArchive: native.ioArchive,
       devkitPro: devkitPro,
@@ -742,6 +835,7 @@ Future<CtrBuild> buildCtrApplication(
             fixture,
             payloadHash,
             if (romfsHash != null) {'romfs': romfsHash},
+            if (bundlePackageConfig) 'bundle_package_config',
             if (nativeDigest != null) {'native': nativeDigest},
             if (buildOptions.enableAsserts) 'asserts',
             if (buildOptions.experiments.isNotEmpty)
@@ -823,6 +917,18 @@ Future<CtrBuild> buildCtrApplication(
   );
 }, parent: request.processes);
 
+Future<void> _concatenateFiles(List<File> inputs, File output) async {
+  final sink = output.openWrite();
+  try {
+    for (final input in inputs) {
+      await sink.addStream(input.openRead());
+    }
+    await sink.flush();
+  } finally {
+    await sink.close();
+  }
+}
+
 Set<String> _readKernelNativeSymbols(File? file) {
   if (file == null || !file.existsSync()) return const {};
   final decoded = jsonDecode(file.readAsStringSync());
@@ -843,7 +949,7 @@ List<StagedSharedLibrary> _mergeSharedLibraries(
   final merged = <StagedSharedLibrary>[];
   final seen = <String>{};
   for (final lib in [...projectLibs, ...hookLibs]) {
-    if (!seen.add(lib.fileName)) {
+    if (!seen.add(lib.fileName.toLowerCase())) {
       throw FormatException(
         'Duplicate shared library filename "${lib.fileName}" across project '
         'declarations and build hooks.',
@@ -859,13 +965,56 @@ RomfsAssetTree? _mergeRomfs(
   RomfsAssetTree? assets,
   List<StagedSharedLibrary> sharedLibraries,
   File? debugInfo,
+  Uint8List? bundledPackageConfig,
 ) {
-  if (sharedLibraries.isEmpty && debugInfo == null) return assets;
+  if (sharedLibraries.isEmpty &&
+      debugInfo == null &&
+      bundledPackageConfig == null) {
+    return assets;
+  }
   final dirs = <String>{
     if (assets != null) ...assets.directories,
     if (sharedLibraries.isNotEmpty) 'lib',
   };
   final files = <String, Uint8List>{if (assets != null) ...assets.files};
+  if (bundledPackageConfig != null) {
+    const configDir = '.dart_tool';
+    final configDirLower = configDir.toLowerCase();
+    final configPathLower = ctrRomfsPackageConfigPath.toLowerCase();
+    for (final existingDir in dirs) {
+      final lower = existingDir.toLowerCase();
+      if (lower == configDirLower && existingDir != configDir) {
+        throw FormatException(
+          'Bundled "$ctrRomfsPackageConfigPath" collides with declared '
+          'dartbrew.assets directory "$existingDir".',
+        );
+      }
+      if (lower == configPathLower) {
+        throw FormatException(
+          'Bundled "$ctrRomfsPackageConfigPath" collides with declared '
+          'dartbrew.assets directory "$existingDir".',
+        );
+      }
+    }
+    for (final existingFile in files.keys) {
+      final lower = existingFile.toLowerCase();
+      if (lower == configDirLower || lower == configPathLower) {
+        throw FormatException(
+          'Bundled "$ctrRomfsPackageConfigPath" collides with declared '
+          'dartbrew.assets entry "$existingFile".',
+        );
+      }
+      if (lower.startsWith('$configDirLower/') &&
+          !existingFile.startsWith('$configDir/')) {
+        throw FormatException(
+          'Bundled "$ctrRomfsPackageConfigPath" collides with declared '
+          'dartbrew.assets entry "$existingFile".',
+        );
+      }
+    }
+    dirs.add(configDir);
+    files[ctrRomfsPackageConfigPath] = bundledPackageConfig;
+  }
   if (debugInfo != null) {
     if (files.containsKey('debug.so') || dirs.contains('debug.so')) {
       throw const FormatException('debug.so collides with a declared asset.');

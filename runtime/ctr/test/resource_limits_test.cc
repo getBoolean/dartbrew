@@ -20,6 +20,56 @@ int main() {
     assert(jit.new_gen_semi_mb == ctr::kLargeNewGenSemiMb);
   }
 
+  // 1b. VM Service JIT reserves extra native C-heap headroom.
+  {
+    const auto fallback =
+        ctr::ComputeHeapBudget(std::nullopt, /*precompiled=*/false,
+                               /*vm_service_enabled=*/true);
+    assert(fallback.old_gen_mb == ctr::kFallbackVmServiceJitOldGenMb);
+    assert(fallback.old_gen_mb == 16);
+    assert(fallback.new_gen_semi_mb == ctr::kLargeNewGenSemiMb);
+
+    const auto n3ds_jit =
+        ctr::ComputeHeapBudget(70u * kMiB, false, true);
+    assert(n3ds_jit.old_gen_mb == 18);
+    assert(n3ds_jit.new_gen_semi_mb == 4);
+    assert(n3ds_jit.old_gen_mb + 2 * n3ds_jit.new_gen_semi_mb +
+               ctr::kJitNativeReserveMb + ctr::kVmServiceNativeReserveMb <=
+           70);
+
+    const auto below_thresh =
+        ctr::ComputeHeapBudget(63u * kMiB, false, true);
+    assert(below_thresh.new_gen_semi_mb == ctr::kSmallNewGenSemiMb);
+    assert(below_thresh.old_gen_mb == 15);
+    const auto at_thresh =
+        ctr::ComputeHeapBudget(64u * kMiB, false, true);
+    assert(at_thresh.new_gen_semi_mb == ctr::kLargeNewGenSemiMb);
+    assert(at_thresh.old_gen_mb == 12);
+
+    const auto exhausted = ctr::ComputeHeapBudget(size_t{0}, false, true);
+    assert(exhausted.new_gen_semi_mb == ctr::kSmallNewGenSemiMb);
+    assert(exhausted.old_gen_mb == ctr::kMinOldGenHeapMb);
+    const auto tiny = ctr::ComputeHeapBudget(40u * kMiB, false, true);
+    assert(tiny.new_gen_semi_mb == ctr::kSmallNewGenSemiMb);
+    assert(tiny.old_gen_mb == ctr::kMinOldGenHeapMb);
+
+    // AOT ignores vm_service_enabled in both fallback and measured branches.
+    const auto aot_fallback_no_vm =
+        ctr::ComputeHeapBudget(std::nullopt, true, false);
+    const auto aot_fallback_vm =
+        ctr::ComputeHeapBudget(std::nullopt, true, true);
+    assert(aot_fallback_vm.old_gen_mb == aot_fallback_no_vm.old_gen_mb);
+    assert(aot_fallback_vm.new_gen_semi_mb ==
+           aot_fallback_no_vm.new_gen_semi_mb);
+    for (const size_t avail : {size_t{0}, 40u * kMiB, 50u * kMiB, 63u * kMiB,
+                               64u * kMiB, 70u * kMiB, 128u * kMiB}) {
+      const auto no_vm = ctr::ComputeHeapBudget(avail, true, false);
+      const auto with_vm = ctr::ComputeHeapBudget(avail, true, true);
+      assert(with_vm.old_gen_mb == no_vm.old_gen_mb);
+      assert(with_vm.new_gen_semi_mb == no_vm.new_gen_semi_mb);
+    }
+  }
+
   // 2. Exhausted (0 bytes) or small heap clamps down to minimum (never
   //    returns the larger fallback and never underflows unsigned arithmetic).
   {

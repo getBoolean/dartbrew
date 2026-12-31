@@ -1,10 +1,13 @@
 # Native CTR SDK
 
 The preview.7 SDK supplies the host Dart SDK, the CTR kernel compiler and
-`gen_snapshot`, the `dartbrew` executable and the patched runtime sources.
+`gen_snapshot`, the `dartbrew` executable, the `ctr-sdk-lib/` analyzer
+overlay (filtered `libraries.dart` retaining the 16 CTR libraries, `version`,
+and `.dart`/`.json`/`.yaml` library sources), and the patched runtime sources.
 Each host archive includes the same target compile plan and platform kernel.
 `sdk.json` identifies the host, compatible runtime modes, ordered link inputs,
-qualified devkitPro package versions and SHA-256 hashes of the sealed files.
+qualified devkitPro package versions and SHA-256 hashes of the sealed files
+(including `ctr-sdk-lib/` in `runtime.tar.gz` / `sdk.json`).
 `dartbrew doctor` verifies the files and reports the toolchain versions.
 
 ## Building an application
@@ -42,12 +45,13 @@ and exits 1.
 **Cfg file.** Eight `key=value` lines in this order, each ending in a newline:
 `schema`, `run_id`, `fixture`, `mode`, `compatibility`, `artifact_sha256`,
 `build_id`, `environment`. Schema `1` allows nothing after them. Schema `2`
-allows up to two optional lines in order: `host=<a>.<b>.<c>.<d>:<port>`
+allows up to three optional lines in order: `host=<a>.<b>.<c>.<d>:<port>`
 (dotted-decimal IPv4 with octets 0-255, port 1-65535, no spaces,
-newline-terminated) and `args=<base64url>` (an unpadded base64url-encoded
-UTF-8 JSON array of strings, at most 2048 encoded bytes, forwarded to Dart
-`main(List<String>)`). Any other, duplicate, out-of-order, or malformed line
-is rejected.
+newline-terminated), `host_tls=<64 hex>` (lowercase 64-hex SHA-256 certificate
+fingerprint, allowed only after `host=`), and `args=<base64url>` (an unpadded
+base64url-encoded UTF-8 JSON array of strings, at most 2048 encoded bytes,
+forwarded to Dart `main(List<String>)`). Any other, duplicate, out-of-order, or
+malformed line (including VM Service options, which are argv-only) is rejected.
 
 **Argv tokens.** Each is one argv entry; order is free and each may appear once.
 
@@ -62,7 +66,15 @@ is rejected.
 | `--ctr-run=compatibility=<64 hex>` | no | must equal the linked value |
 | `--ctr-run=build_id=<64 hex>` | no | must equal the linked value |
 | `--ctr-host-port=<1-65535>` | no | host listener port |
+| `--ctr-host-tls=<64 hex>` | no | lowercase 64-hex SHA-256 pin for the host link's TLS 1.2+ certificate; requires a host link and automatically enables VM Service TLS when `--ctr-vm-service` is set |
 | `--ctr-args=<base64url>` | no | unpadded base64url UTF-8 JSON array of app args (<= 2048 bytes) |
+| `--ctr-vm-service=<0-65535>` | no | argv-only; enables authenticated JIT VM Service over TCP (`0` picks an ephemeral port; uses TLS automatically when `--ctr-host-tls` is set) |
+| `--ctr-stay-resident` | no | argv-only; holds the JIT launcher resident after a clean `main()` exit for hot restart (requires `--ctr-vm-service`) |
+
+`--ctr-vm-service` is argv-only (never accepted in `ctr-runtime-run.cfg`),
+rejected in AOT mode or without a host link, and fails closed if
+`link.Open(...)` fails. `--ctr-stay-resident` is argv-only and rejected unless
+`--ctr-vm-service` is also provided.
 
 Omitted optional keys take the values linked into the application. Unknown
 `--ctr-` tokens and repeated keys are rejected; entries without the `--ctr-`
@@ -72,25 +84,32 @@ tokens; libctru's default argv setup removes it and stores the address in
 either, the run has no socket.
 
 **Socket output.** With a host, the launcher allocates a 1 MiB, 0x1000-aligned
-buffer, calls `socInit` and connects over TCP before `begin`. Every
-`CTR_RUNTIME` line then goes to the socket as well as the screen and journal,
-and a bare `\n` keepalive goes to the socket only, every 2 seconds while the
-program runs. After the terminal record the launcher shuts the socket down,
-closes it, calls `socExit` and frees the buffer. If the connection fails, the
-run continues without the socket and the failure text is the first `output`
-record after `begin`. A failed socket write drops the socket for the rest of
-the run without failing it. Without a host the launcher behaves as with schema
-1. The `begin` record carries the schema that was read (`1` or `2`), and
-the host verdict parser accepts those two schema versions.
+buffer, calls `socInit` and connects over TCP before `begin`. When `host_tls=`
+or `--ctr-host-tls=` is provided, `Link` wraps the non-blocking socket in a
+BoringSSL custom `BIO_METHOD` (`ctr_link`) enforcing TLS 1.2+
+(`TLS1_2_VERSION`). Because the console RTC may be skewed, standard chain
+verification is replaced (`SSL_VERIFY_NONE`) by a mandatory constant-time
+(`CRYPTO_memcmp`) SHA-256 check against the pinned peer certificate DER digest.
+Every `CTR_RUNTIME` line then goes to the socket as well as the screen and
+journal, and a bare `\n` keepalive goes to the socket only, every 2 seconds
+while the program runs. After the terminal record the launcher shuts the socket
+down, closes it, calls `socExit` and frees the buffer. If the connection or TLS
+pin check fails, the run continues without the socket and the failure text is
+the first `output` record after `begin`. A failed socket write drops the socket
+for the rest of the run without failing it. Without a host the launcher behaves
+as with schema 1. The `begin` record carries the schema that was read (`1` or
+`2`), and the host verdict parser accepts those two schema versions.
 
 ## Runtime and result handling
 
 The launcher initializes the SDK's CTR I/O layer before running Dart.
 It starts the event handler and mounts app storage (and RomFS when bit 0 of
-`ctr::Program::flags` is set). When bit 1 of `ctr::Program::flags` is set, the
-launcher passes `--enable_asserts` to `Dart_SetVMFlags` in both JIT and AOT
-builds. With a host link, stdin flows from the host to the running program and
-stdout and stderr flow back. Output records from fd 2 include
+`ctr::Program::flags`, `kProgramHasRomfs`, is set). When bit 1
+(`kProgramEnableAsserts`) is set, the launcher passes `--enable_asserts` to
+`Dart_SetVMFlags` in both JIT and AOT builds. Bit 2 (`kProgramExternalKernel`)
+marks a Split-JIT runner that embeds `platform.dill` alone and loads `app.dill`
+externally. With a host link, stdin flows from the host to the running program
+and stdout and stderr flow back. Output records from fd 2 include
 `"stream":"stderr"` (omitted for stdout/print), and invalid UTF-8 byte sequences
 are replaced with U+FFFD (`\xEF\xBF\xBD`) before JSON encoding so every
 `CTR_RUNTIME` line stays valid UTF-8. Long output lines travel in continuation
@@ -99,6 +118,33 @@ The host reassembles each line and validates the begin, cleanup and terminal
 records against the run identity. `dartbrew run --verdict` includes the run ID,
 artifact SHA-256 and the SHA-256 of the SDK manifest used for the build.
 A missing terminal record leaves a run incomplete.
+All embedded JIT `.3dsx` builds concatenate `[platform.dill][app.dill]`
+(preserving the 36-byte `ctr::Program` ABI) so user libraries stay isolated
+from the `vm-service` isolate and hot restart reloads clean generations. By
+contrast, `--link` Split-JIT runners embed `platform.dill` alone with
+`kProgramExternalKernel` (bit 2) set and load `app.dill` externally, swapping
+`active_kernel_` on hot restart. When `--ctr-vm-service` is enabled, the launcher binds the console's LAN IPv4
+address from `gethostid()` (never `0.0.0.0`) with auth codes and origin checks
+enabled and on-console DevTools disabled. When `--ctr-host-tls` is also set
+(the default from `dartbrew run`), `vm_service.cc` generates an ephemeral
+ECDSA P-256 (`NID_X9_62_prime256v1`) keypair and self-signed X.509 certificate
+and serves the VM Service over `https://` / `wss://`
+([`0071-ctr-vmservice-tls.patch`](../toolchain/patches/dart/0071-ctr-vmservice-tls.patch));
+with `--no-tls`, it falls back to plaintext HTTP/WebSocket. `dartbrew run`
+validates the announced URI against `device.acceptsPeer`, while
+`dartbrew attach --uri` and `dartbrew devtools --uri` mirror `flutter attach`
+and accept any valid user-supplied host (with `--tls-fingerprint=<64hex>` for
+pinned `https://` / `wss://` URIs, and `DevToolsTlsProxy` terminating TLS on
+`127.0.0.1` for desktop DevTools). The launcher emits sink-only `vm_service`
+(containing the authenticated URI and, when TLS is enabled, the lowercase
+64-hex `tls_sha256` field) and `isolate_state` (`running` / `crashed` / `idle`)
+events solely over the live host socket and never persists auth tokens to the
+SD journal or `sdmc:/ctr-runtime.log`. `ext.dartbrew.restart` and `ext.dartbrew.exit` are
+registered via `Dart_RegisterRootServiceRequestCallback` so they remain
+callable even when zero app isolates are alive. `ext.dartbrew.restart` confines
+`kernelPath` strictly beneath `/dartbrew/tmp`, rejecting traversal,
+backslashes, NUL bytes, symlinks or non-regular files (on POSIX hosts), invalid
+kernel magic, and files outside `4..kMaxExternalKernelBytes` (16 MiB).
 A program can return a nonzero exit code with `exit(n)`. The launcher's
 terminal record includes `exit_code` for an explicit exit, and dartbrew returns
 that code to its caller.
@@ -126,7 +172,11 @@ Native interop is wired through `0034-ctr-ffi-dynamic-library.patch`,
 in `embedder.cc`: statically linked C/C++ and `package:hooks` code assets
 resolve against the per-app sorted `exports.S` table, while loadable ARMv6K
 hard-float `.so` libraries resolve via `DynamicLibraryLoader` on Luma3DS
-hardware (and fail catchably on Azahar).
+hardware (and fail catchably on Azahar). `DynamicLibraryLoader` supports
+`DT_NEEDED` chaining across staged CTR `.so` modules up to `16 MiB` per `.so`
+(`kMaxSharedObjectBytes`), `24 MiB` total mapped bytes
+(`kMaxTotalSharedObjectBytes`), load depth `16` (`kMaxLoadDepth`), and `64`
+`DT_NEEDED` entries per module (`kMaxNeededCount`).
 
 Dartbrew sets `-Ddartbrew.target=ctr` on the build hook process. The code
 asset protocol describes the object format as Linux ARM, so a hook can use
@@ -176,6 +226,12 @@ the package API and an explicit symbol lookup in the same loaded library.
 | Dart 0064 | Publish executable code across all ARM11 cores using Luma3DS 9.0+ `svc 0x92` (`svcFlushEntireDataCache`) and `svc 0x94` (`svcInvalidateEntireInstructionCache`) instead of single-core `svc 0x80`. Unifies the Luma3DS version check with upper-32-bit validation. | `memory_test`, `libraries`, `scheduling_probe`, `isolates`, `ffi_interop`, `hooks_sqlite` |
 | Dart 0065 | Pack 512 KiB-aligned Dart heap pages into multi-page slabs (`{8, 4, 2}` slots with 1-slot fallback, selecting the fullest non-full slab) to prevent newlib `dlmalloc` alignment checkerboarding across the C heap. | `memory_test`, `kernel_uri`, `resource_probe`, `limits` |
 | Dart 0066 | Add `CtrTryDoubleToInt64` with exact `[-2^63, 2^63)` bounds checking, route CTR compiler constant folding (`evaluator.cc`), constant narrowing (`il.cc`, `ConstantInstr::EmitMoveToLocation`), `Double::OperatorEquals`, `DLRT_TryDoubleAsInteger`, and `Float32` deopt/catch-entry paths through software float helpers, and guard ARMv6K `HashDoubleOpInstr` against VFPv2 flush-to-zero subnormal hashing. | `rounded_addition_test.cc`, `subnormal` |
+| Dart 0067 | Adds `'ctr'` to the `--target` allowed list in `pkg/frontend_server/lib/frontend_server.dart` so `ctr-kernel --frontend-server` serves persistent incremental CTR compilations. | `toolchain_scripts_test.dart`, `frontend_session_test.dart` |
+| Dart 0068 | Exposes `GetExitCode()` and `SetExitCode(int)` unconditionally in `runtime/include/bin/dart_io_api.h` and `runtime/bin/dart_io_api_impl.cc` so the launcher resets process `exitCode` to `0` across in-process hot restarts. | `host_vm_test.cc` |
+| Dart 0069 | Rounds CTR large pages up to whole 512 KiB slab slots in `PageSpace::LargePageSizeInWordsFor` (with overflow guard) and generalizes `PageSlabPool` to contiguous multi-slot runs (up to 8 slots / 4 MiB) in `0069-ctr-large-page-slabs.patch`. | `toolchain/test/ctr_memory_host/test.cc` |
+| Dart 0070 | Adds opt-in runtime `package_config.json` registration (`_configurePackageConfig`), `VMLibraryHooks.packageConfigUriSync` / `resolvePackageUriSync`, `romfs:` support in `File.fromUri`/`Directory.fromUri`/`Link.fromUri`, and JIT `package:` / `romfs:` URI resolution in `Isolate.spawnUri` (`0070-ctr-package-uri.patch`). | `bundle_package_config` and URI resolution tests |
+| Dart 0071 | Adds optional `tlsCertPem`/`tlsKeyPem` parameters to `vmservice_io.dart` and `vmservice_server.dart`, binding via `HttpServer.bindSecure` and emitting `https://`/`wss://` URIs and matching origin checks (`0071-ctr-vmservice-tls.patch`). | TLS VM Service and `DevToolsTlsProxy` tests |
+| Dart 0072 | Accepts `EWOULDBLOCK`/`EAGAIN` alongside `EINPROGRESS` in `ConnectStreamSocket` (`runtime/bin/socket_ctr.cc`) so non-blocking `Socket.connect` / `SecureSocket.connect` succeeds on Windows Azahar's Winsock-backed `soc:u` (`0072-ctr-nonblocking-connect.patch`). | `sockets` TCP checks, Azahar hybrid TLS/`--no-tls` tests |
 | ICU 0011 | Embeds the pinned emoji property trie for the CTR build. | `libraries` and `corelib/regexp/unicode-property-binary_test` |
 
 ## Scheduling under load

@@ -19,7 +19,16 @@ final class NativeCache {
   }) : _base = base,
        _ownedSegments = ownedSegments;
 
-  factory NativeCache.forUser({Map<String, String>? environment}) {
+  factory NativeCache.forUser({Map<String, String>? environment}) =>
+      _forUserBucket('native', environment: environment);
+
+  factory NativeCache.forUserAnalyzerSdk({Map<String, String>? environment}) =>
+      _forUserBucket('analyzer-sdk', environment: environment);
+
+  static NativeCache _forUserBucket(
+    String bucket, {
+    Map<String, String>? environment,
+  }) {
     final env = environment ?? Platform.environment;
     String requiredVariable(String name) {
       final path = env[name];
@@ -42,7 +51,7 @@ final class NativeCache {
           ? xdg
           : p.join(requiredVariable('HOME'), '.cache');
     }
-    const ownedSegments = ['dartbrew', 'native'];
+    final ownedSegments = ['dartbrew', bucket];
     return NativeCache._(
       Directory(p.joinAll([location, ...ownedSegments])),
       base: Directory(location),

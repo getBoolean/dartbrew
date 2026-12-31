@@ -1,5 +1,6 @@
 import 'run_identity.dart';
 import 'stream.dart';
+import 'tls_session.dart';
 
 /// What the app reported about a run.
 enum Outcome { pass, fail, incomplete }
@@ -9,6 +10,36 @@ enum OutputStream { stdout, stderr }
 
 /// An accepted output record from a running app.
 typedef OutputRecord = ({String text, OutputStream stream});
+
+/// Lifecycle state reported by the launcher for the running isolate.
+enum IsolateLifecycleState { running, crashed, idle }
+
+/// An accepted runtime event returned by [VerdictAccumulator.addEvent].
+sealed class AcceptedRuntimeEvent {
+  const AcceptedRuntimeEvent();
+}
+
+/// An accepted stdout/stderr output event.
+final class OutputEvent extends AcceptedRuntimeEvent {
+  final OutputRecord record;
+
+  const OutputEvent(this.record);
+}
+
+/// A sink-only VM Service URI announcement from the launcher.
+final class VmServiceEvent extends AcceptedRuntimeEvent {
+  final String uri;
+  final String? tlsSha256;
+
+  const VmServiceEvent(this.uri, {this.tlsSha256});
+}
+
+/// A sink-only isolate lifecycle transition from the launcher.
+final class IsolateStateEvent extends AcceptedRuntimeEvent {
+  final IsolateLifecycleState state;
+
+  const IsolateStateEvent(this.state);
+}
 
 /// What the host saw of the app besides its records.
 enum Observation { crash, timeout }
@@ -83,13 +114,26 @@ final class VerdictAccumulator {
         expected.matchesBegin(record);
   }
 
+  /// Records a host-side protocol violation (such as an invalid `vm_service`
+  /// URI) unless an earlier violation already decided the verdict.
+  void reject(String reason) {
+    _error ??= reason;
+  }
+
   /// Feeds one record and returns its text if it is an accepted output
   /// record, so the caller can print it at once.
   String? add(RuntimeLine line) => addRecord(line)?.text;
 
   /// Feeds one record and returns its text and stream if it is an accepted
   /// output record.
-  OutputRecord? addRecord(RuntimeLine line) {
+  OutputRecord? addRecord(RuntimeLine line) => switch (addEvent(line)) {
+    OutputEvent(:final record) => record,
+    _ => null,
+  };
+
+  /// Feeds one record and returns the accepted event (output or sink-only
+  /// control event), or `null` when ignored or rejected.
+  AcceptedRuntimeEvent? addEvent(RuntimeLine line) {
     if (_error != null) return null;
     try {
       return _add(line);
@@ -99,7 +143,7 @@ final class VerdictAccumulator {
     }
   }
 
-  OutputRecord? _add(RuntimeLine line) {
+  AcceptedRuntimeEvent? _add(RuntimeLine line) {
     if (line is! RuntimeRecord) {
       if (_active) throw const _Violation('malformed current-run record');
       return null;
@@ -129,7 +173,40 @@ final class VerdictAccumulator {
       };
       final text = record['text'] as String;
       _output.add(text);
-      return (text: text, stream: stream);
+      return OutputEvent((text: text, stream: stream));
+    } else if (event == 'vm_service') {
+      final uri = record['uri'];
+      if (uri is! String || uri.isEmpty) {
+        throw const _Violation('invalid vm_service uri');
+      }
+      final hasPin = record.containsKey('tls_sha256');
+      final rawPin = record['tls_sha256'];
+      final String? tlsSha256;
+      if (hasPin) {
+        if (rawPin is! String || !isValidTlsFingerprint(rawPin)) {
+          throw const _Violation('invalid vm_service tls_sha256');
+        }
+        tlsSha256 = rawPin;
+      } else {
+        tlsSha256 = null;
+      }
+      if ((uri.startsWith('https://') || uri.startsWith('wss://')) &&
+          tlsSha256 == null) {
+        throw const _Violation('missing vm_service tls_sha256');
+      }
+      if ((uri.startsWith('http://') || uri.startsWith('ws://')) &&
+          tlsSha256 != null) {
+        throw const _Violation('unexpected vm_service tls_sha256');
+      }
+      return VmServiceEvent(uri, tlsSha256: tlsSha256);
+    } else if (event == 'isolate_state') {
+      final state = switch (record['state']) {
+        'running' => IsolateLifecycleState.running,
+        'crashed' => IsolateLifecycleState.crashed,
+        'idle' => IsolateLifecycleState.idle,
+        _ => throw const _Violation('invalid isolate state'),
+      };
+      return IsolateStateEvent(state);
     } else if (event == 'assert') {
       final status = record['status'];
       if (_cleanup != null ||

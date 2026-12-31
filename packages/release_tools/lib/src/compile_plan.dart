@@ -297,6 +297,7 @@ captureCompilePlan({
     ...vm.flags,
     '-I@src@/launcher',
     '-I@src@/sdk/runtime/include',
+    '-I@src@/sdk/third_party/boringssl/src/include',
   ];
   final compilerFlags = [for (final f in flags) _producerFlag(f, closure)];
   final launchers =

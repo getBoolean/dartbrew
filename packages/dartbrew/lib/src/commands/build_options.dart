@@ -52,6 +52,13 @@ void addBuildOptions(ArgParser parser, {bool defaultEnableAsserts = false}) {
         'info': 'Show error, warning, and info messages.',
         'warning': 'Show only error and warning messages.',
       },
+    )
+    ..addFlag(
+      'bundle-package-config',
+      defaultsTo: null,
+      help:
+          'Bundle a rewritten project-local package_config.json into RomFS '
+          'for Isolate package URI resolution (opt-in).',
     );
 }
 
@@ -72,6 +79,9 @@ BuildOptions parseBuildOptions(ArgResults args, String usage) {
     }
   }
   final verbosity = args.option('verbosity');
+  final bundlePackageConfig = args.wasParsed('bundle-package-config')
+      ? args.flag('bundle-package-config')
+      : null;
   final rawPackages = args.option('packages');
   String? packagesPath;
   if (rawPackages != null) {
@@ -104,6 +114,7 @@ BuildOptions parseBuildOptions(ArgResults args, String usage) {
     vmOptions: List.unmodifiable(vmOptions),
     packagesPath: packagesPath,
     verbosity: verbosity,
+    bundlePackageConfig: bundlePackageConfig,
   );
 }
 

@@ -259,6 +259,12 @@ final class TestSession {
           _plans[suiteId] = [for (final name in names) '$name'];
         }
         return;
+      case retryEventType:
+        final test = tests[event['testID']];
+        if (test != null && !test.done) {
+          test.pendingErrors.clear();
+        }
+        return;
       case 'done':
         if (event['success'] == false) _unassociatedError = true;
         _deviceDone = true;

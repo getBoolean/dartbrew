@@ -23,6 +23,7 @@ class Keyboard final : public Source {
   bool Serve();
   // Ends the input: waiting and later reads return 0.
   void StopReading() override;
+  void ResetReading() override;
   // The system applet (CTR builds only).
   static bool SystemPrompt(std::string* line);
  private:
@@ -31,6 +32,7 @@ class Keyboard final : public Source {
   Condition changed_;
   std::string line_;  // The current entry; offset_ bytes are already read.
   size_t offset_ = 0;
+  uint64_t generation_ = 0;
   bool requested_ = false, ended_ = false;
 };
 }

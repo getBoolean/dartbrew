@@ -4,6 +4,7 @@
 #include <cstdint>
 #if defined(__3DS__)
 #include <3ds.h>
+#include <climits>
 #else
 #include <chrono>
 #include <condition_variable>
@@ -35,17 +36,82 @@ class Lock {
 class Condition {
  public:
 #if defined(__3DS__)
-  Condition() { CondVar_Init(&native_); }
-  void Signal() { CondVar_Broadcast(&native_); }
+  Condition() { LightLock_Init(&queue_lock_); }
+  void Signal() {
+    LightLock_Lock(&queue_lock_);
+    Waiter* waiter = head_;
+    head_ = nullptr;
+    tail_ = nullptr;
+    while (waiter != nullptr) {
+      Waiter* next = waiter->next;
+      waiter->next = nullptr;
+      waiter->prev = nullptr;
+      waiter->queued = false;
+      __atomic_store_n(&waiter->state, 1, __ATOMIC_RELEASE);
+      syncArbitrateAddress(&waiter->state, ARBITRATION_SIGNAL, 1);
+      waiter = next;
+    }
+    LightLock_Unlock(&queue_lock_);
+  }
   void Wait(Mutex& mutex, int64_t ms = -1) {
-    if (ms < 0)
-      CondVar_Wait(&native_, &mutex.native);
-    else
-      CondVar_WaitTimeout(&native_, &mutex.native, ms * 1000000);
+    Waiter waiter;
+    waiter.queued = true;
+    LightLock_Lock(&queue_lock_);
+    waiter.prev = tail_;
+    waiter.next = nullptr;
+    if (tail_ != nullptr) {
+      tail_->next = &waiter;
+    } else {
+      head_ = &waiter;
+    }
+    tail_ = &waiter;
+    LightLock_Unlock(&queue_lock_);
+
+    LightLock_Unlock(&mutex.native);
+    if (ms < 0) {
+      while (__atomic_load_n(&waiter.state, __ATOMIC_ACQUIRE) == 0) {
+        syncArbitrateAddress(&waiter.state, ARBITRATION_WAIT_IF_LESS_THAN, 1);
+      }
+    } else {
+      const int64_t ns =
+          ms <= 0 ? 0
+                  : (ms > INT64_MAX / 1000000 ? INT64_MAX : ms * 1000000);
+      if (__atomic_load_n(&waiter.state, __ATOMIC_ACQUIRE) == 0) {
+        syncArbitrateAddressWithTimeout(&waiter.state,
+                                        ARBITRATION_WAIT_IF_LESS_THAN_TIMEOUT,
+                                        1, ns);
+      }
+    }
+
+    LightLock_Lock(&queue_lock_);
+    if (waiter.queued) {
+      if (waiter.prev != nullptr) {
+        waiter.prev->next = waiter.next;
+      } else {
+        head_ = waiter.next;
+      }
+      if (waiter.next != nullptr) {
+        waiter.next->prev = waiter.prev;
+      } else {
+        tail_ = waiter.prev;
+      }
+      waiter.queued = false;
+    }
+    LightLock_Unlock(&queue_lock_);
+
+    LightLock_Lock(&mutex.native);
   }
 
  private:
-  CondVar native_;
+  struct Waiter {
+    s32 state = 0;
+    Waiter* next = nullptr;
+    Waiter* prev = nullptr;
+    bool queued = false;
+  };
+  LightLock queue_lock_;
+  Waiter* head_ = nullptr;
+  Waiter* tail_ = nullptr;
 #else
   void Signal() { native_.notify_all(); }
   void Wait(Mutex& mutex, int64_t ms = -1) {

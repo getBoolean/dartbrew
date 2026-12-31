@@ -38,12 +38,50 @@ final ctrSymbolNamePattern = RegExp(r'^[A-Za-z_][A-Za-z0-9_.$]*$');
 /// Valid C/C++ preprocessor macro identifier.
 final ctrDefineNamePattern = RegExp(r'^[A-Za-z_][A-Za-z0-9_]*$');
 
-/// Valid shared library output filename (`lib<name>.so`).
-final ctrSharedLibraryNamePattern = RegExp(r'^[A-Za-z0-9_.-]+\.so$');
+/// Valid shared library output filename (`lib<name>.so` or versioned
+/// `lib<name>.so.<major>[.<minor>...]`).
+final ctrSharedLibraryNamePattern = RegExp(
+  r'^(?!.*\.\.)[A-Za-z0-9_][A-Za-z0-9_.-]*\.so(?:\.[0-9]+)*$',
+);
+
+/// Maximum UTF-8 byte length accepted for a CTR shared library filename.
+const ctrMaxSharedLibraryNameBytes = 255;
+
+final _bannedHostSharedLibraryPattern = RegExp(
+  r'^(?:(?:libc|libm|libpthread|libdl|librt|libgcc_s|libstdc\+\+)\.so(?:\..+)?|ld-linux.*)$',
+  caseSensitive: false,
+);
+
+/// Returns `true` when [name] is a safe, valid CTR shared library filename.
+///
+/// The ASCII-only [ctrSharedLibraryNamePattern] guarantees `name.length`
+/// matches its UTF-8 byte length.
+bool isValidCtrSharedLibraryName(String name) =>
+    name.isNotEmpty &&
+    name.length <= ctrMaxSharedLibraryNameBytes &&
+    ctrSharedLibraryNamePattern.hasMatch(name);
+
+/// Returns `true` when [soname] names a host/glibc/toolchain shared library
+/// that must never appear in a CTR `DT_NEEDED` table or staged bundle.
+bool isBannedHostSharedLibrary(String soname) =>
+    _bannedHostSharedLibraryPattern.hasMatch(soname);
 
 /// Maximum byte size accepted for a CTR shared library (`.so`), matching
 /// `ctr::DynamicLibraryLoader::kMaxSharedObjectBytes`.
 const ctrMaxSharedObjectBytes = 16 * 1024 * 1024;
+
+/// Maximum combined byte size accepted across all staged CTR shared libraries
+/// (`.so`), matching `ctr::DynamicLibraryLoader::kMaxTotalSharedObjectBytes`.
+const ctrMaxTotalSharedObjectBytes = 24 * 1024 * 1024;
+
+/// Maximum number of `DT_NEEDED` entries accepted on a single CTR `.so`,
+/// matching `loader.h`.
+const ctrMaxSharedLibraryNeeded = 64;
+
+/// Maximum `DT_NEEDED` dependency chain length accepted for CTR shared
+/// libraries (16 loaded libraries along a chain; 17 fails), matching
+/// `loader.cc`'s `kMaxLoadDepth`.
+const ctrMaxSharedLibraryDepth = 16;
 
 /// One project-declared shared library target built as an ARMv6K `.so`.
 final class SharedLibrarySpec {
@@ -59,11 +97,15 @@ final class SharedLibrarySpec {
   /// Preprocessor defines specific to this shared library.
   final Map<String, String?> defines;
 
+  /// Companion shared-library sonames (`DT_NEEDED`) this library links against.
+  final List<String> dependsOn;
+
   const SharedLibrarySpec({
     required this.fileName,
     required this.sources,
     this.includeDirs = const [],
     this.defines = const {},
+    this.dependsOn = const [],
   });
 }
 
@@ -398,14 +440,25 @@ List<SharedLibrarySpec> _parseSharedLibraries(
     );
   }
   final specs = <SharedLibrarySpec>[];
+  final seenLower = <String>{};
   final names = raw.keys.toList();
   for (final rawName in names) {
-    if (rawName is! String ||
-        !ctrSharedLibraryNamePattern.hasMatch(rawName) ||
-        rawName.contains('..')) {
+    if (rawName is! String || !isValidCtrSharedLibraryName(rawName)) {
       throw FormatException(
         'Invalid shared library name "$rawName" in $pubspecPath '
         '(expected e.g. "libsample.so").',
+      );
+    }
+    if (isBannedHostSharedLibrary(rawName)) {
+      throw FormatException(
+        'Shared library name "$rawName" in $pubspecPath conflicts with a '
+        'reserved host/system shared library name.',
+      );
+    }
+    if (!seenLower.add(rawName.toLowerCase())) {
+      throw FormatException(
+        'Duplicate shared library name "$rawName" (case-insensitive) in '
+        '$pubspecPath.',
       );
     }
     final value = raw[rawName];
@@ -445,12 +498,18 @@ List<SharedLibrarySpec> _parseSharedLibraries(
         field: 'dartbrew.native.shared_libraries.$rawName.defines',
         pubspecPath: pubspecPath,
       );
+      final dependsOn = _parseSharedLibraryDependsOn(
+        value['depends_on'],
+        libraryName: rawName,
+        pubspecPath: pubspecPath,
+      );
       specs.add(
         SharedLibrarySpec(
           fileName: rawName,
           sources: sources,
           includeDirs: includeDirs,
           defines: defines,
+          dependsOn: dependsOn,
         ),
       );
     } else {
@@ -461,7 +520,96 @@ List<SharedLibrarySpec> _parseSharedLibraries(
     }
   }
   specs.sort((a, b) => a.fileName.compareTo(b.fileName));
+  _rejectSharedLibraryCycles(specs, pubspecPath);
   return List.unmodifiable(specs);
+}
+
+List<String> _parseSharedLibraryDependsOn(
+  Object? raw, {
+  required String libraryName,
+  required String pubspecPath,
+}) {
+  if (raw == null) return const [];
+  if (raw is! YamlList) {
+    throw FormatException(
+      '`dartbrew.native.shared_libraries.$libraryName.depends_on` in '
+      '$pubspecPath must be a list of shared library names.',
+    );
+  }
+  final result = <String>[];
+  final seenByLower = <String, String>{};
+  for (final item in raw) {
+    if (item is! String || !isValidCtrSharedLibraryName(item)) {
+      throw FormatException(
+        'Invalid dependency "$item" in '
+        '`dartbrew.native.shared_libraries.$libraryName.depends_on` in '
+        '$pubspecPath.',
+      );
+    }
+    if (isBannedHostSharedLibrary(item)) {
+      throw FormatException(
+        'Shared library "$libraryName" in $pubspecPath cannot depend on '
+        'host/system shared library "$item".',
+      );
+    }
+    if (item.toLowerCase() == libraryName.toLowerCase()) {
+      throw FormatException(
+        'Shared library "$libraryName" in $pubspecPath cannot depend on '
+        'itself ("$item").',
+      );
+    }
+    final lower = item.toLowerCase();
+    final existing = seenByLower[lower];
+    if (existing != null) {
+      if (existing != item) {
+        throw FormatException(
+          'Conflicting case-insensitive dependency "$item" and "$existing" in '
+          '`dartbrew.native.shared_libraries.$libraryName.depends_on` in '
+          '$pubspecPath.',
+        );
+      }
+      continue;
+    }
+    seenByLower[lower] = item;
+    result.add(item);
+  }
+  return List.unmodifiable(result);
+}
+
+void _rejectSharedLibraryCycles(
+  List<SharedLibrarySpec> specs,
+  String pubspecPath,
+) {
+  final byName = {for (final spec in specs) spec.fileName: spec};
+  final color = <String, int>{}; // 1 = visiting, 2 = done
+  final stack = <String>[];
+
+  void visit(String name) {
+    color[name] = 1;
+    stack.add(name);
+    final spec = byName[name]!;
+    for (final dep in spec.dependsOn) {
+      if (!byName.containsKey(dep)) continue;
+      final state = color[dep] ?? 0;
+      if (state == 1) {
+        final cycleStart = stack.indexOf(dep);
+        final cycle = [...stack.sublist(cycleStart), dep];
+        throw FormatException(
+          'Cyclic shared library dependency in $pubspecPath: '
+          '${cycle.join(' -> ')}.',
+        );
+      }
+      if (state == 0) visit(dep);
+    }
+    stack.removeLast();
+    color[name] = 2;
+  }
+
+  for (final spec in specs) {
+    if ((color[spec.fileName] ?? 0) == 0) {
+      visit(spec.fileName);
+    }
+  }
 }
 
 Map<String, Map<String, Object?>> _parseHookUserDefines(

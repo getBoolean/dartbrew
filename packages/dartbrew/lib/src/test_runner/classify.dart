@@ -8,9 +8,8 @@
 /// (dart:io)`, so that text, plus the stack, identifies the area. Links,
 /// file watching and processes stay unsupported by design. The table also
 /// keeps the VM's own unresolved-native text (host drivers resolve no
-/// `dart:io` native), `dart:ffi` and `dart:isolate` failure messages, and
-/// `package:test_api`'s `spawnHybridUri` error. The shapes are recorded in
-/// `docs/ctr-supported-features.md`.
+/// `dart:io` native), and `dart:ffi` and `dart:isolate` failure messages.
+/// The shapes are recorded in `docs/ctr-supported-features.md`.
 library;
 
 /// One row of [unsupportedAreas]: an area name and the error text that
@@ -34,10 +33,6 @@ final class UnsupportedArea {
 /// DNS, HTTP, WebSocket and TLS) matches no row, so their ordinary failures
 /// are reported as they are.
 final List<UnsupportedArea> unsupportedAreas = [
-  UnsupportedArea(
-    'hybrid tests (spawnHybridUri and spawnHybridCode)',
-    RegExp(r'spawnHybrid(Uri|Code)|Can.t connect to the test runner'),
-  ),
   UnsupportedArea(
     'processes',
     RegExp(

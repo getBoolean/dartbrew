@@ -12,6 +12,8 @@ class Source {
   virtual intptr_t Read(uint8_t* buffer, intptr_t length) = 0;
   // Releases waiting readers; later reads return 0.
   virtual void StopReading() = 0;
+  // Re-arms the source for a new isolate generation after restart.
+  virtual void ResetReading() {}
  protected:
   ~Source() = default;
 };
@@ -26,6 +28,8 @@ class StdinSource {
   intptr_t Read(uint8_t* buffer, intptr_t length);
   // Ends the input; a reader blocked in Read returns 0.
   void Stop() { source_.StopReading(); }
+  // Clears buffered bytes and re-arms the underlying source for a new run.
+  void Reset();
  private:
   Source& source_;
   Mutex reading_;  // Guards the buffer.

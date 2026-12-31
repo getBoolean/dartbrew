@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:dartbrew/src/device/run_identity.dart';
 import 'package:dartbrew/src/errors.dart';
 import 'package:dartbrew/src/targets/ctr/netloader.dart';
 import 'package:path/path.dart' as p;
@@ -349,6 +350,35 @@ void main() {
       throwsA(isA<DartbrewException>()),
     );
     expect(encodeArgv(['a', 'bc']), [97, 0, 98, 99, 0]);
+  });
+
+  test('upload preserves trailing --dartbrew-hybrid=peer: verbatim for '
+      'runtime resolution', () async {
+    final dir = testFolder('netloader_hybrid_');
+    final file = File(p.join(dir.path, 'hello.3dsx'))
+      ..writeAsBytesSync(utf8.encode('3DSX'));
+    final token = 'c' * 64;
+    final rawArg = '--dartbrew-hybrid=peer:17491:$token';
+    final encoded = encodeRunArguments([rawArg]);
+
+    final netloader = await FakeNetloader.start();
+    addTearDown(netloader.close);
+    await loopbackClient(port: netloader.port).upload(
+      InternetAddress.loopbackIPv4,
+      file,
+      arguments: ['--ctr-args=$encoded'],
+    );
+    final got = await netloader.upload;
+    final sentArgs = got.argv!
+        .singleWhere((a) => a.startsWith('--ctr-args='))
+        .substring('--ctr-args='.length);
+    final padded = sentArgs.padRight(
+      sentArgs.length + (4 - sentArgs.length % 4) % 4,
+      '=',
+    );
+    final decoded = (jsonDecode(utf8.decode(base64Url.decode(padded))) as List)
+        .cast<String>();
+    expect(decoded, [rawArg]);
   });
 }
 

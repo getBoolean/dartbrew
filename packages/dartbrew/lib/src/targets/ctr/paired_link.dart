@@ -358,6 +358,7 @@ final class PairedLink implements SplitKernelTransport {
   ) async {
     for (var attempt = 0; ; attempt++) {
       var uploaded = false;
+      validateRosalinaArguments(arguments);
       try {
         await _session(device, (ftp, _) async {
           await uploadPayloads(ftp);
@@ -397,6 +398,7 @@ final class PairedLink implements SplitKernelTransport {
     void Function(int, int)? onProgress,
   }) async {
     _validateNoNul(arguments);
+    validateRosalinaArguments(arguments);
     final RandomAccessFile handle;
     try {
       handle = await app.open(mode: FileMode.read);
@@ -432,6 +434,7 @@ final class PairedLink implements SplitKernelTransport {
     void Function(int sent, int total)? onProgress,
   }) async {
     _validateNoNul(arguments);
+    validateRosalinaArguments(arguments);
     final RandomAccessFile runnerHandle;
     try {
       runnerHandle = await runner.open(mode: FileMode.read);
@@ -476,6 +479,35 @@ final class PairedLink implements SplitKernelTransport {
     } finally {
       await kernelHandle?.close();
       await runnerHandle.close();
+    }
+  }
+
+  /// Streams `/ctr-runtime.log` from the paired console over a passive FTP
+  /// `RETR` transfer and returns its bytes, bounded by [maxBytes].
+  ///
+  /// When [onChunk] is provided, each chunk is forwarded as it arrives while
+  /// still enforcing [maxBytes]. Throws a [DartbrewException] when the file is
+  /// missing (550), exceeds [maxBytes], or the link fails.
+  Future<Uint8List> readRuntimeLog(
+    InternetAddress host, {
+    int maxBytes = 4 * 1024 * 1024,
+    void Function(List<int> chunk)? onChunk,
+  }) async {
+    if (maxBytes <= 0) {
+      throw ArgumentError.value(maxBytes, 'maxBytes', 'Must be positive.');
+    }
+    try {
+      return await _session(
+        host,
+        (ftp, _) => ftp.readRuntimeLog(maxBytes: maxBytes, onChunk: onChunk),
+      );
+    } on IOException catch (error) {
+      throw DartbrewException(1, 'dartbrew-link transfer failed: $error');
+    } on TimeoutException {
+      throw const DartbrewException(
+        1,
+        'dartbrew-link timed out. Check the console before retrying.',
+      );
     }
   }
 
@@ -732,7 +764,7 @@ final class _Ftp {
     final reply = await _send(request, timeout: timeout);
     if (reply.code != expected) {
       if (reply.code == 426) {
-        throw const SocketException('Upload interrupted');
+        throw const SocketException('Transfer interrupted');
       }
       throw DartbrewException(1, 'dartbrew-link: ${_sanitizeReply(reply.raw)}');
     }
@@ -792,6 +824,71 @@ final class _Ftp {
     return receipt;
   }
 
+  Future<Socket> _openPassiveDataSocket() async {
+    final response = await command('PASV', 227);
+    final match = _passivePortPattern.firstMatch(response);
+    if (match == null) {
+      throw const DartbrewException(1, 'Invalid passive address.');
+    }
+    final p1 = int.parse(match[1]!);
+    final p2 = int.parse(match[2]!);
+    if (p1 > 255 || p2 > 255) {
+      throw const DartbrewException(1, 'Invalid passive port octets.');
+    }
+    final dataPort = p1 * 256 + p2;
+    if (dataPort < serverPort + 1 ||
+        dataPort > serverPort + dartbrewLinkPassivePortCount) {
+      throw const DartbrewException(1, 'Unexpected passive port.');
+    }
+    final data = await Socket.connect(
+      socket.remoteAddress,
+      dataPort,
+      timeout: const Duration(seconds: 5),
+    );
+    data.done.ignore();
+    return data;
+  }
+
+  Future<Uint8List> readRuntimeLog({
+    required int maxBytes,
+    void Function(List<int> chunk)? onChunk,
+  }) async {
+    final data = await _openPassiveDataSocket();
+    final builder = BytesBuilder(copy: false);
+    try {
+      final reply = await _send('RETR /ctr-runtime.log');
+      if (reply.code == 550) {
+        throw const DartbrewException(
+          1,
+          'Runtime log not found on dartbrew-link (/ctr-runtime.log).',
+        );
+      }
+      if (reply.code != 150) {
+        throw DartbrewException(
+          1,
+          'dartbrew-link: ${_sanitizeReply(reply.raw)}',
+        );
+      }
+      var received = 0;
+      await for (final chunk in data.timeout(dartbrewLinkCommandTimeout)) {
+        received += chunk.length;
+        if (received > maxBytes) {
+          throw DartbrewException(
+            1,
+            'Runtime log exceeded maximum size of $maxBytes bytes.',
+          );
+        }
+        onChunk?.call(chunk);
+        builder.add(chunk);
+      }
+      await data.close().timeout(dartbrewLinkCommandTimeout);
+      await command(null, 226);
+      return builder.takeBytes();
+    } finally {
+      data.destroy();
+    }
+  }
+
   Future<bool> upload(
     RandomAccessFile handle,
     String digest,
@@ -835,27 +932,7 @@ final class _Ftp {
       throw const DartbrewException(1, 'Invalid compressed resume offset.');
     }
     if (start < size) {
-      final response = await command('PASV', 227);
-      final match = _passivePortPattern.firstMatch(response);
-      if (match == null) {
-        throw const DartbrewException(1, 'Invalid passive address.');
-      }
-      final p1 = int.parse(match[1]!);
-      final p2 = int.parse(match[2]!);
-      if (p1 > 255 || p2 > 255) {
-        throw const DartbrewException(1, 'Invalid passive port octets.');
-      }
-      final dataPort = p1 * 256 + p2;
-      if (dataPort < serverPort + 1 ||
-          dataPort > serverPort + dartbrewLinkPassivePortCount) {
-        throw const DartbrewException(1, 'Unexpected passive port.');
-      }
-      final data = await Socket.connect(
-        socket.remoteAddress,
-        dataPort,
-        timeout: const Duration(seconds: 5),
-      );
-      data.done.ignore();
+      final data = await _openPassiveDataSocket();
       try {
         if (!compressed) {
           await command('REST $start', 350);

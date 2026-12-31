@@ -33,6 +33,7 @@ final class AzaharDevice implements JournalingDevice {
 
   Process? _process;
   File? _stagedApp;
+  File? _configFile;
   int _journalStart = 0;
 
   AzaharDevice({
@@ -76,15 +77,6 @@ final class AzaharDevice implements JournalingDevice {
         'Refusing to overwrite non-regular file or symbolic link: $configPath',
       );
     }
-    // The launcher connects back to the host listener over Azahar's host
-    // sockets, so on loopback.
-    File(configPath)
-      ..parent.createSync(recursive: true)
-      ..writeAsStringSync(
-        identity.runConfig(
-          host: (address: InternetAddress.loopbackIPv4, port: hostPort),
-        ),
-      );
     final journal = _journalFile;
     final journalType = FileSystemEntity.typeSync(
       journal.path,
@@ -96,17 +88,33 @@ final class AzaharDevice implements JournalingDevice {
         'Refusing to read symbolic link as Azahar journal: ${journal.path}',
       );
     }
-    _journalStart = journalType == FileSystemEntityType.file
-        ? journal.lengthSync()
-        : 0;
     // Azahar does not provide argv[0]. Give the launcher a real guest
     // executable and a persistent working directory, even for host builds
     // outside the emulated card. Never overwrite an existing application.
     final directory = Directory(p.join(sdmcRoot, 'dartbrew-azahar'));
+    final directoryType = FileSystemEntity.typeSync(
+      directory.path,
+      followLinks: false,
+    );
     if (!runIdPattern.hasMatch(identity.runId) ||
-        FileSystemEntity.isLinkSync(directory.path)) {
+        directoryType == FileSystemEntityType.link ||
+        (directoryType != FileSystemEntityType.notFound &&
+            directoryType != FileSystemEntityType.directory)) {
       throw DartbrewException(1, 'Unsafe Azahar application path.');
     }
+    // The launcher connects back to the host listener over Azahar's host
+    // sockets, so on loopback.
+    final configFile = File(configPath)
+      ..parent.createSync(recursive: true)
+      ..writeAsStringSync(
+        identity.runConfig(
+          host: (address: InternetAddress.loopbackIPv4, port: hostPort),
+        ),
+      );
+    _configFile = configFile;
+    _journalStart = journalType == FileSystemEntityType.file
+        ? journal.lengthSync()
+        : 0;
     directory.createSync();
     final staged = File(p.join(directory.path, '${identity.runId}.3dsx'));
     staged.createSync(exclusive: true);
@@ -192,12 +200,24 @@ final class AzaharDevice implements JournalingDevice {
     return controller.stream;
   }
 
-  /// Closes Azahar if it is running.
+  /// Closes Azahar if it is running and deletes the run config and staged app.
   @override
   Future<void> dispose() async {
     try {
       await _closeProcess();
     } finally {
+      final configFile = _configFile;
+      _configFile = null;
+      if (configFile != null &&
+          !FileSystemEntity.isLinkSync(configFile.parent.path) &&
+          FileSystemEntity.typeSync(configFile.path, followLinks: false) ==
+              FileSystemEntityType.file) {
+        try {
+          await configFile.delete();
+        } on FileSystemException {
+          // A lingering emulator handle must not mask the run result or error.
+        }
+      }
       final staged = _stagedApp;
       _stagedApp = null;
       if (staged != null &&

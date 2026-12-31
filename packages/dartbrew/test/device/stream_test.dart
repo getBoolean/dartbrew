@@ -16,7 +16,7 @@ const artifactSha256 =
 const buildId =
     'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd';
 
-const identity = RunIdentity(
+final identity = RunIdentity(
   schema: 2,
   runId: runId,
   fixture: 'hello',
